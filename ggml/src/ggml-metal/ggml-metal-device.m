@@ -155,7 +155,8 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(MISC,            misc)           \
     X(NEWT_MUL_MM_TENSOR, newt_mul_mm_tensor)\
     X(NEWT_QUANT,      newt_quant)     \
-    X(NEWT_MODELS,     newt_models)
+    X(NEWT_MODELS,     newt_models)    \
+    X(STATEQUANT,      statequant)
 
 enum ggml_metal_lib_kind {
 #define X(e, s) GGML_METAL_LIB_##e,
@@ -1479,6 +1480,7 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
         }
 
         if (dev->mtl_device) {
+            ggml_metal_statequant_release_device((void *)dev->mtl_device);
             [dev->mtl_device release];
             dev->mtl_device = nil;
         }

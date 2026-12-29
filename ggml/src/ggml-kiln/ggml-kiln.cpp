@@ -4,6 +4,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
 #include "kiln-kernels.hpp"
+#include "kiln-kernels-statequant.hpp"
 
 #include <kiln/codeobj.h>
 #include <kiln/gpu.h>
@@ -678,6 +679,11 @@ struct kiln_kernel_table {
     int inkling_ctrl_combine_f32       = -1;
     int inkling_ctrl_prep_f32          = -1;
     int inkling_sconv_norm_f32         = -1;
+    int statequant_damp_int8_gdn_step      = -1;
+    int statequant_leap_int4_gdn_step      = -1;
+    int statequant_pack_f32_to_damp_int8   = -1;
+    int statequant_unpack_damp_int8_to_f32 = -1;
+    int statequant_pack_f32_to_leap_int4   = -1;
     int inkling_dsconv_f32             = -1;
     int inkling_mix_1k_f32             = -1;
     int inkling_wsum_sconv_bs1_f32     = -1;
@@ -1505,6 +1511,7 @@ static bool init_device_state_locked(kiln_device_state * state) {
     // zero-MEC-stall acquire_scope=0 while staying 100% GL2-coherent across all CUs.
     // Read-only weight tiles in WMMA/tile64 prefill GEMMs skip glc/dlc so GL0/GL1 stays hot.
     std::string asm_src = ggml_kiln::build_gfx11_kernel_source(state->target_name.c_str());
+    ggml_kiln::append_statequant_kernels_gfx11(asm_src);
     const char * coh = std::getenv("GGML_KILN_COH");
     const bool is_none = (coh && std::strcmp(coh, "none") == 0);
     const bool is_inv  = (coh && std::strcmp(coh, "inv")  == 0);
@@ -2408,6 +2415,11 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.inkling_moe_route_sig_f32      = find_opt_k("inkling_moe_route_sig_f32");
     state->kernels.inkling_moe_route_sig_spec_f32 = find_opt_k("inkling_moe_route_sig_spec_f32");
     state->kernels.inkling_moe_route_sig_spec_e128_f32 = find_opt_k("inkling_moe_route_sig_spec_e128_f32");
+    state->kernels.statequant_damp_int8_gdn_step      = find_opt_k("statequant_damp_int8_gdn_step");
+    state->kernels.statequant_leap_int4_gdn_step      = find_opt_k("statequant_leap_int4_gdn_step");
+    state->kernels.statequant_pack_f32_to_damp_int8   = find_opt_k("statequant_pack_f32_to_damp_int8");
+    state->kernels.statequant_unpack_damp_int8_to_f32 = find_opt_k("statequant_unpack_damp_int8_to_f32");
+    state->kernels.statequant_pack_f32_to_leap_int4   = find_opt_k("statequant_pack_f32_to_leap_int4");
 
     if (state->kernels.mul_mat_f32  < 0 || state->kernels.mul_mat_f16  < 0 ||
         state->kernels.mul_mat_bf16 < 0 || state->kernels.mul_mat_q8_0 < 0 ||
@@ -10760,6 +10772,117 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         return GGML_STATUS_FAILED;
                     }
                     return GGML_STATUS_SUCCESS;
+                }
+            }
+
+            // Live StateQuant quantized-state GDN dispatch for single-token decode (T==1, B==1, S_v==128)
+            // when LLAMA_STATEQUANT=damp_int8|leap_int4 is active; cleanly falls back to standard FP32 GDN otherwise.
+            {
+                const char * sq_env = std::getenv("LLAMA_STATEQUANT");
+                int sq_mode = 0;
+                if (sq_env && sq_env[0] != '\0') {
+                    if (std::strcmp(sq_env, "damp_int8") == 0 || std::strcmp(sq_env, "damp") == 0 ||
+                        std::strcmp(sq_env, "int8") == 0 || std::strcmp(sq_env, "1") == 0) {
+                        sq_mode = 1;
+                    } else if (std::strcmp(sq_env, "leap_int4") == 0 || std::strcmp(sq_env, "leap") == 0 ||
+                               std::strcmp(sq_env, "int4") == 0 || std::strcmp(sq_env, "2") == 0) {
+                        sq_mode = 2;
+                    }
+                }
+                const bool sq_eligible = (sq_mode != 0) &&
+                    T == 1u && B == 1u && S_v == 128u && K <= 1u &&
+                    !has_replay && !gdn_l2_qk && !gdn_bg && g->ne[0] == 1 &&
+                    q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 &&
+                    v->type == GGML_TYPE_F32 && st->type == GGML_TYPE_F32 &&
+                    q->ne[0] == static_cast<int64_t>(S_v) && k->ne[0] == static_cast<int64_t>(S_v) &&
+                    q->ne[1] == v->ne[1] && k->ne[1] == v->ne[1] &&
+                    ggml_nelements(st) == static_cast<int64_t>(H) * S_v * S_v &&
+                    ggml_is_contiguous(q) && ggml_is_contiguous(k) &&
+                    ggml_is_contiguous(v) && ggml_is_contiguous(g) &&
+                    ggml_is_contiguous(beta) && ggml_is_contiguous(st);
+                if (sq_eligible && sq_mode == 1 &&
+                    state->kernels.statequant_pack_f32_to_damp_int8 >= 0 &&
+                    state->kernels.statequant_damp_int8_gdn_step >= 0 &&
+                    state->kernels.statequant_unpack_damp_int8_to_f32 >= 0) {
+                    const size_t q8_bytes = static_cast<size_t>(H) * S_v * S_v;
+                    const size_t sc_off   = (q8_bytes + 255u) & ~size_t(255u);
+                    const size_t sc_bytes = static_cast<size_t>(H) * S_v * sizeof(uint16_t);
+                    uint64_t scr_va = 0;
+                    kiln_gpu_buffer * scr_bo = nullptr;
+                    if (ensure_gdn_wy_scratch_locked(state, sc_off + sc_bytes, scr_va, scr_bo)) {
+                        ggml_kiln::ka_statequant_pack_t pka = {};
+                        pka.f32_va   = vas;
+                        pka.q_va     = scr_va;
+                        pka.scale_va = scr_va + sc_off;
+                        pka.H = H; pka.K = S_v; pka.V = S_v;
+                        kiln_gpu_buffer * pbufs[2] = { bos, scr_bo };
+                        if (launch_async_locked(state, state->kernels.statequant_pack_f32_to_damp_int8,
+                                                32u, S_v, H, &pka, pbufs, 2u, 2, 1u) != 0) {
+                            return GGML_STATUS_FAILED;
+                        }
+                        ggml_kiln::ka_statequant_damp_int8_t dka = {};
+                        dka.q_va       = vaq;
+                        dka.k_va       = vak;
+                        dka.v_va       = vav;
+                        dka.g_va       = vag;
+                        dka.beta_va    = vab;
+                        dka.s_q8_va    = scr_va;
+                        dka.s_scale_va = scr_va + sc_off;
+                        dka.dst_va     = vad;
+                        dka.H = H; dka.K = S_v; dka.V = S_v;
+                        dka.scale = 1.0f / std::sqrt(static_cast<float>(S_v));
+                        kiln_gpu_buffer * dbufs[7] = { boq, bok, bov, bog, bob, scr_bo, bod };
+                        if (launch_async_locked(state, state->kernels.statequant_damp_int8_gdn_step,
+                                                32u, S_v, H, &dka, dbufs, 7u, 2, 1u) != 0) {
+                            return GGML_STATUS_FAILED;
+                        }
+                        ggml_kiln::ka_statequant_pack_t uka = pka;
+                        uka.f32_va = vad + attn_bytes;
+                        kiln_gpu_buffer * ubufs[2] = { scr_bo, bod };
+                        if (launch_async_locked(state, state->kernels.statequant_unpack_damp_int8_to_f32,
+                                                32u, S_v, H, &uka, ubufs, 2u, 2, 1u) != 0) {
+                            return GGML_STATUS_FAILED;
+                        }
+                        return GGML_STATUS_SUCCESS;
+                    }
+                } else if (sq_eligible && sq_mode == 2 &&
+                           state->kernels.statequant_pack_f32_to_leap_int4 >= 0 &&
+                           state->kernels.statequant_leap_int4_gdn_step >= 0) {
+                    const size_t q4_bytes = static_cast<size_t>(H) * S_v * (S_v / 2u);
+                    const size_t sc_off   = (q4_bytes + 255u) & ~size_t(255u);
+                    const size_t sc_bytes = static_cast<size_t>(H) * S_v * 4u * sizeof(uint16_t);
+                    uint64_t scr_va = 0;
+                    kiln_gpu_buffer * scr_bo = nullptr;
+                    if (ensure_gdn_wy_scratch_locked(state, sc_off + sc_bytes, scr_va, scr_bo)) {
+                        ggml_kiln::ka_statequant_pack_t pka = {};
+                        pka.f32_va   = vas;
+                        pka.q_va     = scr_va;
+                        pka.scale_va = scr_va + sc_off;
+                        pka.H = H; pka.K = S_v; pka.V = S_v;
+                        kiln_gpu_buffer * pbufs[2] = { bos, scr_bo };
+                        if (launch_async_locked(state, state->kernels.statequant_pack_f32_to_leap_int4,
+                                                32u, S_v, H, &pka, pbufs, 2u, 2, 1u) != 0) {
+                            return GGML_STATUS_FAILED;
+                        }
+                        ggml_kiln::ka_statequant_leap_int4_t lka = {};
+                        lka.q_va         = vaq;
+                        lka.k_va         = vak;
+                        lka.v_va         = vav;
+                        lka.g_va         = vag;
+                        lka.beta_va      = vab;
+                        lka.s_q4_va      = scr_va;
+                        lka.s_scale_va   = scr_va + sc_off;
+                        lka.dst_va       = vad;
+                        lka.H = H; lka.K = S_v; lka.V = S_v;
+                        lka.scale        = 1.0f / std::sqrt(static_cast<float>(S_v));
+                        lka.s_f32_out_va = vad + attn_bytes;
+                        kiln_gpu_buffer * lbufs[7] = { boq, bok, bov, bog, bob, scr_bo, bod };
+                        if (launch_async_locked(state, state->kernels.statequant_leap_int4_gdn_step,
+                                                32u, S_v, H, &lka, lbufs, 7u, 2, 1u) != 0) {
+                            return GGML_STATUS_FAILED;
+                        }
+                        return GGML_STATUS_SUCCESS;
+                    }
                 }
             }
 

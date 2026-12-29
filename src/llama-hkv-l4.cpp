@@ -22,8 +22,10 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr uint32_t kHotStateMagic   = 0x344C4B48u; // "HKL4"
-constexpr uint32_t kHotStateVersion = 1u;
+constexpr uint32_t kHotStateMagicV1Legacy = LLAMA_HOT_STATE_MAGIC_HKL4_V1; // "HKL4"
+constexpr uint32_t kHotStateMagicSlhs     = LLAMA_HOT_STATE_MAGIC_SLHS;    // "SLHS"
+constexpr uint32_t kHotStateVersionV1     = LLAMA_HOT_STATE_VERSION_V1;
+constexpr uint32_t kHotStateVersionV2     = LLAMA_HOT_STATE_VERSION_V2;
 
 size_t align_up(size_t n, size_t align) {
     if (align == 0) return n;
@@ -66,7 +68,7 @@ void append_pod(std::vector<uint8_t> & buf, const T & v) {
 
 template <typename T>
 bool read_pod(const uint8_t * buf, size_t len, size_t & off, T & out) {
-    if (off + sizeof(T) > len) {
+    if (off > len || sizeof(T) > len - off) {
         return false;
     }
     std::memcpy(&out, buf + off, sizeof(T));
@@ -739,25 +741,82 @@ bool llama_hkv_l4_store::save_hot_state(const llama_hkv_l4_hot_state & state, st
         return false;
     }
 
-    std::vector<uint8_t> blob;
-    blob.reserve(64 * 1024 + state.deltanet_ssm.size() + state.anchor_kv.size() + state.tail_kv.size());
+    // Prepare DeltaNet SSM payload (compress via StateQuant when enabled & shape is provided)
+    llama_statequant_mode eff_sq_mode =
+            (state.statequant_mode != LLAMA_STATEQUANT_OFF) ? state.statequant_mode : cfg_.statequant_mode;
+    std::vector<uint8_t> compressed_ssm;
+    const uint8_t *      ssm_ptr       = state.deltanet_ssm.data();
+    size_t               ssm_sz        = state.deltanet_ssm.size();
+    uint64_t             ssm_raw_bytes = (state.ssm_raw_bytes > 0) ? state.ssm_raw_bytes : static_cast<uint64_t>(ssm_sz);
+    uint32_t             ssm_heads     = state.ssm_heads;
+    uint32_t             ssm_k_dim     = state.ssm_k_dim;
+    uint32_t             ssm_v_dim     = state.ssm_v_dim;
 
-    append_pod(blob, kHotStateMagic);
-    append_pod(blob, kHotStateVersion);
+    if (eff_sq_mode != LLAMA_STATEQUANT_OFF && !state.deltanet_ssm.empty()) {
+        if (llama_statequant_is_blob(state.deltanet_ssm.data(), state.deltanet_ssm.size())) {
+            // Already a serialized SLSQ StateQuant blob; keep verbatim
+            llama_statequant_state parsed;
+            if (llama_statequant_deserialize(state.deltanet_ssm.data(), state.deltanet_ssm.size(), parsed)) {
+                eff_sq_mode   = parsed.cfg.mode;
+                ssm_heads     = parsed.H;
+                ssm_k_dim     = parsed.K;
+                ssm_v_dim     = parsed.V;
+                ssm_raw_bytes = static_cast<uint64_t>(parsed.H) * parsed.K * parsed.V * sizeof(float);
+            }
+        } else if (ssm_heads > 0 && ssm_k_dim > 0 && ssm_v_dim > 0 &&
+                   static_cast<size_t>(ssm_heads) * ssm_k_dim * ssm_v_dim * sizeof(float) == state.deltanet_ssm.size()) {
+            llama_statequant_config sq_cfg = llama_statequant_config_from_env();
+            sq_cfg.mode = eff_sq_mode;
+            llama_statequant_state sq_st;
+            const auto * ssm_f32 = reinterpret_cast<const float *>(state.deltanet_ssm.data());
+            if (!llama_statequant_encode(ssm_f32, ssm_heads, ssm_k_dim, ssm_v_dim, nullptr, sq_cfg, sq_st) ||
+                !llama_statequant_serialize(sq_st, compressed_ssm)) {
+                err = "hkv-l4: StateQuant encoding failed for hot_state.bin v2";
+                return false;
+            }
+            ssm_raw_bytes = static_cast<uint64_t>(state.deltanet_ssm.size());
+            ssm_ptr       = compressed_ssm.data();
+            ssm_sz        = compressed_ssm.size();
+        } else {
+            // Opaque non-FP32 / unshaped SSM byte blob: store raw with statequant_mode = OFF
+            eff_sq_mode = LLAMA_STATEQUANT_OFF;
+        }
+    } else if (llama_statequant_is_blob(state.deltanet_ssm.data(), state.deltanet_ssm.size())) {
+        llama_statequant_state parsed;
+        if (llama_statequant_deserialize(state.deltanet_ssm.data(), state.deltanet_ssm.size(), parsed)) {
+            eff_sq_mode   = parsed.cfg.mode;
+            ssm_heads     = parsed.H;
+            ssm_k_dim     = parsed.K;
+            ssm_v_dim     = parsed.V;
+            ssm_raw_bytes = static_cast<uint64_t>(parsed.H) * parsed.K * parsed.V * sizeof(float);
+        }
+    }
+
+    std::vector<uint8_t> blob;
+    blob.reserve(64 * 1024 + ssm_sz + state.anchor_kv.size() + state.tail_kv.size());
+
+    // SLHS v2 header
+    append_pod(blob, kHotStateMagicSlhs);
+    append_pod(blob, kHotStateVersionV2);
     append_pod(blob, state.segment_id);
     append_pod(blob, state.parent_segment_id);
     append_pod(blob, state.n_tokens);
     append_pod(blob, state.n_pools);
     append_pod(blob, static_cast<uint32_t>(state.page_dtype));
+    append_pod(blob, static_cast<uint32_t>(eff_sq_mode));
+    append_pod(blob, ssm_heads);
+    append_pod(blob, ssm_k_dim);
+    append_pod(blob, ssm_v_dim);
+    append_pod(blob, ssm_raw_bytes);
 
-    const uint64_t ssm_sz = state.deltanet_ssm.size();
-    const uint64_t anc_sz = state.anchor_kv.size();
-    const uint64_t tai_sz = state.tail_kv.size();
-    append_pod(blob, ssm_sz);
+    const uint64_t ssm_sz_u64 = static_cast<uint64_t>(ssm_sz);
+    const uint64_t anc_sz     = state.anchor_kv.size();
+    const uint64_t tai_sz     = state.tail_kv.size();
+    append_pod(blob, ssm_sz_u64);
     append_pod(blob, anc_sz);
     append_pod(blob, tai_sz);
 
-    if (ssm_sz) blob.insert(blob.end(), state.deltanet_ssm.begin(), state.deltanet_ssm.end());
+    if (ssm_sz) blob.insert(blob.end(), ssm_ptr, ssm_ptr + ssm_sz);
     if (anc_sz) blob.insert(blob.end(), state.anchor_kv.begin(), state.anchor_kv.end());
     if (tai_sz) blob.insert(blob.end(), state.tail_kv.begin(), state.tail_kv.end());
 
@@ -784,6 +843,10 @@ bool llama_hkv_l4_store::save_hot_state(const llama_hkv_l4_hot_state & state, st
         const auto * pt = reinterpret_cast<const uint8_t *>(state.tombstoned_pools.data());
         blob.insert(blob.end(), pt, pt + n_tombs * sizeof(uint32_t));
     }
+
+    // Trailing CRC32 integrity checksum over the entire SLHS v2 payload
+    const uint32_t crc32 = llama_statequant_crc32(blob.data(), blob.size());
+    append_pod(blob, crc32);
 
     // Store exact payload size in a 4 KiB-aligned header wrapper for single-read O_DIRECT restore
     const uint64_t payload_bytes = blob.size();
@@ -827,6 +890,8 @@ bool llama_hkv_l4_store::save_hot_state(const llama_hkv_l4_hot_state & state, st
         err = "hkv-l4: failed renaming " + tmp.string();
         return false;
     }
+    hot_state_ssm_raw_bytes_  = ssm_raw_bytes;
+    hot_state_ssm_disk_bytes_ = ssm_sz_u64;
     return true;
 #else
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
@@ -849,8 +914,153 @@ bool llama_hkv_l4_store::save_hot_state(const llama_hkv_l4_hot_state & state, st
         fs::remove(tmp, ec);
         return false;
     }
+    hot_state_ssm_raw_bytes_  = ssm_raw_bytes;
+    hot_state_ssm_disk_bytes_ = ssm_sz_u64;
     return true;
 #endif
+}
+
+bool llama_hkv_l4_store::save_hot_state_v1_compat(
+        const llama_hkv_l4_hot_state & state,
+        bool                           use_slhs_magic,
+        std::string &                  err) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (cfg_.l4_dir.empty()) {
+        err = "hkv-l4: l4_dir is not configured";
+        return false;
+    }
+
+    std::vector<uint8_t> blob;
+    blob.reserve(64 * 1024 + state.deltanet_ssm.size() + state.anchor_kv.size() + state.tail_kv.size());
+
+    if (llama_statequant_is_blob(state.deltanet_ssm.data(), state.deltanet_ssm.size())) {
+        err = "save_hot_state_v1_compat: refusing to write StateQuant blob into v1 raw-FP32 format";
+        return false;
+    }
+
+    const uint32_t magic = use_slhs_magic ? kHotStateMagicSlhs : kHotStateMagicV1Legacy;
+    append_pod(blob, magic);
+    append_pod(blob, kHotStateVersionV1);
+    append_pod(blob, state.segment_id);
+    append_pod(blob, state.parent_segment_id);
+    append_pod(blob, state.n_tokens);
+    append_pod(blob, state.n_pools);
+    append_pod(blob, static_cast<uint32_t>(state.page_dtype));
+
+    const uint64_t ssm_sz = state.deltanet_ssm.size();
+    const uint64_t anc_sz = state.anchor_kv.size();
+    const uint64_t tai_sz = state.tail_kv.size();
+    append_pod(blob, ssm_sz);
+    append_pod(blob, anc_sz);
+    append_pod(blob, tai_sz);
+
+    if (ssm_sz) blob.insert(blob.end(), state.deltanet_ssm.begin(), state.deltanet_ssm.end());
+    if (anc_sz) blob.insert(blob.end(), state.anchor_kv.begin(), state.anchor_kv.end());
+    if (tai_sz) blob.insert(blob.end(), state.tail_kv.begin(), state.tail_kv.end());
+
+    const uint32_t n_boxes = static_cast<uint32_t>(state.super_boxes.size());
+    append_pod(blob, n_boxes);
+    for (const auto & b : state.super_boxes) {
+        append_pod(blob, b.segment_id);
+        append_pod(blob, b.layer_idx);
+        append_pod(blob, b.box_idx);
+        append_pod(blob, b.pool_start);
+        append_pod(blob, b.pool_count);
+        append_pod(blob, b.dim);
+        if (b.dim > 0) {
+            const auto * pmin = reinterpret_cast<const uint8_t *>(b.k_min.data());
+            const auto * pmax = reinterpret_cast<const uint8_t *>(b.k_max.data());
+            blob.insert(blob.end(), pmin, pmin + b.dim * sizeof(float));
+            blob.insert(blob.end(), pmax, pmax + b.dim * sizeof(float));
+        }
+    }
+
+    const uint32_t n_tombs = static_cast<uint32_t>(state.tombstoned_pools.size());
+    append_pod(blob, n_tombs);
+    if (n_tombs > 0) {
+        const auto * pt = reinterpret_cast<const uint8_t *>(state.tombstoned_pools.data());
+        blob.insert(blob.end(), pt, pt + n_tombs * sizeof(uint32_t));
+    }
+
+    const uint64_t payload_bytes = blob.size();
+    const size_t   total_aligned = align_up(sizeof(uint64_t) + blob.size(), cfg_.page_align_bytes);
+    aligned_buffer out_buf(cfg_.page_align_bytes, total_aligned);
+    if (!out_buf.ptr) {
+        err = "hkv-l4: aligned buffer allocation failed";
+        return false;
+    }
+    std::memcpy(out_buf.ptr, &payload_bytes, sizeof(uint64_t));
+    std::memcpy(out_buf.ptr + sizeof(uint64_t), blob.data(), blob.size());
+    if (total_aligned > sizeof(uint64_t) + blob.size()) {
+        std::memset(out_buf.ptr + sizeof(uint64_t) + blob.size(), 0, total_aligned - (sizeof(uint64_t) + blob.size()));
+    }
+
+    const fs::path dst = fs::path(cfg_.l4_dir) / ("hot_state_" + std::to_string(state.segment_id) + ".bin");
+    const fs::path tmp = dst.string() + ".tmp";
+
+#if defined(__linux__) || defined(__APPLE__)
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        err = "hkv-l4: failed to open " + tmp.string();
+        return false;
+    }
+    const bool ok = pwrite_all(fd, out_buf.ptr, total_aligned, 0) && (::fsync(fd) == 0);
+    ::close(fd);
+    if (!ok || ::rename(tmp.c_str(), dst.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        err = "hkv-l4: failed writing v1 compat " + dst.string();
+        return false;
+    }
+    return true;
+#else
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) {
+        err = "hkv-l4: failed to open " + tmp.string();
+        return false;
+    }
+    f.write(reinterpret_cast<const char *>(out_buf.ptr), (std::streamsize) total_aligned);
+    f.flush();
+    const bool write_ok = f.good();
+    f.close();
+    std::error_code ec;
+    if (!write_ok) {
+        fs::remove(tmp, ec);
+        err = "hkv-l4: failed writing v1 compat " + dst.string();
+        return false;
+    }
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        err = "hkv-l4: failed renaming v1 compat " + dst.string();
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool llama_hkv_l4_store::decode_hot_state_ssm(
+        const llama_hkv_l4_hot_state & state,
+        std::vector<float> &           out_f32) {
+    out_f32.clear();
+    if (state.deltanet_ssm.empty()) {
+        return true;
+    }
+    if (llama_statequant_is_blob(state.deltanet_ssm.data(), state.deltanet_ssm.size())) {
+        llama_statequant_state st;
+        if (!llama_statequant_deserialize(state.deltanet_ssm.data(), state.deltanet_ssm.size(), st)) {
+            return false;
+        }
+        out_f32.resize(static_cast<size_t>(st.H) * st.K * st.V);
+        return llama_statequant_decode(st, out_f32.data());
+    }
+    if ((state.deltanet_ssm.size() % sizeof(float)) != 0) {
+        return false;
+    }
+    const size_t n_floats = state.deltanet_ssm.size() / sizeof(float);
+    out_f32.resize(n_floats);
+    std::memcpy(out_f32.data(), state.deltanet_ssm.data(), state.deltanet_ssm.size());
+    return true;
 }
 
 bool llama_hkv_l4_store::load_hot_state(
@@ -920,35 +1130,119 @@ bool llama_hkv_l4_store::load_hot_state(
     }
 
     const uint8_t * p = in_buf.ptr + sizeof(uint64_t);
-    const size_t    n = static_cast<size_t>(payload_bytes);
+    size_t          n = static_cast<size_t>(payload_bytes);
     size_t          off = 0;
 
     uint32_t magic = 0, version = 0, dtype_u32 = 0;
-    if (!read_pod(p, n, off, magic) || magic != kHotStateMagic ||
-        !read_pod(p, n, off, version) || version != kHotStateVersion ||
-        !read_pod(p, n, off, out_state.segment_id) ||
+    if (!read_pod(p, n, off, magic) || !read_pod(p, n, off, version)) {
+        err = "hkv-l4: corrupt hot state header";
+        return false;
+    }
+
+    const bool is_v2 = (magic == kHotStateMagicSlhs && version == kHotStateVersionV2);
+    const bool is_v1 = ((magic == kHotStateMagicSlhs || magic == kHotStateMagicV1Legacy) && version == kHotStateVersionV1);
+    if (!is_v2 && !is_v1) {
+        err = "hkv-l4: unsupported hot state magic/version";
+        return false;
+    }
+
+    out_state = llama_hkv_l4_hot_state{};
+    out_state.format_version = version;
+
+    if (is_v2) {
+        if (n < sizeof(uint32_t) * 8u) {
+            err = "hkv-l4: truncated SLHS v2 payload";
+            return false;
+        }
+        uint32_t stored_crc = 0;
+        std::memcpy(&stored_crc, p + n - sizeof(uint32_t), sizeof(uint32_t));
+        const uint32_t calc_crc = llama_statequant_crc32(p, n - sizeof(uint32_t));
+        if (stored_crc != calc_crc) {
+            err = "hkv-l4: SLHS v2 CRC32 mismatch (corrupt hot_state.bin)";
+            return false;
+        }
+        out_state.payload_crc32 = stored_crc;
+        n -= sizeof(uint32_t);
+    }
+
+    if (!read_pod(p, n, off, out_state.segment_id) ||
         !read_pod(p, n, off, out_state.parent_segment_id) ||
         !read_pod(p, n, off, out_state.n_tokens) ||
         !read_pod(p, n, off, out_state.n_pools) ||
         !read_pod(p, n, off, dtype_u32)) {
-        err = "hkv-l4: corrupt hot state header";
+        err = "hkv-l4: corrupt hot state header fields";
         return false;
     }
     out_state.page_dtype = static_cast<llama_hkv_page_dtype>(dtype_u32);
 
+    if (is_v2) {
+        uint32_t sq_mode_u32 = 0;
+        if (!read_pod(p, n, off, sq_mode_u32) ||
+            !read_pod(p, n, off, out_state.ssm_heads) ||
+            !read_pod(p, n, off, out_state.ssm_k_dim) ||
+            !read_pod(p, n, off, out_state.ssm_v_dim) ||
+            !read_pod(p, n, off, out_state.ssm_raw_bytes)) {
+            err = "hkv-l4: corrupt SLHS v2 StateQuant header";
+            return false;
+        }
+        out_state.statequant_mode = static_cast<llama_statequant_mode>(sq_mode_u32);
+    } else {
+        out_state.statequant_mode = LLAMA_STATEQUANT_OFF;
+    }
+
+    static constexpr uint64_t kMaxHotStateBlobBytes  = 2ULL << 30; // 2 GiB cap per section
+    static constexpr uint32_t kMaxHotStateBoxes      = 1u << 20;   // 1M super-boxes cap
+    static constexpr uint32_t kMaxHotStateBoxDim     = 16384u;
+    static constexpr uint32_t kMaxHotStateTombstones = 1u << 22;
+
     uint64_t ssm_sz = 0, anc_sz = 0, tai_sz = 0;
-    if (!read_pod(p, n, off, ssm_sz) || !read_pod(p, n, off, anc_sz) || !read_pod(p, n, off, tai_sz) ||
-        ssm_sz > n - off || anc_sz > (n - off) - ssm_sz || tai_sz > ((n - off) - ssm_sz) - anc_sz) {
+    if (!read_pod(p, n, off, ssm_sz) || !read_pod(p, n, off, anc_sz) || !read_pod(p, n, off, tai_sz)) {
         err = "hkv-l4: corrupt hot state blob sizes";
         return false;
     }
-    out_state.deltanet_ssm.assign(p + off, p + off + ssm_sz); off += ssm_sz;
-    out_state.anchor_kv.assign(p + off, p + off + anc_sz);    off += anc_sz;
-    out_state.tail_kv.assign(p + off, p + off + tai_sz);      off += tai_sz;
+    if (ssm_sz > kMaxHotStateBlobBytes || anc_sz > kMaxHotStateBlobBytes || tai_sz > kMaxHotStateBlobBytes ||
+        (anc_sz % 4u) != 0u || (tai_sz % 4u) != 0u) {
+        err = "hkv-l4: invalid hot state blob size or alignment";
+        return false;
+    }
+    if (ssm_sz > static_cast<uint64_t>(n - off)) {
+        err = "hkv-l4: corrupt hot state ssm blob size";
+        return false;
+    }
+    out_state.deltanet_ssm.assign(p + off, p + off + static_cast<size_t>(ssm_sz));
+    off += static_cast<size_t>(ssm_sz);
+
+    if (anc_sz > static_cast<uint64_t>(n - off)) {
+        err = "hkv-l4: corrupt hot state anchor blob size";
+        return false;
+    }
+    out_state.anchor_kv.assign(p + off, p + off + static_cast<size_t>(anc_sz));
+    off += static_cast<size_t>(anc_sz);
+
+    if (tai_sz > static_cast<uint64_t>(n - off)) {
+        err = "hkv-l4: corrupt hot state tail blob size";
+        return false;
+    }
+    out_state.tail_kv.assign(p + off, p + off + static_cast<size_t>(tai_sz));
+    off += static_cast<size_t>(tai_sz);
+
+    if (!is_v2) {
+        out_state.ssm_raw_bytes = ssm_sz;
+    } else if (out_state.statequant_mode != LLAMA_STATEQUANT_OFF &&
+               cfg_.auto_decompress_ssm_on_load &&
+               llama_statequant_is_blob(out_state.deltanet_ssm.data(), out_state.deltanet_ssm.size())) {
+        std::vector<float> decoded_f32;
+        if (!decode_hot_state_ssm(out_state, decoded_f32)) {
+            err = "hkv-l4: failed to decode StateQuant SSM payload in SLHS v2";
+            return false;
+        }
+        out_state.deltanet_ssm.resize(decoded_f32.size() * sizeof(float));
+        std::memcpy(out_state.deltanet_ssm.data(), decoded_f32.data(), out_state.deltanet_ssm.size());
+    }
 
     uint32_t n_boxes = 0;
     constexpr size_t kMinBoxHdrBytes = sizeof(uint64_t) + 5u * sizeof(uint32_t);
-    if (!read_pod(p, n, off, n_boxes) || n_boxes > (n - off) / kMinBoxHdrBytes) {
+    if (!read_pod(p, n, off, n_boxes) || n_boxes > kMaxHotStateBoxes || n_boxes > (n - off) / kMinBoxHdrBytes) {
         err = "hkv-l4: corrupt DC-Box count";
         return false;
     }
@@ -961,6 +1255,7 @@ bool llama_hkv_l4_store::load_hot_state(
             !read_pod(p, n, off, b.pool_start) ||
             !read_pod(p, n, off, b.pool_count) ||
             !read_pod(p, n, off, b.dim) ||
+            b.dim > kMaxHotStateBoxDim ||
             b.dim > (n - off) / (2u * sizeof(float))) {
             err = "hkv-l4: corrupt DC-Box entry";
             return false;
@@ -974,7 +1269,7 @@ bool llama_hkv_l4_store::load_hot_state(
     }
 
     uint32_t n_tombs = 0;
-    if (!read_pod(p, n, off, n_tombs) || n_tombs > (n - off) / sizeof(uint32_t)) {
+    if (!read_pod(p, n, off, n_tombs) || n_tombs > kMaxHotStateTombstones || n_tombs > (n - off) / sizeof(uint32_t)) {
         err = "hkv-l4: corrupt tombstone array";
         return false;
     }
@@ -1024,8 +1319,10 @@ llama_hkv_l4_stats llama_hkv_l4_store::get_stats() const {
     st.l4_pages_coalesced   = l4_pages_coalesced_;
     st.l2_evictions         = l2_evictions_;
     st.l3_evictions         = l3_evictions_;
-    st.dc_boxes_pruned      = dc_boxes_pruned_;
-    st.dc_boxes_evaluated   = dc_boxes_evaluated_;
+    st.dc_boxes_pruned          = dc_boxes_pruned_;
+    st.dc_boxes_evaluated       = dc_boxes_evaluated_;
+    st.hot_state_ssm_raw_bytes  = hot_state_ssm_raw_bytes_;
+    st.hot_state_ssm_disk_bytes = hot_state_ssm_disk_bytes_;
     return st;
 }
 

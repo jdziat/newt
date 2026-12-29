@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <thread>
@@ -189,11 +190,171 @@ int main() {
         HKV_CHECK(restored.segment_id == seg1);
         HKV_CHECK(restored.parent_segment_id == seg0);
         HKV_CHECK(restored.n_tokens == 131072);
+        HKV_CHECK(restored.format_version == LLAMA_HOT_STATE_VERSION_V2);
         HKV_CHECK(restored.deltanet_ssm == hs.deltanet_ssm);
         HKV_CHECK(restored.anchor_kv == hs.anchor_kv);
         HKV_CHECK(restored.tail_kv == hs.tail_kv);
         HKV_CHECK(restored.tombstoned_pools == hs.tombstoned_pools);
-        std::printf("[PASS] HKV-L4 single-read hot_state.bin save -> 0 B idle VRAM -> exact restore\n");
+        std::printf("[PASS] HKV-L4 single-read SLHS v2 hot_state.bin save -> 0 B idle VRAM -> exact restore (CRC32=0x%08x)\n",
+                    restored.payload_crc32);
+
+        // 6. SLHS v2 StateQuant DAMP INT8 & LeapQuant INT4 disk compression + v1 backward compat
+        {
+            const uint32_t H = 4, K = 64, V = 64;
+            std::vector<float> ssm_f32((size_t) H * K * V);
+            for (float & x : ssm_f32) x = nd(rng);
+
+            const uint64_t seg_damp = store.create_segment(seg1);
+            llama_hkv_l4_hot_state hs_damp;
+            hs_damp.segment_id      = seg_damp;
+            hs_damp.n_tokens        = 4096;
+            hs_damp.statequant_mode = LLAMA_STATEQUANT_DAMP_INT8;
+            hs_damp.ssm_heads       = H;
+            hs_damp.ssm_k_dim       = K;
+            hs_damp.ssm_v_dim       = V;
+            hs_damp.deltanet_ssm.resize(ssm_f32.size() * sizeof(float));
+            std::memcpy(hs_damp.deltanet_ssm.data(), ssm_f32.data(), hs_damp.deltanet_ssm.size());
+            HKV_CHECK(store.save_hot_state(hs_damp, err));
+
+            llama_hkv_l4_hot_state rd_damp;
+            HKV_CHECK(store.load_hot_state(seg_damp, rd_damp, err));
+            HKV_CHECK(rd_damp.format_version == LLAMA_HOT_STATE_VERSION_V2);
+            HKV_CHECK(rd_damp.statequant_mode == LLAMA_STATEQUANT_DAMP_INT8);
+            HKV_CHECK(rd_damp.deltanet_ssm.size() * 2u < hs_damp.deltanet_ssm.size());
+            std::vector<float> dec_damp;
+            HKV_CHECK(llama_hkv_l4_store::decode_hot_state_ssm(rd_damp, dec_damp));
+            HKV_CHECK(dec_damp.size() == ssm_f32.size());
+
+            // Verify SLHS v1 & HKL4 v1 backward compatibility
+            const uint64_t seg_v1 = store.create_segment(0);
+            llama_hkv_l4_hot_state hs_v1;
+            hs_v1.segment_id = seg_v1;
+            hs_v1.n_tokens   = 2048;
+            hs_v1.deltanet_ssm.assign(4096, 0x3C);
+            HKV_CHECK(store.save_hot_state_v1_compat(hs_v1, true, err));
+            llama_hkv_l4_hot_state rd_v1;
+            HKV_CHECK(store.load_hot_state(seg_v1, rd_v1, err));
+            HKV_CHECK(rd_v1.format_version == LLAMA_HOT_STATE_VERSION_V1);
+            HKV_CHECK(rd_v1.deltanet_ssm == hs_v1.deltanet_ssm);
+
+            const uint64_t seg_hkl4 = store.create_segment(0);
+            hs_v1.segment_id = seg_hkl4;
+            HKV_CHECK(store.save_hot_state_v1_compat(hs_v1, false, err));
+            llama_hkv_l4_hot_state rd_hkl4;
+            HKV_CHECK(store.load_hot_state(seg_hkl4, rd_hkl4, err));
+            HKV_CHECK(rd_hkl4.format_version == LLAMA_HOT_STATE_VERSION_V1);
+            HKV_CHECK(rd_hkl4.deltanet_ssm == hs_v1.deltanet_ssm);
+
+            std::printf("[PASS] HKV-L4 SLHS v2 StateQuant (%zu -> %zu B, %.2fx) + SLHS/HKL4 v1 compat\n",
+                        hs_damp.deltanet_ssm.size(), rd_damp.deltanet_ssm.size(),
+                        (double) hs_damp.deltanet_ssm.size() / (double) rd_damp.deltanet_ssm.size());
+        }
+
+        // 7. Negative security tests: crafted UINT64_MAX / 0xFFFFFFFF SLHS v2 headers must fail cleanly
+        {
+            auto write_crafted_hot_state = [&](uint64_t seg_id, uint64_t outer_payload_len, const std::vector<uint8_t> & blob) {
+                std::vector<uint8_t> file_buf(4096, 0);
+                std::memcpy(file_buf.data(), &outer_payload_len, sizeof(uint64_t));
+                if (!blob.empty()) {
+                    HKV_CHECK(sizeof(uint64_t) + blob.size() <= file_buf.size());
+                    std::memcpy(file_buf.data() + sizeof(uint64_t), blob.data(), blob.size());
+                }
+                const fs::path p = fs::path(cfg.l4_dir) / ("hot_state_" + std::to_string(seg_id) + ".bin");
+                std::ofstream f(p, std::ios::binary | std::ios::trunc);
+                HKV_CHECK(f.is_open());
+                f.write(reinterpret_cast<const char *>(file_buf.data()), static_cast<std::streamsize>(file_buf.size()));
+            };
+            auto push_u32 = [](std::vector<uint8_t> & b, uint32_t v) {
+                const auto * p = reinterpret_cast<const uint8_t *>(&v);
+                b.insert(b.end(), p, p + sizeof(v));
+            };
+            auto push_u64 = [](std::vector<uint8_t> & b, uint64_t v) {
+                const auto * p = reinterpret_cast<const uint8_t *>(&v);
+                b.insert(b.end(), p, p + sizeof(v));
+            };
+
+            llama_hkv_l4_hot_state bad_out;
+            std::string bad_err;
+
+            // 7a. Outer payload_bytes = UINT64_MAX (64-bit wraparound on sizeof(uint64_t) + payload_bytes)
+            write_crafted_hot_state(9991u, UINT64_MAX, {});
+            HKV_CHECK(!store.load_hot_state(9991u, bad_out, bad_err));
+
+            // 7b. Valid-CRC32 SLHS v2 with ssm_sz = UINT64_MAX - 16, anc_sz = 32 (off + ssm_sz + anc_sz wraparound!)
+            {
+                std::vector<uint8_t> b;
+                push_u32(b, LLAMA_HOT_STATE_MAGIC_SLHS);
+                push_u32(b, LLAMA_HOT_STATE_VERSION_V2);
+                push_u64(b, 9992u); // segment_id
+                push_u64(b, 0u);    // parent_segment_id
+                push_u32(b, 0u);    // n_tokens
+                push_u32(b, 0u);    // n_pools
+                push_u32(b, 0u);    // page_dtype
+                push_u32(b, 0u);    // statequant_mode
+                push_u32(b, 0u);    // ssm_heads
+                push_u32(b, 0u);    // ssm_k_dim
+                push_u32(b, 0u);    // ssm_v_dim
+                push_u64(b, 0u);    // ssm_raw_bytes
+                push_u64(b, UINT64_MAX - 16u); // ssm_sz wraparound
+                push_u64(b, 32u);              // anc_sz
+                push_u64(b, 0u);               // tai_sz
+                push_u32(b, 0u);               // n_boxes
+                push_u32(b, llama_statequant_crc32(b.data(), b.size()));
+                write_crafted_hot_state(9992u, b.size(), b);
+                HKV_CHECK(!store.load_hot_state(9992u, bad_out, bad_err));
+            }
+
+            // 7c. Valid-CRC32 SLHS v2 with n_boxes = 0xFFFFFFFF (OOM DoS attempt)
+            {
+                std::vector<uint8_t> b;
+                push_u32(b, LLAMA_HOT_STATE_MAGIC_SLHS);
+                push_u32(b, LLAMA_HOT_STATE_VERSION_V2);
+                push_u64(b, 9993u);
+                push_u64(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u64(b, 0u);
+                push_u64(b, 0u); // ssm_sz
+                push_u64(b, 0u); // anc_sz
+                push_u64(b, 0u); // tai_sz
+                push_u32(b, 0xFFFFFFFFu); // n_boxes
+                push_u32(b, llama_statequant_crc32(b.data(), b.size()));
+                write_crafted_hot_state(9993u, b.size(), b);
+                HKV_CHECK(!store.load_hot_state(9993u, bad_out, bad_err));
+            }
+
+            // 7d. Valid-CRC32 SLHS v2 with n_tombs = 0xFFFFFFFF (OOM DoS attempt)
+            {
+                std::vector<uint8_t> b;
+                push_u32(b, LLAMA_HOT_STATE_MAGIC_SLHS);
+                push_u32(b, LLAMA_HOT_STATE_VERSION_V2);
+                push_u64(b, 9994u);
+                push_u64(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u32(b, 0u);
+                push_u64(b, 0u);
+                push_u64(b, 0u); // ssm_sz
+                push_u64(b, 0u); // anc_sz
+                push_u64(b, 0u); // tai_sz
+                push_u32(b, 0u); // n_boxes
+                push_u32(b, 0xFFFFFFFFu); // n_tombs
+                push_u32(b, llama_statequant_crc32(b.data(), b.size()));
+                write_crafted_hot_state(9994u, b.size(), b);
+                HKV_CHECK(!store.load_hot_state(9994u, bad_out, bad_err));
+            }
+
+            std::printf("[PASS] HKV-L4 SLHS v2 negative security tests (UINT64_MAX/0xFFFFFFFF wrap & OOM rejected cleanly)\n");
+        }
     }
 
     fs::remove_all(root, ec);

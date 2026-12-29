@@ -451,7 +451,10 @@ ggml_metal_kiln_apple_t ggml_metal_kiln_apple_init(void * mtl_device, void * mtl
     (void)mtl_device; (void)mtl_queue;
     return NULL;
 }
-void ggml_metal_kiln_apple_free(ggml_metal_kiln_apple_t ctx) { (void)ctx; }
+void ggml_metal_kiln_apple_free(ggml_metal_kiln_apple_t ctx) {
+    ggml_metal_statequant_release_pipelines();
+    (void)ctx;
+}
 bool ggml_metal_kiln_apple_is_available(ggml_metal_device_t dev) { (void)dev; return false; }
 bool ggml_metal_kiln_apple_supports_mul_mat(ggml_metal_device_t dev, const struct ggml_tensor * op) { (void)dev; (void)op; return false; }
 bool ggml_metal_kiln_apple_supports_fattn(ggml_metal_device_t dev, const struct ggml_tensor * op) { (void)dev; (void)op; return false; }
@@ -478,3 +481,374 @@ bool ggml_metal_kiln_apple_fattn_decode(ggml_metal_device_t dev, ggml_metal_enco
 }
 
 #endif
+
+// =============================================================================
+// SIP-Safe Metal 4 StateQuant Dispatch Plumbing (DAMP INT8 & LeapQuant INT4)
+// Loads precompiled / embedded statequant kernels via public Metal APIs with
+// strict MRR (non-ARC) retain/release discipline and zero relative-path I/O.
+// =============================================================================
+
+#if defined(GGML_METAL_EMBED_LIBRARY)
+extern const char ggml_metallib_statequant_start[];
+extern const char ggml_metallib_statequant_end[];
+#endif
+
+struct ggml_metal_statequant_damp_kargs {
+    uint32_t H;
+    uint32_t K;
+    uint32_t V;
+    uint32_t outlier_k;
+    float    scale;
+    uint32_t has_head_mask;
+    uint32_t has_outliers;
+    uint32_t pad;
+};
+
+struct ggml_metal_statequant_leap_kargs {
+    uint32_t H;
+    uint32_t K;
+    uint32_t V;
+    uint32_t n_comp;
+    float    scale;
+    uint32_t write_window_f32;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+static pthread_mutex_t             g_sq_metal_mu   = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLDevice>               g_sq_metal_dev  = nil;
+static id<MTLComputePipelineState> g_sq_pso_damp_2 = nil;
+static id<MTLComputePipelineState> g_sq_pso_damp_4 = nil;
+static id<MTLComputePipelineState> g_sq_pso_leap_2 = nil;
+static id<MTLComputePipelineState> g_sq_pso_leap_4 = nil;
+
+static void ggml_metal_statequant_release_pipelines_locked(void) {
+    if (g_sq_pso_damp_2) { [g_sq_pso_damp_2 release]; g_sq_pso_damp_2 = nil; }
+    if (g_sq_pso_damp_4) { [g_sq_pso_damp_4 release]; g_sq_pso_damp_4 = nil; }
+    if (g_sq_pso_leap_2) { [g_sq_pso_leap_2 release]; g_sq_pso_leap_2 = nil; }
+    if (g_sq_pso_leap_4) { [g_sq_pso_leap_4 release]; g_sq_pso_leap_4 = nil; }
+    if (g_sq_metal_dev)  { [g_sq_metal_dev  release]; g_sq_metal_dev  = nil; }
+}
+
+void ggml_metal_statequant_release_device(void * mtl_device) {
+    pthread_mutex_lock(&g_sq_metal_mu);
+    if (!mtl_device || g_sq_metal_dev == (id<MTLDevice>)mtl_device) {
+        ggml_metal_statequant_release_pipelines_locked();
+    }
+    pthread_mutex_unlock(&g_sq_metal_mu);
+}
+
+static bool sq_mtl_buf_ok(struct ggml_metal_buffer_id bid, size_t nbytes) {
+    if (!bid.metal) {
+        return false;
+    }
+    id<MTLBuffer> buf = (id<MTLBuffer>)bid.metal;
+    const NSUInteger len = [buf length];
+    return bid.offs <= (size_t)len && nbytes <= (size_t)len - bid.offs;
+}
+
+static id<MTLLibrary> ggml_metal_statequant_load_library(id<MTLDevice> device) {
+    NSError * err = nil;
+
+    // 1. Try precompiled default.metallib in the app bundle / default library
+    id<MTLLibrary> lib = [device newDefaultLibrary];
+    if (lib) {
+        id<MTLFunction> probe = [lib newFunctionWithName:@"kernel_statequant_damp_int8_gdn_step_4"];
+        if (probe) {
+            [probe release];
+            return lib;
+        }
+        [lib release];
+        lib = nil;
+    }
+
+    // 2. Try precompiled default.metallib next to the running executable (zero Xcode runtime compile)
+    NSString * exe_dir = [[[NSProcessInfo processInfo] arguments][0] stringByDeletingLastPathComponent];
+    if (exe_dir && [exe_dir length] > 0) {
+        NSString * metallib_path = [exe_dir stringByAppendingPathComponent:@"default.metallib"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:metallib_path]) {
+            NSURL * url = [NSURL fileURLWithPath:metallib_path];
+            lib = [device newLibraryWithURL:url error:&err];
+            if (!lib && err) {
+                fprintf(stderr, "ggml_metal_statequant: failed to load %s: %s\n",
+                        [metallib_path UTF8String], [[err localizedDescription] UTF8String]);
+                err = nil;
+            }
+            if (lib) {
+                id<MTLFunction> probe = [lib newFunctionWithName:@"kernel_statequant_damp_int8_gdn_step_4"];
+                if (probe) {
+                    [probe release];
+                    return lib;
+                }
+                [lib release];
+                lib = nil;
+            }
+        }
+    }
+
+#if defined(GGML_METAL_EMBED_LIBRARY)
+    // 3. Embedded in-memory Metal library source (compiled at build time into __DATA,__ggml_metallib)
+    const size_t src_len = (size_t)(ggml_metallib_statequant_end - ggml_metallib_statequant_start);
+    if (src_len > 0u) {
+        NSString * src = [[NSString alloc] initWithBytesNoCopy:(void *)ggml_metallib_statequant_start
+                                                        length:src_len
+                                                      encoding:NSUTF8StringEncoding
+                                                  freeWhenDone:NO];
+        if (src) {
+            MTLCompileOptions * opts = [[MTLCompileOptions alloc] init];
+            opts.fastMathEnabled = YES;
+            lib = [device newLibraryWithSource:src options:opts error:&err];
+            [opts release];
+            [src release];
+            if (lib) {
+                return lib;
+            }
+            if (err) {
+                fprintf(stderr, "ggml_metal_statequant: failed to compile embedded statequant.metal: %s\n",
+                        [[err localizedDescription] UTF8String]);
+            }
+        }
+    }
+#endif
+
+    return nil;
+}
+
+static bool ggml_metal_statequant_ensure_pipelines_locked(id<MTLDevice> device) {
+    if (!device) {
+        return false;
+    }
+    if (g_sq_metal_dev == device &&
+        g_sq_pso_damp_2 != nil && g_sq_pso_damp_4 != nil &&
+        g_sq_pso_leap_2 != nil && g_sq_pso_leap_4 != nil) {
+        return true;
+    }
+
+    // Release any previously cached pipelines / device before creating new ones (strict MRR)
+    ggml_metal_statequant_release_pipelines_locked();
+
+    bool ok = false;
+    @autoreleasepool {
+        id<MTLLibrary> lib = ggml_metal_statequant_load_library(device);
+        if (!lib) {
+            return false;
+        }
+
+        id<MTLFunction> f_d2 = [lib newFunctionWithName:@"kernel_statequant_damp_int8_gdn_step_2"];
+        id<MTLFunction> f_d4 = [lib newFunctionWithName:@"kernel_statequant_damp_int8_gdn_step_4"];
+        id<MTLFunction> f_l2 = [lib newFunctionWithName:@"kernel_statequant_leap_int4_gdn_step_2"];
+        id<MTLFunction> f_l4 = [lib newFunctionWithName:@"kernel_statequant_leap_int4_gdn_step_4"];
+
+        NSError * err_d2 = nil;
+        NSError * err_d4 = nil;
+        NSError * err_l2 = nil;
+        NSError * err_l4 = nil;
+        id<MTLComputePipelineState> p_d2 = f_d2 ? [device newComputePipelineStateWithFunction:f_d2 error:&err_d2] : nil;
+        id<MTLComputePipelineState> p_d4 = f_d4 ? [device newComputePipelineStateWithFunction:f_d4 error:&err_d4] : nil;
+        id<MTLComputePipelineState> p_l2 = f_l2 ? [device newComputePipelineStateWithFunction:f_l2 error:&err_l2] : nil;
+        id<MTLComputePipelineState> p_l4 = f_l4 ? [device newComputePipelineStateWithFunction:f_l4 error:&err_l4] : nil;
+
+        if (f_d2) [f_d2 release];
+        if (f_d4) [f_d4 release];
+        if (f_l2) [f_l2 release];
+        if (f_l4) [f_l4 release];
+        [lib release];
+
+        if (p_d2 && p_d4 && p_l2 && p_l4) {
+            g_sq_metal_dev  = [device retain];
+            g_sq_pso_damp_2 = p_d2;
+            g_sq_pso_damp_4 = p_d4;
+            g_sq_pso_leap_2 = p_l2;
+            g_sq_pso_leap_4 = p_l4;
+            ok = true;
+        } else {
+            NSError * first_err = err_d2 ? err_d2 : (err_d4 ? err_d4 : (err_l2 ? err_l2 : err_l4));
+            fprintf(stderr, "ggml_metal_statequant: failed to create one or more statequant compute pipelines%s%s\n",
+                    first_err ? ": " : "",
+                    first_err ? [[first_err localizedDescription] UTF8String] : "");
+            if (p_d2) [p_d2 release];
+            if (p_d4) [p_d4 release];
+            if (p_l2) [p_l2 release];
+            if (p_l4) [p_l4 release];
+        }
+    }
+    return ok;
+}
+
+bool ggml_metal_statequant_damp_int8_step(
+        void *                      mtl_device,
+        void *                      mtl_encoder,
+        const char *                kernel_dir_opt,
+        struct ggml_metal_buffer_id bid_q,
+        struct ggml_metal_buffer_id bid_k,
+        struct ggml_metal_buffer_id bid_v,
+        struct ggml_metal_buffer_id bid_g,
+        struct ggml_metal_buffer_id bid_beta,
+        struct ggml_metal_buffer_id bid_head_mask,
+        struct ggml_metal_buffer_id bid_s_q8,
+        struct ggml_metal_buffer_id bid_s_scale,
+        struct ggml_metal_buffer_id bid_s_fp16,
+        struct ggml_metal_buffer_id bid_outlier_idx,
+        struct ggml_metal_buffer_id bid_outlier_fp16,
+        struct ggml_metal_buffer_id bid_dst,
+        uint32_t                    H,
+        uint32_t                    K,
+        uint32_t                    V,
+        uint32_t                    outlier_k,
+        float                       scale) {
+    (void)kernel_dir_opt;
+    if (!mtl_device || !mtl_encoder || (K != 64u && K != 128u) || H == 0u || V == 0u) {
+        return false;
+    }
+
+    const size_t hk_bytes  = (size_t)H * K * sizeof(float);
+    const size_t hv_f32    = (size_t)H * V * sizeof(float);
+    const size_t hv_f16    = (size_t)H * V * sizeof(uint16_t);
+    const size_t h_f32     = (size_t)H * sizeof(float);
+    const size_t hkv_i8    = (size_t)H * V * K;
+    const size_t hkv_f16   = (size_t)H * V * K * sizeof(uint16_t);
+    const bool has_mask    = bid_head_mask.metal != NULL;
+    const bool has_out     = bid_outlier_idx.metal != NULL && bid_outlier_fp16.metal != NULL && outlier_k > 0u;
+    if (!sq_mtl_buf_ok(bid_q, hk_bytes) ||
+        !sq_mtl_buf_ok(bid_k, hk_bytes) ||
+        !sq_mtl_buf_ok(bid_v, hv_f32) ||
+        !sq_mtl_buf_ok(bid_g, h_f32) ||
+        !sq_mtl_buf_ok(bid_beta, h_f32) ||
+        !sq_mtl_buf_ok(bid_s_q8, hkv_i8) ||
+        !sq_mtl_buf_ok(bid_s_scale, hv_f16) ||
+        !sq_mtl_buf_ok(bid_dst, hv_f32) ||
+        (has_mask && (!sq_mtl_buf_ok(bid_head_mask, (size_t)H) ||
+                      (bid_s_fp16.metal != NULL && !sq_mtl_buf_ok(bid_s_fp16, hkv_f16)))) ||
+        (has_out && (!sq_mtl_buf_ok(bid_outlier_idx, (size_t)H * outlier_k * sizeof(uint16_t)) ||
+                     !sq_mtl_buf_ok(bid_outlier_fp16, (size_t)H * outlier_k * V * sizeof(uint16_t))))) {
+        return false;
+    }
+
+    id<MTLDevice> dev = (id<MTLDevice>)mtl_device;
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)mtl_encoder;
+
+    pthread_mutex_lock(&g_sq_metal_mu);
+    const bool ready = ggml_metal_statequant_ensure_pipelines_locked(dev);
+    id<MTLComputePipelineState> pso = ready ? [((K == 64u) ? g_sq_pso_damp_2 : g_sq_pso_damp_4) retain] : nil;
+    pthread_mutex_unlock(&g_sq_metal_mu);
+
+    if (!pso) {
+        return false;
+    }
+
+    struct ggml_metal_statequant_damp_kargs args = {
+        H, K, V, outlier_k, scale,
+        bid_head_mask.metal != NULL ? 1u : 0u,
+        (bid_outlier_idx.metal != NULL && bid_outlier_fp16.metal != NULL && outlier_k > 0u) ? 1u : 0u,
+        0u
+    };
+
+    id<MTLBuffer> fallback_buf = (id<MTLBuffer>)bid_s_q8.metal;
+    [enc setComputePipelineState:pso];
+    [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)bid_q.metal            offset:bid_q.offs            atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)bid_k.metal            offset:bid_k.offs            atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)bid_v.metal            offset:bid_v.offs            atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)bid_g.metal            offset:bid_g.offs            atIndex:4];
+    [enc setBuffer:(id<MTLBuffer>)bid_beta.metal         offset:bid_beta.offs         atIndex:5];
+    [enc setBuffer:(bid_head_mask.metal    ? (id<MTLBuffer>)bid_head_mask.metal    : fallback_buf) offset:(bid_head_mask.metal    ? bid_head_mask.offs    : 0) atIndex:6];
+    [enc setBuffer:(id<MTLBuffer>)bid_s_q8.metal         offset:bid_s_q8.offs         atIndex:7];
+    [enc setBuffer:(id<MTLBuffer>)bid_s_scale.metal      offset:bid_s_scale.offs      atIndex:8];
+    [enc setBuffer:(bid_s_fp16.metal       ? (id<MTLBuffer>)bid_s_fp16.metal       : fallback_buf) offset:(bid_s_fp16.metal       ? bid_s_fp16.offs       : 0) atIndex:9];
+    [enc setBuffer:(bid_outlier_idx.metal  ? (id<MTLBuffer>)bid_outlier_idx.metal  : fallback_buf) offset:(bid_outlier_idx.metal  ? bid_outlier_idx.offs  : 0) atIndex:10];
+    [enc setBuffer:(bid_outlier_fp16.metal ? (id<MTLBuffer>)bid_outlier_fp16.metal : fallback_buf) offset:(bid_outlier_fp16.metal ? bid_outlier_fp16.offs : 0) atIndex:11];
+    [enc setBuffer:(id<MTLBuffer>)bid_dst.metal          offset:bid_dst.offs          atIndex:12];
+
+    const NSUInteger nsg_cols = 4;
+    MTLSize tg_size   = MTLSizeMake(32, nsg_cols, 1);
+    MTLSize grid_size = MTLSizeMake((V + nsg_cols - 1) / nsg_cols, H, 1);
+    [enc dispatchThreadgroups:grid_size threadsPerThreadgroup:tg_size];
+    [pso release];
+    return true;
+}
+
+bool ggml_metal_statequant_leap_int4_step(
+        void *                      mtl_device,
+        void *                      mtl_encoder,
+        const char *                kernel_dir_opt,
+        struct ggml_metal_buffer_id bid_q,
+        struct ggml_metal_buffer_id bid_k,
+        struct ggml_metal_buffer_id bid_v,
+        struct ggml_metal_buffer_id bid_g,
+        struct ggml_metal_buffer_id bid_beta,
+        struct ggml_metal_buffer_id bid_s_q4,
+        struct ggml_metal_buffer_id bid_s_gscale,
+        struct ggml_metal_buffer_id bid_comp_slots,
+        struct ggml_metal_buffer_id bid_window_f32,
+        struct ggml_metal_buffer_id bid_dst,
+        uint32_t                    H,
+        uint32_t                    K,
+        uint32_t                    V,
+        uint32_t                    n_comp,
+        float                       scale) {
+    (void)kernel_dir_opt;
+    if (!mtl_device || !mtl_encoder || (K != 64u && K != 128u) || H == 0u || V == 0u) {
+        return false;
+    }
+
+    const size_t hk_bytes   = (size_t)H * K * sizeof(float);
+    const size_t hv_f32     = (size_t)H * V * sizeof(float);
+    const size_t h_f32      = (size_t)H * sizeof(float);
+    const size_t hkv_q4     = (size_t)H * V * (K / 2u);
+    const size_t hkv_gsc    = (size_t)H * V * (K / 32u) * sizeof(uint16_t);
+    const size_t hkv_f32    = (size_t)H * V * K * sizeof(float);
+    const size_t comp_bytes = (size_t)H * n_comp * 8u;
+    if (!sq_mtl_buf_ok(bid_q, hk_bytes) ||
+        !sq_mtl_buf_ok(bid_k, hk_bytes) ||
+        !sq_mtl_buf_ok(bid_v, hv_f32) ||
+        !sq_mtl_buf_ok(bid_g, h_f32) ||
+        !sq_mtl_buf_ok(bid_beta, h_f32) ||
+        !sq_mtl_buf_ok(bid_s_q4, hkv_q4) ||
+        !sq_mtl_buf_ok(bid_s_gscale, hkv_gsc) ||
+        !sq_mtl_buf_ok(bid_dst, hv_f32) ||
+        (bid_comp_slots.metal != NULL && n_comp > 0u && !sq_mtl_buf_ok(bid_comp_slots, comp_bytes)) ||
+        (bid_window_f32.metal != NULL && !sq_mtl_buf_ok(bid_window_f32, hkv_f32))) {
+        return false;
+    }
+
+    id<MTLDevice> dev = (id<MTLDevice>)mtl_device;
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)mtl_encoder;
+
+    pthread_mutex_lock(&g_sq_metal_mu);
+    const bool ready = ggml_metal_statequant_ensure_pipelines_locked(dev);
+    id<MTLComputePipelineState> pso = ready ? [((K == 64u) ? g_sq_pso_leap_2 : g_sq_pso_leap_4) retain] : nil;
+    pthread_mutex_unlock(&g_sq_metal_mu);
+
+    if (!pso) {
+        return false;
+    }
+
+    struct ggml_metal_statequant_leap_kargs args = {
+        H, K, V,
+        bid_comp_slots.metal != NULL ? n_comp : 0u,
+        scale,
+        bid_window_f32.metal != NULL ? 1u : 0u,
+        0u, 0u
+    };
+
+    id<MTLBuffer> fallback_buf = (id<MTLBuffer>)bid_s_q4.metal;
+    [enc setComputePipelineState:pso];
+    [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)bid_q.metal       offset:bid_q.offs       atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)bid_k.metal       offset:bid_k.offs       atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)bid_v.metal       offset:bid_v.offs       atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)bid_g.metal       offset:bid_g.offs       atIndex:4];
+    [enc setBuffer:(id<MTLBuffer>)bid_beta.metal    offset:bid_beta.offs    atIndex:5];
+    [enc setBuffer:(id<MTLBuffer>)bid_s_q4.metal    offset:bid_s_q4.offs    atIndex:6];
+    [enc setBuffer:(id<MTLBuffer>)bid_s_gscale.metal offset:bid_s_gscale.offs atIndex:7];
+    [enc setBuffer:(bid_comp_slots.metal ? (id<MTLBuffer>)bid_comp_slots.metal : fallback_buf) offset:(bid_comp_slots.metal ? bid_comp_slots.offs : 0) atIndex:8];
+    [enc setBuffer:(bid_window_f32.metal ? (id<MTLBuffer>)bid_window_f32.metal : fallback_buf) offset:(bid_window_f32.metal ? bid_window_f32.offs : 0) atIndex:9];
+    [enc setBuffer:(id<MTLBuffer>)bid_dst.metal     offset:bid_dst.offs     atIndex:10];
+
+    const NSUInteger nsg_cols = 4;
+    MTLSize tg_size   = MTLSizeMake(32, nsg_cols, 1);
+    MTLSize grid_size = MTLSizeMake((V + nsg_cols - 1) / nsg_cols, H, 1);
+    [enc dispatchThreadgroups:grid_size threadsPerThreadgroup:tg_size];
+    [pso release];
+    return true;
+}

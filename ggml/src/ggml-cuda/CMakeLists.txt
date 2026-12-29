@@ -133,7 +133,8 @@ if (CUDAToolkit_FOUND)
         "${CMAKE_CURRENT_SOURCE_DIR}/fattn-tq-qjl.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/nvfp4-moe.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/moe-megakernel.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/mmvq-pq4_2.cu")
+        "${CMAKE_CURRENT_SOURCE_DIR}/mmvq-pq4_2.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/statequant-gdn.cu")
     list(REMOVE_DUPLICATES GGML_SOURCES_CUDA)
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
