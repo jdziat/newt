@@ -421,6 +421,10 @@ void ggml_cuda_statequant_leap_int4_gdn_step(
         int           n_comp,
         float         scale,
         cudaStream_t  stream) {
+    if (n_comp < 0 || n_comp > kStateQuantMaxCompSlots) {
+        GGML_ABORT("statequant_leap_int4_gdn_step: unsupported n_comp=%d (max %d)", n_comp, kStateQuantMaxCompSlots);
+    }
+
     constexpr int kWarps = 4;
     const dim3 grid((V + kWarps - 1) / kWarps, H, 1);
     const dim3 block(kStateQuantWarpSize, kWarps, 1);

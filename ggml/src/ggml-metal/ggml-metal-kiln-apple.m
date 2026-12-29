@@ -73,10 +73,7 @@ ggml_metal_kiln_apple_t ggml_metal_kiln_apple_init(void * mtl_device, void * mtl
     return ctx;
 }
 
-static void ggml_metal_statequant_release_pipelines(void);
-
 void ggml_metal_kiln_apple_free(ggml_metal_kiln_apple_t ctx) {
-    ggml_metal_statequant_release_pipelines();
     if (!ctx) {
         return;
     }
@@ -533,12 +530,6 @@ static void ggml_metal_statequant_release_pipelines_locked(void) {
     if (g_sq_metal_dev)  { [g_sq_metal_dev  release]; g_sq_metal_dev  = nil; }
 }
 
-static void ggml_metal_statequant_release_pipelines(void) {
-    pthread_mutex_lock(&g_sq_metal_mu);
-    ggml_metal_statequant_release_pipelines_locked();
-    pthread_mutex_unlock(&g_sq_metal_mu);
-}
-
 void ggml_metal_statequant_release_device(void * mtl_device) {
     pthread_mutex_lock(&g_sq_metal_mu);
     if (!mtl_device || g_sq_metal_dev == (id<MTLDevice>)mtl_device) {
@@ -638,7 +629,6 @@ static bool ggml_metal_statequant_ensure_pipelines_locked(id<MTLDevice> device) 
 
     bool ok = false;
     @autoreleasepool {
-        NSError * err = nil;
         id<MTLLibrary> lib = ggml_metal_statequant_load_library(device);
         if (!lib) {
             return false;
@@ -649,10 +639,14 @@ static bool ggml_metal_statequant_ensure_pipelines_locked(id<MTLDevice> device) 
         id<MTLFunction> f_l2 = [lib newFunctionWithName:@"kernel_statequant_leap_int4_gdn_step_2"];
         id<MTLFunction> f_l4 = [lib newFunctionWithName:@"kernel_statequant_leap_int4_gdn_step_4"];
 
-        id<MTLComputePipelineState> p_d2 = f_d2 ? [device newComputePipelineStateWithFunction:f_d2 error:&err] : nil;
-        id<MTLComputePipelineState> p_d4 = f_d4 ? [device newComputePipelineStateWithFunction:f_d4 error:&err] : nil;
-        id<MTLComputePipelineState> p_l2 = f_l2 ? [device newComputePipelineStateWithFunction:f_l2 error:&err] : nil;
-        id<MTLComputePipelineState> p_l4 = f_l4 ? [device newComputePipelineStateWithFunction:f_l4 error:&err] : nil;
+        NSError * err_d2 = nil;
+        NSError * err_d4 = nil;
+        NSError * err_l2 = nil;
+        NSError * err_l4 = nil;
+        id<MTLComputePipelineState> p_d2 = f_d2 ? [device newComputePipelineStateWithFunction:f_d2 error:&err_d2] : nil;
+        id<MTLComputePipelineState> p_d4 = f_d4 ? [device newComputePipelineStateWithFunction:f_d4 error:&err_d4] : nil;
+        id<MTLComputePipelineState> p_l2 = f_l2 ? [device newComputePipelineStateWithFunction:f_l2 error:&err_l2] : nil;
+        id<MTLComputePipelineState> p_l4 = f_l4 ? [device newComputePipelineStateWithFunction:f_l4 error:&err_l4] : nil;
 
         if (f_d2) [f_d2 release];
         if (f_d4) [f_d4 release];
@@ -668,9 +662,10 @@ static bool ggml_metal_statequant_ensure_pipelines_locked(id<MTLDevice> device) 
             g_sq_pso_leap_4 = p_l4;
             ok = true;
         } else {
+            NSError * first_err = err_d2 ? err_d2 : (err_d4 ? err_d4 : (err_l2 ? err_l2 : err_l4));
             fprintf(stderr, "ggml_metal_statequant: failed to create one or more statequant compute pipelines%s%s\n",
-                    err ? ": " : "",
-                    err ? [[err localizedDescription] UTF8String] : "");
+                    first_err ? ": " : "",
+                    first_err ? [[first_err localizedDescription] UTF8String] : "");
             if (p_d2) [p_d2 release];
             if (p_d4) [p_d4 release];
             if (p_l2) [p_l2 release];

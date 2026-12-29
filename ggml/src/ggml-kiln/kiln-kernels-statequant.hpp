@@ -11,14 +11,16 @@
 //      Fused DAMP INT8 dequantize -> Gated DeltaNet recurrence update ->
 //      dynamic per-column FP16 scale recompute -> in-place symmetric INT8 repack.
 //      Grid = { V, H, 1 }, WG = { 32, 1, 1 } (GFX11) / { 64, 1, 1 } (GFX9 w/ lanes 0..31).
-//      Handles K = 128 (4 elements per lane in registers, zero spills).
+//      Precondition (caller-enforced): K == 128 (4 elements per lane in registers, zero spills).
+//      Any other K exits the kernel early without modifying state or dst.
 //
 //   2. statequant_leap_int4_gdn_step :
 //      Fused LeapQuant INT4 signed-nibble (offset-8, group-32 FP16 scale)
 //      dequantize -> Gated DeltaNet recurrence update -> optional window FP32
 //      staging store (when s_f32_out_va != 0) OR in-place boundary INT4 repack.
 //      Grid = { V, H, 1 }, WG = { 32, 1, 1 } (GFX11) / { 64, 1, 1 } (GFX9 w/ lanes 0..31).
-//      Handles K = 128 (4 groups of 32 elements, 1 group element per lane).
+//      Precondition (caller-enforced): K == 128 (4 groups of 32 elements, 1 element per lane).
+//      Any other K exits the kernel early without modifying state or dst.
 // =============================================================================
 
 #include <cstdint>
@@ -27,44 +29,44 @@
 namespace ggml_kiln {
 
 struct alignas(8) ka_statequant_damp_int8_t {
-    uint64_t q_va;       // 0x00: [H, K] F32
-    uint64_t k_va;       // 0x08: [H, K] F32
+    uint64_t q_va;       // 0x00: [H, 128] F32 (caller precondition: K == 128)
+    uint64_t k_va;       // 0x08: [H, 128] F32
     uint64_t v_va;       // 0x10: [H, V] F32
     uint64_t g_va;       // 0x18: [H]    F32 (log-decay g_h)
     uint64_t beta_va;    // 0x20: [H]    F32 (write gate beta_h)
-    uint64_t s_q8_va;    // 0x28: [H, V, K] int8_t (column-contiguous transposed state)
+    uint64_t s_q8_va;    // 0x28: [H, V, 128] int8_t (column-contiguous transposed state)
     uint64_t s_scale_va; // 0x30: [H, V] uint16_t (FP16 per-column scale)
     uint64_t dst_va;     // 0x38: [H, V] F32 output y
     uint32_t H;          // 0x40
-    uint32_t K;          // 0x44 (128)
+    uint32_t K;          // 0x44 (must be 128; kernel guards K == 128)
     uint32_t V;          // 0x48
     float    scale;      // 0x4c (1 / sqrt(K))
 };
 static_assert(sizeof(ka_statequant_damp_int8_t) == 80, "ka_statequant_damp_int8_t size");
 
 struct alignas(8) ka_statequant_leap_int4_t {
-    uint64_t q_va;         // 0x00: [H, K] F32
-    uint64_t k_va;         // 0x08: [H, K] F32
+    uint64_t q_va;         // 0x00: [H, 128] F32 (caller precondition: K == 128)
+    uint64_t k_va;         // 0x08: [H, 128] F32
     uint64_t v_va;         // 0x10: [H, V] F32
     uint64_t g_va;         // 0x18: [H]    F32 (log-decay g_h)
     uint64_t beta_va;      // 0x20: [H]    F32 (write gate beta_h)
-    uint64_t s_q4_va;      // 0x28: [H, V, K/2] uint8_t (packed offset-8 signed nibbles)
-    uint64_t s_scale_va;   // 0x30: [H, V, K/32] uint16_t (FP16 group-32 scales)
+    uint64_t s_q4_va;      // 0x28: [H, V, 64] uint8_t (packed offset-8 signed nibbles)
+    uint64_t s_scale_va;   // 0x30: [H, V, 4] uint16_t (FP16 group-32 scales)
     uint64_t dst_va;       // 0x38: [H, V] F32 output y
     uint32_t H;            // 0x40
-    uint32_t K;            // 0x44 (128)
+    uint32_t K;            // 0x44 (must be 128; kernel guards K == 128)
     uint32_t V;            // 0x48
     float    scale;        // 0x4c (1 / sqrt(K))
-    uint64_t s_f32_out_va; // 0x50: optional [H, V, K] F32 window staging buffer (0 = repack INT4 in-place)
+    uint64_t s_f32_out_va; // 0x50: optional [H, V, 128] F32 window staging buffer (0 = repack INT4 in-place)
 };
 static_assert(sizeof(ka_statequant_leap_int4_t) == 88, "ka_statequant_leap_int4_t size");
 
 struct alignas(8) ka_statequant_pack_t {
-    uint64_t f32_va;   // 0x00: [H, V, 128] F32
+    uint64_t f32_va;   // 0x00: [H, V, 128] F32 (caller precondition: K == 128)
     uint64_t q_va;     // 0x08: [H, V, 128] int8_t (DAMP) or [H, V, 64] uint8_t (LEAP)
     uint64_t scale_va; // 0x10: [H, V] uint16_t (DAMP) or [H, V, 4] uint16_t (LEAP)
     uint32_t H;        // 0x18
-    uint32_t K;        // 0x1c (128)
+    uint32_t K;        // 0x1c (must be 128; kernel guards K == 128)
     uint32_t V;        // 0x20
     uint32_t pad;      // 0x24
 };

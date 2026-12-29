@@ -28,6 +28,8 @@ static inline bool sq_read_pod(const uint8_t * data, size_t len, size_t & off, T
     return true;
 }
 
+// Infers (H, K, V) for encoding only; H, K, V are stored explicitly inside the
+// serialized SLSQ header so decode never re-infers them.
 static bool infer_gdn_state_shape(
         const llama_hparams & hparams,
         size_t                n_floats,
@@ -126,6 +128,8 @@ public:
                 ggml_backend_tensor_get(tensor, chunk.payload.data(), offset, size);
             } else if (tensor->data != nullptr) {
                 std::memcpy(chunk.payload.data(), static_cast<const uint8_t *>(tensor->data) + offset, size);
+            } else {
+                throw std::runtime_error("statequant: cannot serialize tensor with null backing storage");
             }
         }
         chunks_.push_back(std::move(chunk));
