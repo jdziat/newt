@@ -1083,6 +1083,34 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // Hybrid-CLS-v2 QSA / k-pool indexer memory controls
+    // Returns model's indexer kpool size (e.g. 64 for Qwen4-35B-A3B, 0 if model has no k-pool indexer).
+    LLAMA_API uint32_t llama_model_indexer_kpool(const struct llama_model * model);
+
+    // Mask the given pool indices to -INFINITY in QSA attention for `seq_id` (0% ghosting on update_diff).
+    // Returns true if the active memory supports native pool tombstoning (llama_memory_hybrid_idx), false otherwise.
+    LLAMA_API bool llama_memory_tombstone_pools(
+            llama_memory_t   mem,
+            llama_seq_id     seq_id,
+            const uint32_t * pool_indices,
+            size_t           n_pools);
+
+    // Clear all pool tombstones for `seq_id` (or all sequences when seq_id < 0).
+    LLAMA_API void llama_memory_clear_pool_tombstones(
+            llama_memory_t mem,
+            llama_seq_id   seq_id);
+
+    // Returns the number of active tombstoned pools for `seq_id`.
+    LLAMA_API size_t llama_memory_get_pool_tombstone_count(
+            llama_memory_t mem,
+            llama_seq_id   seq_id);
+
+    // Attach an HKV-L4 tiered KV store directory to a hybrid-idx memory (no-op returning false on other memories).
+    LLAMA_API bool llama_memory_attach_hkv_l4(
+            llama_memory_t mem,
+            const char *   l4_dir,
+            size_t         l2_budget_bytes);
+
     //
     // State / sessions
     //

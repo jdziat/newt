@@ -2493,15 +2493,23 @@ public:
         mctx(mctx), kpool(kpool), n_pool_dense_max(n_pool_dense_max) {}
     virtual ~llm_graph_input_kpool() = default;
 
+    static bool env_flag_enabled(const char * name) {
+        const char * v = std::getenv(name);
+        return v != nullptr && v[0] != '\0' &&
+               std::strcmp(v, "0") != 0 &&
+               std::strcmp(v, "false") != 0 &&
+               std::strcmp(v, "FALSE") != 0;
+    }
+
     static bool want_dense_bypass(const llama_memory_hybrid_idx_context * mctx, uint32_t n_pool_dense_max) {
-        static const bool no_qsa_dense_bypass = (std::getenv("LLAMA_NO_QSA_DENSE_BYPASS") != nullptr);
+        static const bool no_qsa_dense_bypass = env_flag_enabled("LLAMA_NO_QSA_DENSE_BYPASS");
         return !no_qsa_dense_bypass && n_pool_dense_max > 0 &&
                !mctx->has_any_pool_tombstones() &&
                mctx->get_n_kpool_ub() <= n_pool_dense_max;
     }
 
     static uint32_t effective_top_k_pools(uint32_t base_top_k_pools, uint32_t n_pool_active, uint32_t n_pool_padded) {
-        static const bool adaptive_topk = (std::getenv("LLAMA_QSA_ADAPTIVE_TOPK") != nullptr);
+        static const bool adaptive_topk = env_flag_enabled("LLAMA_QSA_ADAPTIVE_TOPK");
         const uint32_t budget = adaptive_topk
                 ? llama_adaptive_qsa_top_k_pools(base_top_k_pools, n_pool_active)
                 : base_top_k_pools;

@@ -147,8 +147,51 @@ int main() {
         pref.flush();
         const auto pst = pref.get_stats();
         CLS_CHECK(pst.loaded && pst.predictions == 1 && pst.prefetches_enqueued == 1 && pst.pages_prefetched > 0);
+        const auto specs = pref.get_layer_specs();
+        CLS_CHECK(specs.size() == 1 && specs[0].src_layer == 0 && specs[0].dst_layer == 3 && specs[0].d_in == kDIn && specs[0].d_q == kDQ);
         std::printf("[PASS] Lookahead Prefetcher 3-layer-ahead SLKP sidecar + async prefetch (%llu pages prefetched)\n",
                     (unsigned long long) pst.pages_prefetched);
+
+        // 5. GPU-backed ContextManager: register_gpu_context -> register_gpu_diff -> evict -> L4 hot_state restore + SLKP trigger
+        llama_hkv_l4_config gcfg;
+        gcfg.l4_dir               = (root / "gpu_ctx_l4").string();
+        gcfg.l2_vram_budget_bytes = 256 * 1024;
+        gcfg.l3_host_budget_bytes = 256 * 1024;
+        llama_cls_context_manager gmgr(gcfg);
+        CLS_CHECK(gmgr.load_lookahead_sidecar(sidecar.string(), err));
+
+        std::vector<llama_cls_file_span> spans(2);
+        spans[0].path = "a.py"; spans[0].pool_start = 0; spans[0].pool_count = 1; spans[0].token_start = 0;  spans[0].token_count = 64; spans[0].tokens.assign(64, 101);
+        spans[1].path = "b.py"; spans[1].pool_start = 1; spans[1].pool_count = 1; spans[1].token_start = 64; spans[1].token_count = 64; spans[1].tokens.assign(64, 202);
+        std::vector<int32_t> toks(128, 101);
+        std::fill(toks.begin() + 64, toks.end(), 202);
+        std::vector<uint8_t> fake_state(4096, 0x5A);
+
+        llama_cls_context_info g0;
+        CLS_CHECK(gmgr.register_gpu_context(spans, toks, fake_state, 64, true, false, true, 12.5, g0, err));
+        CLS_CHECK(g0.prefilled_on_gpu && g0.native_kpool && g0.total_tokens == 128 && g0.total_pools == 2 && g0.hot_state_bytes == 4096);
+
+        std::vector<int32_t> child_toks = toks;
+        child_toks.resize(192, 303);
+        std::vector<uint8_t> child_state(6144, 0x7C);
+        llama_cls_context_info g1;
+        CLS_CHECK(gmgr.register_gpu_diff(g0.context_id, spans, { 1u }, child_toks, child_state, 64, true, false, 1.4, g1, err));
+        CLS_CHECK(g1.tombstoned_pools == 1 && g1.total_tokens == 192 && g1.parent_context_id == g0.context_id);
+
+        // Evict to 0 B active VRAM, then verify hot_state.bin still restores byte-identically from L4!
+        CLS_CHECK(gmgr.evict_vram(g1.context_id, err));
+        llama_cls_context_info g1_ev;
+        CLS_CHECK(gmgr.get_context(g1.context_id, g1_ev) && g1_ev.active_vram_bytes == 0);
+        llama_hkv_l4_hot_state restored;
+        CLS_CHECK(gmgr.load_gpu_hot_state(g1.segment_id, restored, err));
+        CLS_CHECK(restored.deltanet_ssm == child_state && restored.tombstoned_pools.size() == 1 && restored.tombstoned_pools[0] == 1u);
+
+        // Trigger SLKP lookahead prefetch against registered context segment
+        gmgr.trigger_lookahead_prefetch(g1.segment_id, 4);
+        const auto mlst = gmgr.lookahead_stats();
+        CLS_CHECK(mlst.loaded && mlst.predictions >= 1 && mlst.pages_prefetched >= 1);
+        std::printf("[PASS] GPU ContextManager register/diff/evict/L4-restore + SLKP lookahead (%llu pages)\n",
+                    (unsigned long long) mlst.pages_prefetched);
     }
 
     fs::remove_all(root, ec);

@@ -155,6 +155,11 @@ struct server_routes {
     server_http_context::handler_t post_lora_adapters;
     server_http_context::handler_t post_ocr;
     server_http_context::handler_t post_spec_verify_tree;
+    server_http_context::handler_t post_cls_prefill_files;
+    server_http_context::handler_t post_cls_update_diff;
+    server_http_context::handler_t post_cls_evict;
+    server_http_context::handler_t get_cls_context;
+    server_http_context::handler_t get_cls_stats;
 
     // to be used in router mode
     json get_model_info() const;

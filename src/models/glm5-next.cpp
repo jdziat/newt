@@ -1,5 +1,25 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-cls-v2.h"
+
+#include <cstdlib>
+#include <cstring>
+
+static bool glm5_next_adaptive_topk_enabled() {
+    const char * v = std::getenv("LLAMA_QSA_ADAPTIVE_TOPK");
+    return v != nullptr && v[0] != '\0' &&
+           std::strcmp(v, "0") != 0 &&
+           std::strcmp(v, "false") != 0 &&
+           std::strcmp(v, "FALSE") != 0;
+}
+
+static int64_t glm5_next_effective_top_k_pools(uint32_t base_pools, int64_t n_pool) {
+    static const bool adaptive = glm5_next_adaptive_topk_enabled();
+    const uint32_t budget = adaptive
+            ? llama_adaptive_qsa_top_k_pools(base_pools, (uint32_t) std::max<int64_t>(0, n_pool))
+            : base_pools;
+    return std::min<int64_t>(n_pool, std::max<int64_t>(1, (int64_t) budget));
+}
 
 // GLM5-Next (GLM-5.3-Flash): hybrid KDA (linear) + nope MLA with a k-pool DSA indexer,
 // mHC residual streams, DeepSeek-style MoE.
@@ -353,7 +373,7 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
 
     // selection width: the top pools plus the optional tail, also the sparse attention bound
     {
-        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+        const int64_t n_top_pool = glm5_next_effective_top_k_pools(hparams.indexer_top_k / kpool, n_pool);
         const int64_t n_sel      = kpool*n_top_pool + (hparams.indexer_kpool_select_tail ? kpool - 1 : 0);
         inp->n_sel = (uint32_t) n_sel;
 
@@ -985,7 +1005,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
         cb(score, "indexer_score", il);
 
-        const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+        const int64_t n_top_pool = glm5_next_effective_top_k_pools(hparams.indexer_top_k / kpool, n_pool);
         ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], UNORDERED
 
         // keep the cells of the live picked pools and the tail, -inf elsewhere

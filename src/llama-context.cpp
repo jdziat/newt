@@ -13,6 +13,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-dsv4.h"
 #include "llama-memory-recurrent.h"
@@ -7766,6 +7767,78 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     }
 
     return mem->get_can_shift();
+}
+
+uint32_t llama_model_indexer_kpool(const struct llama_model * model) {
+    if (!model) {
+        return 0;
+    }
+    return model->hparams.indexer_kpool;
+}
+
+bool llama_memory_tombstone_pools(
+        llama_memory_t   mem,
+        llama_seq_id     seq_id,
+        const uint32_t * pool_indices,
+        size_t           n_pools) {
+    if (!mem) {
+        return false;
+    }
+    auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(mem);
+    if (!idx) {
+        return false;
+    }
+    if (pool_indices != nullptr && n_pools > 0) {
+        std::vector<uint32_t> vec(pool_indices, pool_indices + n_pools);
+        idx->tombstone_pools(seq_id, vec);
+    }
+    return true;
+}
+
+void llama_memory_clear_pool_tombstones(
+        llama_memory_t mem,
+        llama_seq_id   seq_id) {
+    if (!mem) {
+        return;
+    }
+    if (auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
+        idx->clear_pool_tombstones(seq_id);
+    }
+}
+
+size_t llama_memory_get_pool_tombstone_count(
+        llama_memory_t mem,
+        llama_seq_id   seq_id) {
+    if (!mem) {
+        return 0;
+    }
+    if (auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(mem)) {
+        return idx->get_pool_tombstones(seq_id).size();
+    }
+    return 0;
+}
+
+bool llama_memory_attach_hkv_l4(
+        llama_memory_t mem,
+        const char *   l4_dir,
+        size_t         l2_budget_bytes) {
+    if (!mem || !l4_dir || l4_dir[0] == '\0') {
+        return false;
+    }
+    auto * idx = dynamic_cast<llama_memory_hybrid_idx *>(mem);
+    if (!idx) {
+        return false;
+    }
+    llama_hkv_l4_config cfg;
+    cfg.l4_dir = l4_dir;
+    if (l2_budget_bytes > 0) {
+        cfg.l2_vram_budget_bytes = l2_budget_bytes;
+    }
+    if (idx->get_kpool() > 0) {
+        cfg.pool_size_tokens = idx->get_kpool();
+    }
+    idx->attach_hkv_l4(cfg);
+    return true;
 }
 
 bool llama_memory_supports_checkpoint(llama_memory_t mem) {
