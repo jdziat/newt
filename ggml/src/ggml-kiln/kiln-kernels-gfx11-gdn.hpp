@@ -1751,38 +1751,67 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
     // Pre-load all 4 G[ct*16 + lane16] ONCE into v[40:43], write P_f16 to wave-local LDS[0..8191],
     // then 4x ds_load_b128 + 4x global_store_b128 (replaces 32x uncoalesced global_store_b16, 0 barriers!)
     std::snprintf(buf, sizeof(buf),
+        "  v_readfirstlane_b32 s64, v49          ; wave (0..3)\n"
+        "  s_waitcnt_depctr depctr_va_sdst(0)\n"
         "  v_lshlrev_b32_e32 v89, 7, v59         ; w_row0 * 128\n"
         "  v_lshlrev_b32_e32 v85, 1, v51         ; lane16 * 2\n"
         "  v_add_nc_u32_e32  v89, v89, v85\n"
         "  v_lshlrev_b32_e32 v83, 2, v51         ; lane16 * 4\n"
+        "  v_lshlrev_b32_e32 v81, 2, v59         ; w_row0 * 4\n"
+        "  v_mov_b32_e32 v88, 0\n"
         "  ds_load_b32 v40, v83 offset:%d\n"
         "  ds_load_b32 v41, v83 offset:%d\n"
         "  ds_load_b32 v42, v83 offset:%d\n"
         "  ds_load_b32 v43, v83 offset:%d\n"
+        "  ds_load_b32 v64, v81 offset:%d\n"
+        "  ds_load_b32 v65, v81 offset:%d\n"
+        "  ds_load_b32 v66, v81 offset:%d\n"
+        "  ds_load_b32 v67, v81 offset:%d\n"
+        "  ds_load_b32 v68, v81 offset:%d\n"
+        "  ds_load_b32 v69, v81 offset:%d\n"
+        "  ds_load_b32 v70, v81 offset:%d\n"
+        "  ds_load_b32 v71, v81 offset:%d\n"
         "  s_waitcnt lgkmcnt(0)\n",
-        G_OFF, G_OFF + 64, G_OFF + 128, G_OFF + 192);
+        G_OFF, G_OFF + 64, G_OFF + 128, G_OFF + 192,
+        G_OFF + 0, G_OFF + 8, G_OFF + 16, G_OFF + 24,
+        G_OFF + 32, G_OFF + 40, G_OFF + 48, G_OFF + 56);
     out += buf;
-    for (int r = 0; r < 8; ++r) {
-        std::snprintf(buf, sizeof(buf),
-            "  v_add_nc_u32_e32  v80, %d, v59\n"
-            "  v_lshlrev_b32_e32 v81, 2, v80\n"
-            "  ds_load_b32 v82, v81 offset:%d\n"
-            "  s_waitcnt lgkmcnt(0)\n",
-            r * 2, G_OFF);
-        out += buf;
-        for (int ct = 0; ct < 4; ++ct) {
+    for (int ct = 0; ct < 4; ++ct) {
+        if (ct > 0) {
             std::snprintf(buf, sizeof(buf),
-                "  v_sub_f32_e32 v86, v82, v%d\n"
+                "  s_cmp_lt_u32 s64, %d\n"
+                "  s_cbranch_scc0 .Lwypf_p_ct_%d\n",
+                ct, ct);
+            out += buf;
+            for (int r = 0; r < 8; ++r) {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_store_b16 v89, v88 offset:%d\n",
+                    r * 256 + ct * 32);
+                out += buf;
+            }
+            std::snprintf(buf, sizeof(buf),
+                "  s_branch .Lwypf_p_ctdn_%d\n"
+                ".Lwypf_p_ct_%d:\n",
+                ct, ct);
+            out += buf;
+        }
+        for (int r = 0; r < 8; ++r) {
+            std::snprintf(buf, sizeof(buf),
+                "  v_sub_f32_e32 v86, v%d, v%d\n"
                 "  v_mul_f32_e32 v86, 0x3fb8aa3b, v86\n"
                 "  v_exp_f32_e32 v86, v86\n"
                 "  v_mul_f32_e32 v86, v%d, v86\n"
+                "  v_add_nc_u32_e32 v80, %d, v59\n"
                 "  v_add_nc_u32_e32 v87, %d, v51\n"
                 "  v_cmp_ge_u32_e32 vcc_lo, v80, v87\n"
-                "  v_mov_b32_e32 v88, 0\n"
                 "  v_cndmask_b32_e32 v86, v88, v86, vcc_lo\n"
                 "  v_cvt_f16_f32_e32 v86, v86\n"
                 "  ds_store_b16 v89, v86 offset:%d\n",
-                40 + ct, ct * 8 + r, ct * 16, r * 256 + ct * 32);
+                64 + r, 40 + ct, ct * 8 + r, r * 2, ct * 16, r * 256 + ct * 32);
+            out += buf;
+        }
+        if (ct > 0) {
+            std::snprintf(buf, sizeof(buf), ".Lwypf_p_ctdn_%d:\n", ct);
             out += buf;
         }
     }
@@ -1816,33 +1845,75 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
     out += "  s_barrier\n";
 
     // Scale strictly lower triangle (r > c) of A -> A_lds[0..17407] (stride 272 B = 0 bank conflicts!)
-    std::snprintf(buf, sizeof(buf), "  s_mov_b32 s66, %d\n", T_STRIDE);
+    // Pre-load all 8 G[r] (v[64:71]) + 8 beta[r] (v[72:79]) in 1 batch & skip upper-triangle ct > wave!
+    std::snprintf(buf, sizeof(buf),
+        "  v_readfirstlane_b32 s64, v49          ; wave (0..3)\n"
+        "  s_waitcnt_depctr depctr_va_sdst(0)\n"
+        "  s_mov_b32 s66, %d\n"
+        "  v_lshlrev_b32_e32 v81, 2, v59         ; w_row0 * 4\n"
+        "  v_mul_lo_u32      v84, v59, s66       ; w_row0 * T_STRIDE\n"
+        "  v_lshlrev_b32_e32 v85, 2, v51\n"
+        "  v_add_nc_u32_e32  v84, v84, v85       ; base A_lds addr for r=0\n"
+        "  v_mov_b32_e32     v88, 0\n"
+        "  ds_load_b32 v64, v81 offset:%d\n"
+        "  ds_load_b32 v65, v81 offset:%d\n"
+        "  ds_load_b32 v66, v81 offset:%d\n"
+        "  ds_load_b32 v67, v81 offset:%d\n"
+        "  ds_load_b32 v68, v81 offset:%d\n"
+        "  ds_load_b32 v69, v81 offset:%d\n"
+        "  ds_load_b32 v70, v81 offset:%d\n"
+        "  ds_load_b32 v71, v81 offset:%d\n"
+        "  ds_load_b32 v72, v81 offset:%d\n"
+        "  ds_load_b32 v73, v81 offset:%d\n"
+        "  ds_load_b32 v74, v81 offset:%d\n"
+        "  ds_load_b32 v75, v81 offset:%d\n"
+        "  ds_load_b32 v76, v81 offset:%d\n"
+        "  ds_load_b32 v77, v81 offset:%d\n"
+        "  ds_load_b32 v78, v81 offset:%d\n"
+        "  ds_load_b32 v79, v81 offset:%d\n"
+        "  s_waitcnt lgkmcnt(0)\n",
+        T_STRIDE,
+        G_OFF + 0, G_OFF + 8, G_OFF + 16, G_OFF + 24,
+        G_OFF + 32, G_OFF + 40, G_OFF + 48, G_OFF + 56,
+        BETA_OFF + 0, BETA_OFF + 8, BETA_OFF + 16, BETA_OFF + 24,
+        BETA_OFF + 32, BETA_OFF + 40, BETA_OFF + 48, BETA_OFF + 56);
     out += buf;
-    for (int r = 0; r < 8; ++r) {
-        std::snprintf(buf, sizeof(buf),
-            "  v_add_nc_u32_e32  v80, %d, v59\n"
-            "  v_lshlrev_b32_e32 v81, 2, v80\n"
-            "  ds_load_b32 v82, v81 offset:%d\n"
-            "  ds_load_b32 v83, v81 offset:%d\n"
-            "  v_mul_lo_u32      v84, v80, s66\n"
-            "  v_lshlrev_b32_e32 v85, 2, v51\n"
-            "  v_add_nc_u32_e32  v84, v84, v85\n"
-            "  s_waitcnt lgkmcnt(0)\n",
-            r * 2, G_OFF, BETA_OFF);
-        out += buf;
-        for (int ct = 0; ct < 4; ++ct) {
+    for (int ct = 0; ct < 4; ++ct) {
+        if (ct > 0) {
             std::snprintf(buf, sizeof(buf),
-                "  v_sub_f32_e32 v86, v82, v%d\n"
+                "  s_cmp_lt_u32 s64, %d\n"
+                "  s_cbranch_scc0 .Lwypf_a_ct_%d\n",
+                ct, ct);
+            out += buf;
+            for (int r = 0; r < 8; ++r) {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_store_b32 v84, v88 offset:%d\n",
+                    r * 2 * T_STRIDE + ct * 64);
+                out += buf;
+            }
+            std::snprintf(buf, sizeof(buf),
+                "  s_branch .Lwypf_a_ctdn_%d\n"
+                ".Lwypf_a_ct_%d:\n",
+                ct, ct);
+            out += buf;
+        }
+        for (int r = 0; r < 8; ++r) {
+            std::snprintf(buf, sizeof(buf),
+                "  v_sub_f32_e32 v86, v%d, v%d\n"
                 "  v_mul_f32_e32 v86, 0x3fb8aa3b, v86\n"
                 "  v_exp_f32_e32 v86, v86\n"
-                "  v_mul_f32_e32 v86, v83, v86\n"
                 "  v_mul_f32_e32 v86, v%d, v86\n"
+                "  v_mul_f32_e32 v86, v%d, v86\n"
+                "  v_add_nc_u32_e32 v80, %d, v59\n"
                 "  v_add_nc_u32_e32 v87, %d, v51\n"
                 "  v_cmp_gt_u32_e32 vcc_lo, v80, v87\n"
-                "  v_mov_b32_e32 v88, 0\n"
                 "  v_cndmask_b32_e32 v86, v88, v86, vcc_lo\n"
                 "  ds_store_b32 v84, v86 offset:%d\n",
-                40 + ct, ct * 8 + r, ct * 16, ct * 64);
+                64 + r, 40 + ct, 72 + r, ct * 8 + r, r * 2, ct * 16, r * 2 * T_STRIDE + ct * 64);
+            out += buf;
+        }
+        if (ct > 0) {
+            std::snprintf(buf, sizeof(buf), ".Lwypf_a_ctdn_%d:\n", ct);
             out += buf;
         }
     }

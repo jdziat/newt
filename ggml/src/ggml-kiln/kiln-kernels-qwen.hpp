@@ -4797,8 +4797,8 @@ inline void append_qwen_kernels(std::string & s) {
   s_and_saveexec_b32 s52, vcc_lo
   s_cbranch_execz   .Lrtm_empty_wave
   global_load_b128  v[12:15], v5, s[6:7]
-  global_load_u16   v16, v6, s[32:33]
-  global_load_b32   v17, v7, s[32:33]
+  global_load_u16   v16, v6, s[32:33] slc
+  global_load_b32   v17, v7, s[32:33] slc
   s_mov_b32         exec_lo, s52
 
 .Lrtm_loop:
@@ -4811,8 +4811,8 @@ inline void append_qwen_kernels(std::string & s) {
   s_and_saveexec_b32 s52, vcc_lo
   s_cbranch_execz   .Lrtm_tail_a
   global_load_b128  v[24:27], v5, s[6:7]
-  global_load_u16   v28, v6, s[32:33]
-  global_load_b32   v29, v7, s[32:33]
+  global_load_u16   v28, v6, s[32:33] slc
+  global_load_b32   v29, v7, s[32:33] slc
   s_mov_b32         exec_lo, s52
   s_waitcnt         vmcnt(3)
   ; Compute A (all lanes that issued A had blk_prev < s16; recover mask via blk < s16 + 8)
@@ -4844,8 +4844,8 @@ inline void append_qwen_kernels(std::string & s) {
   s_and_saveexec_b32 s52, vcc_lo
   s_cbranch_execz   .Lrtm_tail_b
   global_load_b128  v[12:15], v5, s[6:7]
-  global_load_u16   v16, v6, s[32:33]
-  global_load_b32   v17, v7, s[32:33]
+  global_load_u16   v16, v6, s[32:33] slc
+  global_load_b32   v17, v7, s[32:33] slc
   s_mov_b32         exec_lo, s52
   s_waitcnt         vmcnt(3)
   s_add_u32         s50, s16, 8
@@ -10283,22 +10283,28 @@ inline void append_qwen_kernels(std::string & s) {
   s_add_u32    s20, s20, s60
   s_addc_u32   s21, s21, s61
 
-  ; lane = v0 & 31, wave = v0 >> 5 (0..7), col0 = wg_z*32 + wave*4
+  ; lane = v0 & 31, wave = v0 >> 5 (0..7 or 0..1), col0 = wg_z*(32 or 8) + wave*4
   v_and_b32_e32     v1,  31, v0           ; lane (0..31)
-  v_lshrrev_b32_e32 v2,  5,  v0           ; wave (0..7)
+  v_lshrrev_b32_e32 v2,  5,  v0           ; wave
   v_lshlrev_b32_e32 v2,  2,  v2           ; wave * 4
-  v_lshl_add_u32    v2,  s4, 5, v2        ; col0 = wg_z*32 + wave*4 (multiple of 4!)
+  s_bitcmp1_b32     s31, 5                ; flags bit 5 = wg64 (8 cols/WG, gz=16)
+  s_cbranch_scc1    .Lgdn4_w64_col
+  v_lshl_add_u32    v2,  s4, 5, v2        ; col0 = wg_z*32 + wave*4
+  s_branch          .Lgdn4_col_ok
+.Lgdn4_w64_col:
+  v_lshl_add_u32    v2,  s4, 3, v2        ; col0 = wg_z*8 + wave*4
+.Lgdn4_col_ok:
   v_lshlrev_b32_e32 v3,  2,  v2           ; col0_bytes = col0 * 4 (16B aligned!)
   v_lshlrev_b32_e32 v40, 4,  v1           ; elem_byte_off = lane * 16
   v_lshlrev_b32_e32 v41, 9,  v2           ; col0 * 512
   v_add_nc_u32_e32  v41, v41, v40         ; state_off0 = col0*512 + lane*16
   v_mov_b32_e32     v42, 0
 
-  ; Load 4 state columns in parallel into v[4:19] + prefetch token 0 (q, k, v, g, beta)!
-  global_load_b128 v[4:7],   v41, s[18:19] offset:0
-  global_load_b128 v[8:11],  v41, s[18:19] offset:512
-  global_load_b128 v[12:15], v41, s[18:19] offset:1024
-  global_load_b128 v[16:19], v41, s[18:19] offset:1536
+  ; Load 4 state columns in parallel into v[4:19] (slc: streaming 60 MB state, protect 32 MB MALL!)
+  global_load_b128 v[4:7],   v41, s[18:19] offset:0 slc
+  global_load_b128 v[8:11],  v41, s[18:19] offset:512 slc
+  global_load_b128 v[12:15], v41, s[18:19] offset:1024 slc
+  global_load_b128 v[16:19], v41, s[18:19] offset:1536 slc
   s_cmp_eq_u32 s27, 0
   s_cbranch_scc1 .Lgdn4_tdone_wait
   global_load_b32  v30,      v42, s[16:17] ; beta[0]
@@ -10549,10 +10555,10 @@ inline void append_qwen_kernels(std::string & s) {
 .Lgdn4_tdone:
   s_bitcmp1_b32 s31, 2
   s_cbranch_scc1 .Lgdn4_end
-  global_store_b128 v41, v[4:7],   s[22:23] offset:0
-  global_store_b128 v41, v[8:11],  s[22:23] offset:512
-  global_store_b128 v41, v[12:15], s[22:23] offset:1024
-  global_store_b128 v41, v[16:19], s[22:23] offset:1536
+  global_store_b128 v41, v[4:7],   s[22:23] offset:0 slc
+  global_store_b128 v41, v[8:11],  s[22:23] offset:512 slc
+  global_store_b128 v41, v[12:15], s[22:23] offset:1024 slc
+  global_store_b128 v41, v[16:19], s[22:23] offset:1536 slc
 
 .Lgdn4_end:
   s_endpgm
