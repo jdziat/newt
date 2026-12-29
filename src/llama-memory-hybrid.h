@@ -5,7 +5,9 @@
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-memory-recurrent.h"
+#include "llama-statequant.h"
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -108,11 +110,48 @@ public:
     // rollback KV cache layers only (recurrent state handled via checkpoint/restore)
     bool seq_rm_attn_only(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
+    // StateQuant transparent recurrent-state compression & telemetry
+    struct statequant_telemetry {
+        llama_statequant_mode mode                     = LLAMA_STATEQUANT_OFF;
+        uint64_t              states_compressed        = 0;
+        uint64_t              states_decompressed      = 0;
+        uint64_t              raw_bytes_total          = 0;
+        uint64_t              compressed_bytes_total   = 0;
+        uint64_t              bytes_saved_total        = 0;
+        uint32_t              last_total_heads         = 0;
+        uint32_t              last_promoted_fp16_heads = 0;
+        double                last_compression_ratio   = 1.0;
+    };
+
+    void                            set_statequant_config(const llama_statequant_config & cfg);
+    const llama_statequant_config & get_statequant_config() const { return sq_cfg; }
+    statequant_telemetry            get_statequant_telemetry() const { return sq_telemetry; }
+
+    // Reusable stream wrappers for StateQuant recurrent state capture / restore
+    static bool statequant_wrap_recr_write(
+            const llama_hparams &                           hparams,
+            const llama_statequant_config &                 cfg,
+            llama_io_write_i &                              dst_io,
+            const std::function<void(llama_io_write_i &)> & write_fn,
+            statequant_telemetry *                          telemetry_opt = nullptr);
+
+    static bool statequant_wrap_recr_read(
+            llama_io_read_i &                              src_io,
+            const std::function<void(llama_io_read_i &)> & read_fn,
+            statequant_telemetry *                         telemetry_opt = nullptr);
+
+protected:
+    void state_write_recr(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const;
+    void state_read_recr (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
+
 private:
     const llama_hparams & hparams;
 
     const std::unique_ptr<llama_kv_cache> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+
+    llama_statequant_config sq_cfg;
+    mutable statequant_telemetry sq_telemetry;
 };
 
 class llama_memory_hybrid_context : public llama_memory_context_i {

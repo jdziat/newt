@@ -77,6 +77,37 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
+
+// Fused StateQuant Gated DeltaNet CUDA launchers (statequant-gdn.cu, sm_80+ / sm_120 / sm_121)
+void ggml_cuda_statequant_damp_int8_gdn_step(
+        const float * q, const float * k, const float * v,
+        const float * g_log, const float * beta, const uint8_t * head_is_fp16,
+        int8_t * s_q8, uint16_t * s_scale_u16, uint16_t * s_fp16_u16,
+        const uint16_t * outlier_idx, uint16_t * outlier_fp16_u16,
+        float * dst_y, int H, int K, int V, int outlier_k, float scale, cudaStream_t stream);
+
+void ggml_cuda_statequant_leap_int4_gdn_step(
+        const float * q, const float * k, const float * v,
+        const float * g_log, const float * beta, uint8_t * s_q4,
+        uint16_t * s_gscale_u16, const void * comp_slots, float * window_f32_out,
+        float * dst_y, int H, int K, int V, int n_comp, float scale, cudaStream_t stream);
+
+bool ggml_cuda_op_gated_delta_net_statequant(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, int sq_mode);
+
+static inline int ggml_cuda_statequant_env_mode() {
+    const char * v = std::getenv("LLAMA_STATEQUANT");
+    if (!v || v[0] == '\0') return 0;
+    if (std::strcmp(v, "damp_int8") == 0 || std::strcmp(v, "damp") == 0 ||
+        std::strcmp(v, "int8") == 0 || std::strcmp(v, "1") == 0) {
+        return 1;
+    }
+    if (std::strcmp(v, "leap_int4") == 0 || std::strcmp(v, "leap") == 0 ||
+        std::strcmp(v, "int4") == 0 || std::strcmp(v, "2") == 0) {
+        return 2;
+    }
+    return 0;
+}
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -2565,9 +2596,13 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GATED_LINEAR_ATTN:
             ggml_cuda_op_gated_linear_attn(ctx, dst);
             break;
-        case GGML_OP_GATED_DELTA_NET:
+        case GGML_OP_GATED_DELTA_NET: {
+            const int sq_mode = ggml_cuda_statequant_env_mode();
+            if (sq_mode != 0 && ggml_cuda_op_gated_delta_net_statequant(ctx, dst, sq_mode)) {
+                break;
+            }
             ggml_cuda_op_gated_delta_net(ctx, dst);
-            break;
+        } break;
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
             break;

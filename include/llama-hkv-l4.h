@@ -9,6 +9,13 @@
 #include <unordered_set>
 #include <vector>
 
+#include "llama-statequant.h"
+
+static constexpr uint32_t LLAMA_HOT_STATE_MAGIC_HKL4_V1 = 0x344C4B48u; // "HKL4" legacy v1
+static constexpr uint32_t LLAMA_HOT_STATE_MAGIC_SLHS    = 0x53484C53u; // "SLHS" v1/v2
+static constexpr uint32_t LLAMA_HOT_STATE_VERSION_V1    = 1u;
+static constexpr uint32_t LLAMA_HOT_STATE_VERSION_V2    = 2u;
+
 //
 // Llama HKV-L4: Constant-VRAM Tiered KV Store for Hybrid QSA + DeltaNet Models (Qwen4-35B-A3B)
 //
@@ -40,8 +47,10 @@ struct llama_hkv_l4_config {
     uint32_t                  super_box_fanout     = 16;                 // 16 pools = 1,024 tokens per DC-Box
     uint32_t                  coalesce_extent_bytes = 256U << 10;        // 256 KiB O_DIRECT extent coalescing
     uint32_t                  page_align_bytes     = 4096;               // 4 KiB O_DIRECT alignment
-    bool                      prefer_o_direct      = true;               // probe and use O_DIRECT when supported
-    llama_hkv_page_dtype page_dtype           = LLAMA_HKV_DTYPE_Q8_0;
+    bool                       prefer_o_direct             = true;               // probe and use O_DIRECT when supported
+    llama_hkv_page_dtype  page_dtype                  = LLAMA_HKV_DTYPE_Q8_0;
+    llama_statequant_mode statequant_mode             = LLAMA_STATEQUANT_OFF;
+    bool                       auto_decompress_ssm_on_load = false;
 };
 
 struct llama_hkv_l4_page_key {
@@ -90,7 +99,14 @@ struct llama_hkv_l4_hot_state {
     uint32_t                              n_tokens          = 0;
     uint32_t                              n_pools           = 0;
     llama_hkv_page_dtype             page_dtype        = LLAMA_HKV_DTYPE_Q8_0;
-    std::vector<uint8_t>                  deltanet_ssm;     // ~61.88 MiB recurrent SSM state for Qwen4
+    uint32_t                              format_version    = LLAMA_HOT_STATE_VERSION_V2;
+    llama_statequant_mode            statequant_mode   = LLAMA_STATEQUANT_OFF;
+    uint32_t                              ssm_heads         = 0;
+    uint32_t                              ssm_k_dim         = 0;
+    uint32_t                              ssm_v_dim         = 0;
+    uint64_t                              ssm_raw_bytes     = 0;
+    uint32_t                              payload_crc32     = 0;
+    std::vector<uint8_t>                  deltanet_ssm;     // raw FP32 or SLSQ StateQuant compressed DeltaNet SSM state
     std::vector<uint8_t>                  anchor_kv;        // sink anchor pools
     std::vector<uint8_t>                  tail_kv;          // rolling tail pools
     std::vector<llama_hkv_l4_dc_box> super_boxes;      // Level-2 DC-Box index
@@ -119,6 +135,8 @@ struct llama_hkv_l4_stats {
     uint64_t l3_evictions            = 0;
     uint64_t dc_boxes_pruned         = 0;
     uint64_t dc_boxes_evaluated      = 0;
+    uint64_t hot_state_ssm_raw_bytes  = 0;
+    uint64_t hot_state_ssm_disk_bytes = 0;
 };
 
 class llama_hkv_l4_store {
@@ -177,9 +195,13 @@ public:
     // Evict ALL L2 VRAM pages to L3/L4 and reset pinned VRAM to 0 B (0 B idle repo VRAM!).
     void release_idle_vram();
 
-    // Single-read contiguous 4 KiB-aligned `hot_state.bin` snapshot persistence.
+    // Single-read contiguous 4 KiB-aligned `hot_state.bin` snapshot persistence (SLHS v2 + CRC32, backward-compat with SLHS/HKL4 v1).
     bool save_hot_state(const llama_hkv_l4_hot_state & state, std::string & err);
+    bool save_hot_state_v1_compat(const llama_hkv_l4_hot_state & state, bool use_slhs_magic, std::string & err);
     bool load_hot_state(uint64_t segment_id, llama_hkv_l4_hot_state & out_state, std::string & err);
+
+    // Decode DeltaNet SSM payload from either raw FP32 (v1/uncompressed) or StateQuant SLSQ (v2).
+    static bool decode_hot_state_ssm(const llama_hkv_l4_hot_state & state, std::vector<float> & out_f32);
 
     llama_hkv_l4_stats   get_stats() const;
     llama_hkv_l4_config  get_config() const;
@@ -252,6 +274,8 @@ private:
     uint64_t l3_evictions_       = 0;
     uint64_t dc_boxes_pruned_    = 0;
     uint64_t dc_boxes_evaluated_ = 0;
+    uint64_t hot_state_ssm_raw_bytes_  = 0;
+    uint64_t hot_state_ssm_disk_bytes_ = 0;
 
     void init_l4_backing_locked();
     bool spill_to_l4_locked(const llama_hkv_l4_page_key & key, const std::vector<uint8_t> & data);

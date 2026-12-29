@@ -120,6 +120,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         if (hparams_idx.indexer_kpool > 0) {
             cfg.pool_size_tokens = hparams_idx.indexer_kpool;
         }
+        cfg.statequant_mode = get_statequant_config().mode;
         attach_hkv_l4(cfg);
     }
 }
@@ -414,7 +415,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
         // the indexer cache has the SWA type of the attention cache, so both read the same partial state
         get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
 
-        get_mem_recr()->state_read(io, seq_id, flags);
+        state_read_recr(io, seq_id, flags);
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
         if (mem_idx) {

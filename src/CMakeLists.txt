@@ -67,6 +67,7 @@ set(LLAMA_CORE_SOURCES
     llama-turboquant-qjl.cpp
     llama-kv-compress.cpp
     llama-hkv-l4.cpp
+    llama-statequant.cpp
     llama-cls-v2.cpp
     llama-duo-shadowkv.cpp
     llama-nvfp4-scalesearch.cpp

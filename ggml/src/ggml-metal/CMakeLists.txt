@@ -153,6 +153,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/newt_mul_mm_tensor.metal
     kernels/newt_quant.metal
     kernels/newt_models.metal
+    kernels/statequant.metal
 )
 
 if (GGML_METAL_EMBED_LIBRARY)
