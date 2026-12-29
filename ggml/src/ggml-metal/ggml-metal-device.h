@@ -91,6 +91,10 @@ void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
 
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
 
+// Raw Objective-C Metal object accessors for SIP-safe libkiln_apple interop
+void * ggml_metal_encoder_get_mtl_encoder(ggml_metal_encoder_t encoder);
+void * ggml_metal_device_get_kiln_apple  (ggml_metal_device_t dev);
+
 //
 // MTLLibrary wrapper
 //

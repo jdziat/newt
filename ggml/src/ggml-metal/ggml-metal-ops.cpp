@@ -8,6 +8,7 @@
 #include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
+#include "ggml-metal-kiln-apple.h"
 #include "ggml-metal-tuning.h"
 
 #include <cassert>
@@ -4442,6 +4443,14 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         return ggml_metal_op_fwht(ctx, idx);
     }
 
+    if ((op->src[0]->type == GGML_TYPE_PQ4_1 || op->src[0]->type == GGML_TYPE_PQ4_2) &&
+        ggml_metal_kiln_apple_mul_mat(ctx->dev, enc, op,
+                                      ggml_metal_get_buffer_id(op->src[0]),
+                                      ggml_metal_get_buffer_id(op->src[1]),
+                                      ggml_metal_get_buffer_id(op))) {
+        return 1;
+    }
+
     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
@@ -6163,6 +6172,21 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
+
+    if (op->src[1]->type == GGML_TYPE_OSCAR2 ||
+        op->src[1]->type == GGML_TYPE_TQ2_QJL ||
+        op->src[1]->type == GGML_TYPE_TQ3_QJL) {
+        float kiln_scale = 1.0f;
+        memcpy(&kiln_scale, ((const int32_t *) op->op_params) + 0, sizeof(kiln_scale));
+        if (ggml_metal_kiln_apple_fattn_decode(ctx->dev, enc, op,
+                                               ggml_metal_get_buffer_id(op->src[0]),
+                                               ggml_metal_get_buffer_id(op->src[1]),
+                                               ggml_metal_get_buffer_id(op->src[2]),
+                                               ggml_metal_get_buffer_id(op),
+                                               kiln_scale)) {
+            return 1;
+        }
+    }
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
@@ -11412,8 +11436,11 @@ int ggml_metal_op_nestquant_e8(ggml_metal_op_t ctx, int idx) {
     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
     ggml_metal_buffer_id bid_z = bid_dst;
     if (rank > 0) {
-        bid_z.offs += ggml_metal_align32(ggml_nbytes(op));
+        const size_t z_bytes = (size_t) n_pairs * (size_t) rank * sizeof(float);
+        ggml_metal_op_concurrency_reset(ctx);
+        bid_z = ggml_metal_device_get_f16_scratch(ctx->dev, 2, z_bytes);
         ggml_metal_encode_svdquant_l2(ctx, l2, x, ids, bid_z, d_in, rank, n_pairs, n_used, n_x, n_expert, is_id);
+        ggml_metal_encoder_memory_barrier(enc);
     }
 
     ggml_metal_kargs_nestquant_e8 args = {
@@ -11501,8 +11528,11 @@ int ggml_metal_op_flute_lut(ggml_metal_op_t ctx, int idx) {
     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
     ggml_metal_buffer_id bid_z = bid_dst;
     if (rank > 0) {
-        bid_z.offs += ggml_metal_align32(ggml_nbytes(op));
+        const size_t z_bytes = (size_t) n_pairs * (size_t) rank * sizeof(float);
+        ggml_metal_op_concurrency_reset(ctx);
+        bid_z = ggml_metal_device_get_f16_scratch(ctx->dev, 2, z_bytes);
         ggml_metal_encode_svdquant_l2(ctx, l2, x, ids, bid_z, d_in, rank, n_pairs, n_used, n_x, n_expert, is_id);
+        ggml_metal_encoder_memory_barrier(enc);
     }
 
     ggml_metal_kargs_flute_lut args = {
@@ -11528,6 +11558,13 @@ int ggml_metal_op_flute_lut(ggml_metal_op_t ctx, int idx) {
         ((n_tok >= 16) || (skinny_flute && n_tok >= 12 && n_pairs >= n_expert)) &&
         (d_in % 32 == 0) && (group_size % 32 == 0) &&
         ((bid_x.offs & 15u) == 0u) && ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
+
+    if (!is_id && bits == 4 && rank == 0 &&
+        ggml_metal_kiln_apple_flute4(ctx->dev, enc, op,
+                                     bid_p, bid_s, bid_lut, bid_x, bid_dst,
+                                     group_size)) {
+        return 1;
+    }
 
     if (ggml_metal_library_has_tensor(lib) && !is_id && n_tok >= (skinny_flute ? 12 : 64) && (d_in % 32 == 0) && (group_size % 32 == 0) && (x->nb[1] % 16 == 0)) {
         auto pipeline = ggml_metal_library_get_pipeline_named(lib, "kernel_flute_lut_mm_nax");
@@ -12084,6 +12121,13 @@ int ggml_metal_op_qtip(ggml_metal_op_t ctx, int idx) {
         se_w_src != nullptr ? (uint64_t) se_w_src->nb[1] : 0u,
         se_w_src != nullptr ? (uint64_t) se_w_src->nb[2] : 0u,
     };
+
+    if (!is_id && bias_src == nullptr && !csr_inline && se_ids_src == nullptr &&
+        ggml_metal_kiln_apple_qtip(ctx->dev, enc, op,
+                                   bid_p, bid_s, bid_st, bid_cb, bid_x, bid_dst,
+                                   d_in, L, R, group_size)) {
+        return n_fuse;
+    }
 
     if (ggml_metal_library_has_tensor(lib) && !is_id && n_tok >= (skinny_qtip ? 12 : 64) && (d_in % 32 == 0) && (group_size % 32 == 0) && L <= 10 && (x->nb[1] % 16 == 0)) {
         auto pipeline = ggml_metal_library_get_pipeline_named(lib, "kernel_qtip_mm_nax");

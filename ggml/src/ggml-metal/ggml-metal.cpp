@@ -330,10 +330,7 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
         case GGML_OP_FLUTE_LUT_MUL_MAT:
         case GGML_OP_FLUTE_LUT_MUL_MAT_ID:
             {
-                const size_t extra = ggml_metal_op_svdquant_extra_tmp(tensor);
-                if (extra > 0) {
-                    res = ((res + 31u) & ~(size_t)31u) + extra;
-                }
+                // SVDQuant L2 scratch uses device scratch slot 2 so tensor alloc size stays <= ggml_nbytes(tensor).
             } break;
         default:
             break;
