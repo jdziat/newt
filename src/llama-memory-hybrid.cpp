@@ -99,6 +99,8 @@ public:
                 ggml_backend_tensor_get(tensor, host_f32.data(), offset, size);
             } else if (tensor->data != nullptr) {
                 std::memcpy(host_f32.data(), static_cast<const uint8_t *>(tensor->data) + offset, size);
+            } else {
+                throw std::runtime_error("statequant: cannot serialize tensor with null backing storage");
             }
 
             uint32_t H = 1, K = 1, V = 1;

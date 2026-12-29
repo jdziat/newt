@@ -1019,10 +1019,23 @@ bool llama_hkv_l4_store::save_hot_state_v1_compat(
         return false;
     }
     f.write(reinterpret_cast<const char *>(out_buf.ptr), (std::streamsize) total_aligned);
+    f.flush();
+    const bool write_ok = f.good();
     f.close();
     std::error_code ec;
+    if (!write_ok) {
+        fs::remove(tmp, ec);
+        err = "hkv-l4: failed writing v1 compat " + dst.string();
+        return false;
+    }
     fs::rename(tmp, dst, ec);
-    return !ec;
+    if (ec) {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+        err = "hkv-l4: failed renaming v1 compat " + dst.string();
+        return false;
+    }
+    return true;
 #endif
 }
 
