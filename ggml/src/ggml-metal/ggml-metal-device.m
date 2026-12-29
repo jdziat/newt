@@ -1934,11 +1934,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            if (ggml_metal_kiln_apple_supports_fattn(dev, op)) {
-                return true;
-            }
             if (ggml_flash_attn_ext_has_bias(op)) {
                 return false;
+            }
+            if (ggml_metal_kiln_apple_supports_fattn(dev, op)) {
+                return true;
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
             if (op->src[5] != NULL) {
@@ -2124,15 +2124,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SOLVE_TRI:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:
+            // Metal MUL_MAT kernels assume contiguous inner dim (nb00 == type_size)
+            if (ggml_is_transposed(op->src[0])) {
+                return false;
+            }
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
                 return false;
             }
             if (ggml_metal_kiln_apple_supports_mul_mat(dev, op)) {
                 return true;
-            }
-            // Metal MUL_MAT kernels assume contiguous inner dim (nb00 == type_size)
-            if (ggml_is_transposed(op->src[0])) {
-                return false;
             }
             if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
                 return false;

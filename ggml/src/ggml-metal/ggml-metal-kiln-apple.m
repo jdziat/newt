@@ -89,6 +89,23 @@ static ggml_metal_kiln_apple_t kiln_ctx_from_dev(ggml_metal_device_t dev) {
     return (ggml_metal_kiln_apple_t)ggml_metal_device_get_kiln_apple(dev);
 }
 
+static const kiln_apple_buffer * wrap_mtl_checked(
+        struct kiln_apple_mtl_view * view,
+        struct ggml_metal_buffer_id  bid,
+        const struct ggml_tensor   * t) {
+    if (!bid.metal || !t) {
+        return NULL;
+    }
+    id<MTLBuffer> buf = (id<MTLBuffer>)bid.metal;
+    const uint64_t offs = (uint64_t)bid.offs;
+    const uint64_t len  = (uint64_t)ggml_nbytes(t);
+    const uint64_t cap  = (uint64_t)[buf length];
+    if (offs > cap || len > cap - offs) {
+        return NULL;
+    }
+    return kiln_apple_buffer_wrap_mtl(view, bid.metal, len, offs);
+}
+
 bool ggml_metal_kiln_apple_is_available(ggml_metal_device_t dev) {
     ggml_metal_kiln_apple_t kctx = kiln_ctx_from_dev(dev);
     return kctx != NULL && kctx->enabled != 0;
@@ -176,9 +193,9 @@ bool ggml_metal_kiln_apple_mul_mat(
     const uint32_t M = (uint32_t)x->ne[1];
 
     struct kiln_apple_mtl_view vw, vx, vy;
-    const kiln_apple_buffer * bw = kiln_apple_buffer_wrap_mtl(&vw, bid_w.metal,   (uint64_t)ggml_nbytes(w),  (uint64_t)bid_w.offs);
-    const kiln_apple_buffer * bx = kiln_apple_buffer_wrap_mtl(&vx, bid_x.metal,   (uint64_t)ggml_nbytes(x),  (uint64_t)bid_x.offs);
-    const kiln_apple_buffer * by = kiln_apple_buffer_wrap_mtl(&vy, bid_dst.metal, (uint64_t)ggml_nbytes(op), (uint64_t)bid_dst.offs);
+    const kiln_apple_buffer * bw = wrap_mtl_checked(&vw, bid_w,   w);
+    const kiln_apple_buffer * bx = wrap_mtl_checked(&vx, bid_x,   x);
+    const kiln_apple_buffer * by = wrap_mtl_checked(&vy, bid_dst, op);
     if (!bw || !bx || !by) {
         return false;
     }
@@ -265,11 +282,11 @@ bool ggml_metal_kiln_apple_flute4(
     }
 
     struct kiln_apple_mtl_view vp, vs, vl, vx, vy;
-    const kiln_apple_buffer * bp = kiln_apple_buffer_wrap_mtl(&vp, bid_p.metal,   (uint64_t)ggml_nbytes(packed),  (uint64_t)bid_p.offs);
-    const kiln_apple_buffer * bs = kiln_apple_buffer_wrap_mtl(&vs, bid_s.metal,   (uint64_t)ggml_nbytes(scales),  (uint64_t)bid_s.offs);
-    const kiln_apple_buffer * bl = kiln_apple_buffer_wrap_mtl(&vl, bid_lut.metal, (uint64_t)ggml_nbytes(vec_lut), (uint64_t)bid_lut.offs);
-    const kiln_apple_buffer * bx = kiln_apple_buffer_wrap_mtl(&vx, bid_x.metal,   (uint64_t)ggml_nbytes(x),       (uint64_t)bid_x.offs);
-    const kiln_apple_buffer * by = kiln_apple_buffer_wrap_mtl(&vy, bid_dst.metal, (uint64_t)ggml_nbytes(op),      (uint64_t)bid_dst.offs);
+    const kiln_apple_buffer * bp = wrap_mtl_checked(&vp, bid_p,   packed);
+    const kiln_apple_buffer * bs = wrap_mtl_checked(&vs, bid_s,   scales);
+    const kiln_apple_buffer * bl = wrap_mtl_checked(&vl, bid_lut, vec_lut);
+    const kiln_apple_buffer * bx = wrap_mtl_checked(&vx, bid_x,   x);
+    const kiln_apple_buffer * by = wrap_mtl_checked(&vy, bid_dst, op);
     void * raw_enc = ggml_metal_encoder_get_mtl_encoder(enc);
     if (!bp || !bs || !bl || !bx || !by || !raw_enc) {
         return false;
@@ -334,12 +351,12 @@ bool ggml_metal_kiln_apple_qtip(
     }
 
     struct kiln_apple_mtl_view vp, vs, vst, vcb, vx, vy;
-    const kiln_apple_buffer * bp  = kiln_apple_buffer_wrap_mtl(&vp,  bid_p.metal,   (uint64_t)ggml_nbytes(packed),   (uint64_t)bid_p.offs);
-    const kiln_apple_buffer * bs  = kiln_apple_buffer_wrap_mtl(&vs,  bid_s.metal,   (uint64_t)ggml_nbytes(scales),   (uint64_t)bid_s.offs);
-    const kiln_apple_buffer * bst = kiln_apple_buffer_wrap_mtl(&vst, bid_st.metal,  (uint64_t)ggml_nbytes(init_st),  (uint64_t)bid_st.offs);
-    const kiln_apple_buffer * bcb = kiln_apple_buffer_wrap_mtl(&vcb, bid_cb.metal,  (uint64_t)ggml_nbytes(codebook), (uint64_t)bid_cb.offs);
-    const kiln_apple_buffer * bx  = kiln_apple_buffer_wrap_mtl(&vx,  bid_x.metal,   (uint64_t)ggml_nbytes(x),        (uint64_t)bid_x.offs);
-    const kiln_apple_buffer * by  = kiln_apple_buffer_wrap_mtl(&vy,  bid_dst.metal, (uint64_t)ggml_nbytes(op),       (uint64_t)bid_dst.offs);
+    const kiln_apple_buffer * bp  = wrap_mtl_checked(&vp,  bid_p,   packed);
+    const kiln_apple_buffer * bs  = wrap_mtl_checked(&vs,  bid_s,   scales);
+    const kiln_apple_buffer * bst = wrap_mtl_checked(&vst, bid_st,  init_st);
+    const kiln_apple_buffer * bcb = wrap_mtl_checked(&vcb, bid_cb,  codebook);
+    const kiln_apple_buffer * bx  = wrap_mtl_checked(&vx,  bid_x,   x);
+    const kiln_apple_buffer * by  = wrap_mtl_checked(&vy,  bid_dst, op);
     void * raw_enc = ggml_metal_encoder_get_mtl_encoder(enc);
     if (!bp || !bs || !bst || !bcb || !bx || !by || !raw_enc) {
         return false;
@@ -376,10 +393,10 @@ bool ggml_metal_kiln_apple_fattn_decode(
     const uint32_t n_head_kv = (uint32_t)k->ne[2];
 
     struct kiln_apple_mtl_view vq, vk, vv, vo;
-    const kiln_apple_buffer * bq = kiln_apple_buffer_wrap_mtl(&vq, bid_q.metal,   (uint64_t)ggml_nbytes(q),  (uint64_t)bid_q.offs);
-    const kiln_apple_buffer * bk = kiln_apple_buffer_wrap_mtl(&vk, bid_k.metal,   (uint64_t)ggml_nbytes(k),  (uint64_t)bid_k.offs);
-    const kiln_apple_buffer * bv = kiln_apple_buffer_wrap_mtl(&vv, bid_v.metal,   (uint64_t)ggml_nbytes(v),  (uint64_t)bid_v.offs);
-    const kiln_apple_buffer * bo = kiln_apple_buffer_wrap_mtl(&vo, bid_dst.metal, (uint64_t)ggml_nbytes(op), (uint64_t)bid_dst.offs);
+    const kiln_apple_buffer * bq = wrap_mtl_checked(&vq, bid_q,   q);
+    const kiln_apple_buffer * bk = wrap_mtl_checked(&vk, bid_k,   k);
+    const kiln_apple_buffer * bv = wrap_mtl_checked(&vv, bid_v,   v);
+    const kiln_apple_buffer * bo = wrap_mtl_checked(&vo, bid_dst, op);
     void * raw_enc = ggml_metal_encoder_get_mtl_encoder(enc);
     if (!bq || !bk || !bv || !bo || !raw_enc) {
         return false;
