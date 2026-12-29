@@ -65,14 +65,26 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
-        // Keep the tiny single-head QSA indexer cache in FP16 when main KV uses 2/3-bit compressed
-        // formats (OSCAR2 / TQ2_QJL / TQ3_QJL): indexer keys are fetched via GET_ROWS (which would
-        // otherwise trigger 40+ CPU/GPU graph splits per token) and preserve full top-k recall.
+        // Use Q8_0 for the single-head QSA indexer cache when main KV uses 2/3-bit compressed
+        // formats (OSCAR2 / TQ2_QJL / TQ3_QJL) and indexer dims are Q8_0-block-aligned.
+        // Override with LLAMA_IDX_KV_TYPE=f16|q8_0|bf16 if needed.
         const auto is_kv_compressed = [](ggml_type t) {
             return t == GGML_TYPE_OSCAR2 || t == GGML_TYPE_TQ2_QJL || t == GGML_TYPE_TQ3_QJL;
         };
-        const ggml_type idx_type_k = is_kv_compressed(type_k) ? GGML_TYPE_F16 : type_k;
-        const ggml_type idx_type_v = is_kv_compressed(type_v) ? GGML_TYPE_F16 : type_v;
+        const bool q8_aligned = (hparams_idx.n_embd_head_k_full % 32) == 0 &&
+                                (model.hparams.indexer_head_size % 32) == 0;
+        ggml_type idx_compressed_fallback = q8_aligned ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        if (const char * env_idx = std::getenv("LLAMA_IDX_KV_TYPE"); env_idx && env_idx[0] != '\0') {
+            if (std::strcmp(env_idx, "f16") == 0) {
+                idx_compressed_fallback = GGML_TYPE_F16;
+            } else if (std::strcmp(env_idx, "bf16") == 0) {
+                idx_compressed_fallback = GGML_TYPE_BF16;
+            } else if (std::strcmp(env_idx, "q8_0") == 0 && q8_aligned) {
+                idx_compressed_fallback = GGML_TYPE_Q8_0;
+            }
+        }
+        const ggml_type idx_type_k = is_kv_compressed(type_k) ? idx_compressed_fallback : type_k;
+        const ggml_type idx_type_v = is_kv_compressed(type_v) ? idx_compressed_fallback : type_v;
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells (type_k = %s)\n",
                        __func__, kv_size, ggml_type_name(idx_type_k));

@@ -707,18 +707,21 @@ def execute_agent_tool(
             return f"ERROR: {e}", None
 
     if name == "run_tests":
-        proc = subprocess.run(
-            task.test_cmd,
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=45,
-            check=False,
-        )
-        out = (proc.stdout + "\n" + proc.stderr).strip()
-        if len(out) > 4000:
-            out = out[:2000] + "\n...\n" + out[-1800:]
-        return f"EXIT_CODE={proc.returncode}\n{out}", None
+        try:
+            proc = subprocess.run(
+                task.test_cmd,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+            )
+            out = (proc.stdout + "\n" + proc.stderr).strip()
+            if len(out) > 4000:
+                out = out[:2000] + "\n...\n" + out[-1800:]
+            return f"EXIT_CODE={proc.returncode}\n{out}", None
+        except subprocess.TimeoutExpired:
+            return "EXIT_CODE=124\nERROR: test suite timed out after 45s (possible infinite loop)", None
 
     return f"ERROR: unknown tool {name}", None
 
