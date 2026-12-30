@@ -2128,9 +2128,9 @@ struct test_gdn_prologue : public test_case {
     const bool    merged; // beta and alpha are the rows of one matmul
 
     const ggml_type type_conv; // type of the conv output, so of q, k and v
+    const int64_t   n_pend;
 
-    static constexpr int64_t S      = 128;
-    static constexpr int64_t n_pend = 4;
+    static constexpr int64_t S = 128;
 
     std::vector<ggml_tensor *> verify;
 
@@ -2147,12 +2147,15 @@ struct test_gdn_prologue : public test_case {
         if (type_conv != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_conv);
         }
+        if (n_pend != 4) {
+            s += "," + VAR_TO_STR(n_pend);
+        }
         return s;
     }
 
     test_gdn_prologue(int64_t head_count = 2, int v_repeat = 2, int64_t n_seq_tokens = 4, int64_t n_seqs = 1, bool replay = true, bool keep = true, bool merged = false,
-            ggml_type type_conv = GGML_TYPE_F32)
-        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), type_conv(type_conv) {}
+            ggml_type type_conv = GGML_TYPE_F32, int64_t n_pend = 4)
+        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), type_conv(type_conv), n_pend(n_pend) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
@@ -2287,6 +2290,227 @@ struct test_gdn_prologue : public test_case {
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
             } else {
                 init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// Anti-#424 Test 1: Back-to-back PDL Producer (ssm_conv -> silu) -> gated_delta_net_ext chain.
+// Chains consecutive decode steps (n_tokens=1, S_v=128, H=32, H_k=16) inside one graph with
+// deterministic re-run and strict max_abs_diff < 1e-4 vs CPU to directly catch sm_120a PDL races.
+struct test_gdn_pdl_chain : public test_case {
+    const int64_t n_seqs;
+    const int     n_steps;
+    const int     seed;
+
+    static constexpr int64_t S_v    = 128;
+    static constexpr int64_t H_k    = 16;
+    static constexpr int64_t H      = 32;
+    static constexpr int64_t d_conv = 4;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_PDL_CHAIN";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_seqs, n_steps, seed);
+    }
+
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    bool deterministic(ggml_backend_t) override { return true; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double max_abs = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            max_abs = std::max(max_abs, (double) std::fabs(a[i] - b[i]));
+        }
+        return max_abs;
+    }
+
+    double max_err() override { return 1e-4; }
+    double max_err(ggml_backend_t) override { return 1e-4; }
+
+    test_gdn_pdl_chain(int64_t n_seqs = 1, int n_steps = 17, int seed = 0)
+        : n_seqs(n_seqs), n_steps(n_steps), seed(seed) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        const int64_t D_qkv = (2 * H_k + H) * S_v;
+        ggml_tensor * conv_x = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_F32, d_conv, D_qkv, n_seqs);
+        ggml_tensor * conv_w = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, d_conv, D_qkv);
+        ggml_tensor * g      = ggml_new_tensor_4d(ctx_weights, GGML_TYPE_F32, 1, H, 1, n_seqs);
+        ggml_tensor * beta   = ggml_new_tensor_4d(ctx_weights, GGML_TYPE_F32, 1, H, 1, n_seqs);
+        ggml_tensor * state  = ggml_new_tensor_4d(ctx_weights, GGML_TYPE_F32, S_v, S_v, H, n_seqs);
+        ggml_set_name(conv_x, "conv_x");
+        ggml_set_name(conv_w, "conv_w");
+        ggml_set_name(g,      "g");
+        ggml_set_name(beta,   "beta");
+        ggml_set_name(state,  "state");
+
+        ggml_tensor * cur_state = state;
+        ggml_tensor * out       = nullptr;
+        const size_t  row_bytes = (size_t) S_v * sizeof(float);
+
+        for (int step = 0; step < n_steps; ++step) {
+            ggml_tensor * conv = ggml_ssm_conv(ctx, conv_x, conv_w);
+            ggml_tensor * act  = ggml_silu(ctx, conv);
+            ggml_tensor * q    = ggml_view_4d(ctx, act, S_v, H_k, 1, n_seqs, row_bytes, act->nb[1], act->nb[2], 0);
+            ggml_tensor * k    = ggml_view_4d(ctx, act, S_v, H_k, 1, n_seqs, row_bytes, act->nb[1], act->nb[2], (size_t) H_k * row_bytes);
+            ggml_tensor * v    = ggml_view_4d(ctx, act, S_v, H,   1, n_seqs, row_bytes, act->nb[1], act->nb[2], (size_t) (2 * H_k) * row_bytes);
+            out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, cur_state, nullptr, nullptr, nullptr, nullptr, false);
+            if (step + 1 < n_steps) {
+                cur_state = ggml_view_4d(ctx, out, S_v, S_v, H, n_seqs,
+                    row_bytes, row_bytes * S_v, row_bytes * S_v * H,
+                    (size_t) S_v * (size_t) H * (size_t) n_seqs * sizeof(float));
+            }
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x42400u + (uint32_t) seed * 1009u + (uint32_t) n_seqs);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            std::vector<float> data(ggml_nelements(t));
+            if (strcmp(t->name, "conv_w") == 0) {
+                std::uniform_real_distribution<float> u(-0.04f, 0.04f);
+                for (float & x : data) x = u(rng);
+            } else if (strcmp(t->name, "g") == 0) {
+                std::uniform_real_distribution<float> u(-0.5f, -0.05f);
+                for (float & x : data) x = u(rng);
+            } else if (strcmp(t->name, "beta") == 0) {
+                std::uniform_real_distribution<float> u(0.05f, 0.4f);
+                for (float & x : data) x = u(rng);
+            } else if (strcmp(t->name, "state") == 0) {
+                std::uniform_real_distribution<float> u(-0.1f, 0.1f);
+                for (float & x : data) x = u(rng);
+            } else {
+                std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+                for (float & x : data) x = u(rng);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+        }
+    }
+};
+
+// Anti-#424 Test 3: Qwen4-35B-A3B exact-shape PQ4_2 MoE block (gate+up+SwiGLU + down+wsum/reduce)
+// with skewed routing (>16 tokens on expert 0 -> multi-tile TILE_N=8 split) and optional -1 skipped IDs.
+struct test_pq4_2_moe_block : public test_case {
+    const int64_t n_embd;
+    const int64_t n_ff;
+    const int64_t n_expert;
+    const int64_t n_used;
+    const int64_t n_tok;
+    const bool    skewed;
+    const bool    skip_ids;
+    const bool    use_dsv4_wsum;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "PQ4_2_MOE_BLOCK";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR8(n_embd, n_ff, n_expert, n_used, n_tok, skewed, skip_ids, use_dsv4_wsum);
+    }
+
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_pq4_2_moe_block(int64_t n_embd = 2048, int64_t n_ff = 512, int64_t n_expert = 256, int64_t n_used = 8,
+                         int64_t n_tok = 128, bool skewed = true, bool skip_ids = false, bool use_dsv4_wsum = false)
+        : n_embd(n_embd), n_ff(n_ff), n_expert(n_expert), n_used(n_used), n_tok(n_tok),
+          skewed(skewed), skip_ids(skip_ids), use_dsv4_wsum(use_dsv4_wsum) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * w_gate = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_PQ4_2, n_embd, n_ff, n_expert);
+        ggml_tensor * w_up   = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_PQ4_2, n_embd, n_ff, n_expert);
+        ggml_tensor * w_down = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_PQ4_2, n_ff, n_embd, n_expert);
+        ggml_tensor * x      = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_F32, n_embd, 1, n_tok);
+        ggml_tensor * ids    = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_I32, n_used, n_tok);
+        ggml_tensor * rw     = ggml_new_tensor_3d(ctx_weights, GGML_TYPE_F32, 1, n_used, n_tok);
+        ggml_set_name(ids, "ids");
+        ggml_set_name(rw,  "router_w");
+
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, w_gate, x, ids);
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, w_up,   x, ids);
+        ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
+        ggml_tensor * down = ggml_mul_mat_id(ctx, w_down, glu, ids);
+
+        if (use_dsv4_wsum) {
+            return ggml_dsv4_moe_wsum(ctx, down, rw);
+        }
+
+        ggml_tensor * experts = ggml_mul(ctx, down, rw);
+        std::vector<ggml_tensor *> views((size_t) n_used);
+        for (int64_t e = 0; e < n_used; ++e) {
+            views[(size_t) e] = ggml_view_2d(ctx, experts, n_embd, n_tok, experts->nb[2], (size_t) e * experts->nb[1]);
+            if (mode == MODE_TEST && gf) {
+                ggml_build_forward_expand(gf, views[(size_t) e]);
+            }
+        }
+        ggml_tensor * out = views[0];
+        for (int64_t e = 1; e < n_used; ++e) {
+            out = ggml_add(ctx, out, views[(size_t) e]);
+            if (mode == MODE_TEST && gf) {
+                ggml_build_forward_expand(gf, out);
+            }
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x35B00u + (uint32_t) n_tok * 31u + (uint32_t) skip_ids * 7u + (uint32_t) use_dsv4_wsum * 3u);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data((size_t) (n_used * n_tok));
+                std::vector<int32_t> perm((size_t) n_expert);
+                for (int64_t e = 0; e < n_expert; ++e) perm[(size_t) e] = (int32_t) e;
+                for (int64_t tok = 0; tok < n_tok; ++tok) {
+                    // Skewed routing: force >16 tokens onto expert 0 (multi-tile TILE_N=8 split)
+                    const bool force_hot = skewed && (tok < std::min<int64_t>(n_tok, 24));
+                    std::shuffle(perm.begin() + (force_hot ? 1 : 0), perm.end(), rng);
+                    for (int64_t s = 0; s < n_used; ++s) {
+                        data[(size_t) (tok * n_used + s)] = (force_hot && s == 0) ? 0 : perm[(size_t) s];
+                    }
+                    if (skip_ids) {
+                        if (tok == 0 && n_tok >= 8) {
+                            // Entire token skipped
+                            for (int64_t s = 0; s < n_used; ++s) {
+                                data[(size_t) (tok * n_used + s)] = -1;
+                            }
+                        } else if (n_tok == 1 || (tok % 5) == 1) {
+                            // Partial slots skipped (including hot expert slot on odd tokens)
+                            data[(size_t) (tok * n_used + (tok % n_used))] = -1;
+                            if (n_used >= 4) {
+                                data[(size_t) (tok * n_used + ((tok + 3) % n_used))] = -1;
+                            }
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "router_w") == 0) {
+                init_tensor_uniform(t, 0.05f, 0.25f);
+            } else {
+                init_tensor_uniform(t, -0.5f, 0.5f);
             }
         }
     }
@@ -4972,6 +5196,32 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
     // BF16 q, k, v: the prologue is not fused, the stores are
     test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false, GGML_TYPE_BF16));
+    // FastApply chunkwise MMA replay + fused pending stores (n_tokens >= 16, n_pend = 16)
+    test_cases.emplace_back(new test_gdn_prologue(16, 2, 16, 1, true,  true,  false, GGML_TYPE_F32, 16));
+    test_cases.emplace_back(new test_gdn_prologue(16, 2, 32, 1, true,  false, false, GGML_TYPE_F32, 16));
+
+    // Anti-#424 Test 1: PDL Producer (ssm_conv -> silu) -> gated_delta_net_ext chain
+    // (17 chained steps x 2 deterministic runs x 2 seeds = 68 consecutive steps for n_seqs=1,16;
+    //  17 chained steps x 2 deterministic runs x 2 seeds = 68 consecutive steps for n_seqs=128)
+    for (int64_t n_seqs : { 1, 16, 128 }) {
+        for (int seed : { 0, 1 }) {
+            test_cases.emplace_back(new test_gdn_pdl_chain(n_seqs, 17, seed));
+        }
+    }
+
+    // Anti-#424 Test 3: Qwen4-35B-A3B exact PQ4_2 MoE block (gate+up+SwiGLU + down+wsum/reduce)
+    for (int64_t n_tok : { 1, 8, 16, 64, 127, 128, 129 }) {
+        test_cases.emplace_back(new test_pq4_2_moe_block(2048, 512, 256, 8, n_tok, true, false, false));
+        test_cases.emplace_back(new test_pq4_2_moe_block(2048, 512, 256, 8, n_tok, true, true,  false));
+    }
+    for (int64_t n_tok : { 1, 8, 128 }) {
+        test_cases.emplace_back(new test_pq4_2_moe_block(2048, 512, 256, 8, n_tok, true, true, true));
+    }
+    // Dense PQ4_2 gate+up+SwiGLU fusion at small-M shared-expert shape (n_embd=2048, n_ff=512)
+    for (int64_t n_tok : { 1, 8, 32, 128 }) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_PQ4_2, GGML_GLU_OP_SWIGLU, n_tok, 512, 2048,
+            false, 1, 1, false, false, true, false, { 1, 1 }));
+    }
 
     // gdn + cache cpy fusion
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));

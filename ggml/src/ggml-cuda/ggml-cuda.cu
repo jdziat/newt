@@ -45,6 +45,30 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq-pq4_1.cuh"
 #include "ggml-cuda/mmvq-pq4_2.cuh"
+
+extern void ggml_cuda_pq4_2_moe_cache_set(int device, int32_t * ws_buf, size_t ws_cap_ints, void * tiles_buf, size_t tiles_cap_bytes);
+extern void ggml_cuda_pq4_2_moe_cache_invalidate(int device);
+extern void ggml_cuda_pq4_2_moe_cache_clear(int device);
+extern bool ggml_cuda_mul_mat_id_pq4_2_wsum_supported(const ggml_tensor * mm_down, const ggml_tensor * weights, const ggml_tensor * dst);
+extern bool ggml_cuda_mul_mat_id_pq4_2_wsum_ext(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_down, const ggml_tensor * weights, const ggml_tensor * dst);
+
+struct ggml_cuda_pq4_2_moe_cache_guard {
+    int  device = -1;
+    bool active = false;
+    ggml_cuda_pq4_2_moe_cache_guard() = default;
+    void activate(int dev, int32_t * ws_buf, size_t ws_cap_ints, void * tiles_buf, size_t tiles_cap_bytes) {
+        device = dev;
+        active = true;
+        ggml_cuda_pq4_2_moe_cache_set(dev, ws_buf, ws_cap_ints, tiles_buf, tiles_cap_bytes);
+    }
+    ~ggml_cuda_pq4_2_moe_cache_guard() {
+        if (active) {
+            ggml_cuda_pq4_2_moe_cache_clear(device);
+        }
+    }
+    ggml_cuda_pq4_2_moe_cache_guard(const ggml_cuda_pq4_2_moe_cache_guard &) = delete;
+    ggml_cuda_pq4_2_moe_cache_guard & operator=(const ggml_cuda_pq4_2_moe_cache_guard &) = delete;
+};
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-ex.cuh"
@@ -4230,15 +4254,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (is_moe) {
                         if (t_gate->src[1]->ne[1] != 1)                   continue;
                         if (!t_gate->src[2] || t_gate->src[2] != t_up->src[2]) continue;
+                        const int64_t nu = t_gate->src[2]->ne[0];
+                        const int dev_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
                         const bool pq42_batched_swiglu = (t_gate->src[0]->type == GGML_TYPE_PQ4_2) &&
-                            ggml_cuda_mul_mat_id_pq4_2_swiglu_supported(t_gate, t_up, glu, ggml_cuda_info().devices[cuda_ctx->device].cc);
-                        if (glu->ne[2] < 1 || (!pq42_batched_swiglu && glu->ne[2] > 8)) continue;
+                            ggml_cuda_mul_mat_id_pq4_2_swiglu_supported(t_gate, t_up, glu, dev_cc);
+                        if (glu->ne[2] < 1 || (!pq42_batched_swiglu && glu->ne[2] > 8 && !(glu->ne[2] <= 16 && nu == 1))) continue;
                     } else {
                         if (t_gate->src[2] || t_up->src[2])               continue;
                         if (t_gate->src[1]->ne[2] != 1 || t_gate->src[1]->ne[3] != 1) continue;
                         if (t_gate->ne[2] != 1 || t_gate->ne[3] != 1 || glu->ne[2] != 1 || glu->ne[3] != 1) continue;
                         const int64_t nt_glu = glu->ne[1];
-                        if (nt_glu < 1 || nt_glu > 5)                     continue;
+                        const int dev_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                        static const bool pq42_no_mma = (getenv("GGML_PQ42_NO_MMA") != nullptr);
+                        const bool pq42_dense_mma_glu = (t_gate->src[0]->type == GGML_TYPE_PQ4_2) &&
+                            nt_glu >= 8 && turing_mma_available(dev_cc) && !pq42_no_mma &&
+                            t_gate->src[1]->nb[0] == sizeof(float) && (t_gate->src[1]->nb[1] % sizeof(float)) == 0 &&
+                            glu->nb[0] == sizeof(float) && (glu->nb[1] % sizeof(float)) == 0;
+                        if (nt_glu < 1 || (nt_glu > 5 && !pq42_dense_mma_glu)) continue;
                         if (t_gate->src[1]->ne[1] != nt_glu || t_gate->ne[1] != nt_glu || t_up->ne[1] != nt_glu) continue;
                         if (t_gate->src[0]->ne[1] > 4096)                 continue;
                     }
@@ -4294,9 +4326,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
             }
 
-            // PQ4_1 MoE down-projection (MUL_MAT_ID) + DSV4_MOE_WSUM fusion: keyed on the
-            // DSV4_MOE_WSUM node position so wsum->data is live without allocator pinning.
-            std::vector<int> pq41_down_wsum_mm(cgraph->n_nodes, -1);
+            // PQ4_1 / PQ4_2 MoE down-projection (MUL_MAT_ID) + DSV4_MOE_WSUM / reduce chain fusion
+            std::vector<int>                 pq41_down_wsum_mm(cgraph->n_nodes, -1);
+            std::vector<int>                 pq42_down_sum_mm (cgraph->n_nodes, -1);
+            std::vector<const ggml_tensor *> pq42_down_sum_w  (cgraph->n_nodes, nullptr);
             if (!pq41_qkv_fuse_disabled) {
                 auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
                     if (!a || !b || !a->data || !b->data) return false;
@@ -4315,9 +4348,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_tensor * mm = wsum->src[0];
                     if (mm->op != GGML_OP_MUL_MAT_ID)                         continue;
                     if (!mm->src[0] || (mm->src[0]->type != GGML_TYPE_PQ4_1 && mm->src[0]->type != GGML_TYPE_PQ4_2)) continue;
+                    if (mm->src[0]->buffer && ggml_backend_buft_is_cuda_split(mm->src[0]->buffer->buft)) continue;
                     if (!mm->src[1] || mm->src[1]->type != GGML_TYPE_F32)     continue;
                     if (!mm->src[2])                                          continue;
-                    if (mm->ne[2] < 1 || mm->ne[2] > 8)                       continue;
+                    const bool pq42_batched_wsum = (mm->src[0]->type == GGML_TYPE_PQ4_2) &&
+                        ggml_cuda_mul_mat_id_pq4_2_wsum_supported(mm, wsum->src[1], wsum);
+                    if (mm->ne[2] < 1 || (!pq42_batched_wsum && mm->ne[2] > 8)) continue;
                     if (mm->flags & GGML_TENSOR_FLAG_OUTPUT)                  continue;
 
                     int mm_idx = -1;
@@ -4338,7 +4374,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             if (n->src[s] == mm) { safe = false; break; }
                         }
                         if (j < i && !ggml_cuda_is_view_or_noop(n)) {
-                            if (ranges_overlap(n, mm->src[1]) || ranges_overlap(n, mm->src[2])) {
+                            if (ranges_overlap(n, mm->src[1]) || ranges_overlap(n, mm->src[2]) || ranges_overlap(n, wsum->src[1])) {
                                 safe = false;
                             }
                         }
@@ -4347,6 +4383,173 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                     pq41_down_wsum_mm[i]      = mm_idx;
                     pq41_qkv_consumed[mm_idx] = true;
+                }
+                // 2b. PQ4_2 MoE down-projection + MUL(router_w) + VIEW_2Ds + ADD chain fusion (build_moe_ffn pattern)
+                for (int i = 0; i < cgraph->n_nodes; i++) {
+                    ggml_tensor * out = cgraph->nodes[i];
+                    if (out->op != GGML_OP_ADD || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out)) continue;
+                    if (out->ne[2] != 1 || out->ne[3] != 1 || pq41_qkv_consumed[i]) continue;
+                    if (!out->src[0] || !out->src[1]) continue;
+
+                    const ggml_tensor * sample_view = (out->src[1]->op == GGML_OP_VIEW) ? out->src[1]
+                                                    : ((out->src[0]->op == GGML_OP_VIEW) ? out->src[0] : nullptr);
+                    if (!sample_view || !sample_view->view_src) continue;
+                    const ggml_tensor * n_mul = sample_view->view_src;
+                    if (n_mul->op != GGML_OP_MUL || n_mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(n_mul)) continue;
+                    if (!n_mul->src[0] || !n_mul->src[1]) continue;
+
+                    const ggml_tensor * mm      = nullptr;
+                    const ggml_tensor * weights = nullptr;
+                    if (n_mul->src[0]->op == GGML_OP_MUL_MAT_ID) {
+                        mm      = n_mul->src[0];
+                        weights = n_mul->src[1];
+                    } else if (n_mul->src[1]->op == GGML_OP_MUL_MAT_ID) {
+                        mm      = n_mul->src[1];
+                        weights = n_mul->src[0];
+                    } else {
+                        continue;
+                    }
+                    if (!mm->src[0] || mm->src[0]->type != GGML_TYPE_PQ4_2) continue;
+                    if (mm->src[0]->buffer && ggml_backend_buft_is_cuda_split(mm->src[0]->buffer->buft)) continue;
+                    if (ggml_get_src_scale(mm, 0) != nullptr || ggml_get_src_scale(mm, 1) != nullptr) continue;
+                    if (!ggml_cuda_mul_mat_id_pq4_2_wsum_supported(mm, weights, out)) continue;
+
+                    const int64_t nrows  = out->ne[0];
+                    const int64_t n_tok  = out->ne[1];
+                    const int64_t n_used = mm->ne[1];
+                    if (n_used < 2 || n_used > 64) continue;
+                    if (n_mul->ne[0] != nrows || n_mul->ne[1] != n_used || n_mul->ne[2] != n_tok || n_mul->ne[3] != 1) continue;
+
+                    auto match_expert_view = [&](const ggml_tensor * v, int & slot_out) -> bool {
+                        if (!v || v->op != GGML_OP_VIEW || v->view_src != n_mul || v->type != GGML_TYPE_F32) return false;
+                        if (v->ne[0] != nrows || v->ne[1] != n_tok || v->ne[2] != 1 || v->ne[3] != 1) return false;
+                        if (v->nb[0] != sizeof(float) || v->nb[1] != n_mul->nb[2]) return false;
+                        if (n_mul->nb[1] == 0 || (v->view_offs % n_mul->nb[1]) != 0) return false;
+                        const int64_t sl = (int64_t)(v->view_offs / n_mul->nb[1]);
+                        if (sl < 0 || sl >= n_used) return false;
+                        slot_out = (int)sl;
+                        return true;
+                    };
+
+                    uint64_t seen_mask = 0;
+                    int n_seen = 0;
+                    std::vector<const ggml_tensor *> chain_adds;
+                    std::vector<const ggml_tensor *> chain_views;
+                    chain_adds.reserve((size_t)n_used);
+                    chain_views.reserve((size_t)n_used);
+
+                    const ggml_tensor * cur = out;
+                    bool chain_ok = true;
+                    while (cur != nullptr) {
+                        if (cur->op != GGML_OP_ADD || cur->type != GGML_TYPE_F32 || !cur->src[0] || !cur->src[1]) {
+                            chain_ok = false;
+                            break;
+                        }
+                        if (cur != out && (cur->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                            chain_ok = false;
+                            break;
+                        }
+                        chain_adds.push_back(cur);
+                        int sl0 = -1, sl1 = -1;
+                        const bool v0 = match_expert_view(cur->src[0], sl0);
+                        const bool v1 = match_expert_view(cur->src[1], sl1);
+                        if (v0 && v1) {
+                            if (sl0 == sl1 || (seen_mask & (1ULL << sl0)) || (seen_mask & (1ULL << sl1))) {
+                                chain_ok = false;
+                                break;
+                            }
+                            seen_mask |= (1ULL << sl0) | (1ULL << sl1);
+                            n_seen += 2;
+                            chain_views.push_back(cur->src[0]);
+                            chain_views.push_back(cur->src[1]);
+                            cur = nullptr;
+                        } else if (v1) {
+                            if (seen_mask & (1ULL << sl1)) { chain_ok = false; break; }
+                            seen_mask |= (1ULL << sl1);
+                            n_seen += 1;
+                            chain_views.push_back(cur->src[1]);
+                            cur = cur->src[0];
+                        } else if (v0) {
+                            if (seen_mask & (1ULL << sl0)) { chain_ok = false; break; }
+                            seen_mask |= (1ULL << sl0);
+                            n_seen += 1;
+                            chain_views.push_back(cur->src[0]);
+                            cur = cur->src[1];
+                        } else {
+                            chain_ok = false;
+                            break;
+                        }
+                        if ((int)chain_adds.size() >= n_used) {
+                            chain_ok = false;
+                            break;
+                        }
+                    }
+                    const uint64_t expected_mask = (n_used == 64) ? ~0ULL : ((1ULL << n_used) - 1ULL);
+                    if (!chain_ok || n_seen != n_used || seen_mask != expected_mask) continue;
+                    if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) || (n_mul->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+
+                    const int win_start = std::max(0, i - (int)(4 * n_used + 32));
+                    int mm_idx = -1, mul_idx = -1;
+                    std::vector<int> inter_add_idxs;
+                    inter_add_idxs.reserve(chain_adds.size());
+                    for (int j = i - 1; j >= win_start; j--) {
+                        const ggml_tensor * nj = cgraph->nodes[j];
+                        if (nj == mm && mm_idx < 0) mm_idx = j;
+                        if (nj == n_mul && mul_idx < 0) mul_idx = j;
+                        for (size_t a = 1; a < chain_adds.size(); a++) {
+                            if (nj == chain_adds[a]) {
+                                inter_add_idxs.push_back(j);
+                                break;
+                            }
+                        }
+                    }
+                    if (mm_idx < 0 || mul_idx < 0 || (int)inter_add_idxs.size() != (int)chain_adds.size() - 1) continue;
+                    if (pq41_qkv_consumed[mm_idx] || pq41_qkv_consumed[mul_idx]) continue;
+                    bool any_consumed = false;
+                    for (int idx : inter_add_idxs) {
+                        if (pq41_qkv_consumed[idx]) { any_consumed = true; break; }
+                    }
+                    if (any_consumed) continue;
+
+                    auto is_internal = [&](const ggml_tensor * t) -> bool {
+                        if (t == mm || t == n_mul) return true;
+                        for (size_t a = 1; a < chain_adds.size(); a++) {
+                            if (t == chain_adds[a]) return true;
+                        }
+                        for (const ggml_tensor * v : chain_views) {
+                            if (t == v) return true;
+                        }
+                        return false;
+                    };
+                    auto is_in_group = [&](const ggml_tensor * t) -> bool {
+                        return t == out || is_internal(t);
+                    };
+
+                    bool safe = !ranges_overlap(out, mm->src[1]) &&
+                                !ranges_overlap(out, mm->src[2]) &&
+                                !ranges_overlap(out, weights);
+                    for (int j = mm_idx + 1; j < cgraph->n_nodes && safe; j++) {
+                        const ggml_tensor * n = cgraph->nodes[j];
+                        if (is_in_group(n)) continue;
+                        for (int s = 0; s < GGML_MAX_SRC; s++) {
+                            if (n->src[s] && is_internal(n->src[s])) { safe = false; break; }
+                        }
+                        if (n->view_src && is_internal(n->view_src)) { safe = false; }
+                        if (j < i && !ggml_cuda_is_view_or_noop(n)) {
+                            if (ranges_overlap(n, mm->src[1]) || ranges_overlap(n, mm->src[2]) || ranges_overlap(n, weights)) {
+                                safe = false;
+                            }
+                        }
+                    }
+                    if (!safe) continue;
+
+                    pq42_down_sum_mm[i]        = mm_idx;
+                    pq42_down_sum_w[i]         = weights;
+                    pq41_qkv_consumed[mm_idx]  = true;
+                    pq41_qkv_consumed[mul_idx] = true;
+                    for (int idx : inter_add_idxs) {
+                        pq41_qkv_consumed[idx] = true;
+                    }
                 }
             }
 
@@ -4447,6 +4650,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     all_updates_in_place = ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++) && all_updates_in_place;
+                    ggml_cuda_pq4_2_moe_cache_invalidate(cuda_ctx->device);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     cuda_ctx->in_graph_capture = true;
                     chunk_end = i + chunk_size;
@@ -9732,6 +9936,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, n_down));
                 }
 
+                if (pq42_down_sum_mm[i] >= 0) {
+                    ggml_tensor * n_down = cgraph->nodes[pq42_down_sum_mm[i]];
+                    const bool wsum_ok = ggml_cuda_mul_mat_id_pq4_2_wsum_ext(*cuda_ctx, n_down, pq42_down_sum_w[i], node);
+                    GGML_ASSERT(wsum_ok);
+                    if (!is_concurrent_event_active) {
+                        try_launch_concurrent_event(node);
+                    }
+                    prev_i = i;
+                    continue;
+                }
+
                 // PQ4_1 QKV fusion: dispatch Q/K/V at the first (Q) node's
                 // position.  Safe because ggml-alloc's pinning pass pre-
                 // allocated all three outputs and marked them OUTPUT (so no
@@ -10015,6 +10230,36 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    // Graph-scoped shared ids grouping cache for PQ4_2 DP4A TILE_N=8 MoE (allocated before CUDA graph capture).
+    size_t pq42_max_ws_ints    = 0;
+    size_t pq42_max_tile_bytes = 0;
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if (n->op == GGML_OP_MUL_MAT_ID && n->src[0] && n->src[0]->type == GGML_TYPE_PQ4_2 && n->src[2]) {
+                const int64_t n_experts = n->src[0]->ne[2];
+                const int64_t n_used    = n->src[2]->ne[0];
+                const int64_t n_tok     = n->ne[2];
+                const int64_t n_pairs   = n_used * n_tok;
+                if (n_tok >= 8 && n_experts > 0 && n_pairs > 0 && ((n_pairs + n_experts - 1) / n_experts) <= 8) {
+                    const size_t  ws_ints = (size_t)(3 * n_experts + 4) + (size_t)(4 * n_pairs);
+                    const int64_t k_max   = std::min<int64_t>(n_experts, n_pairs);
+                    const size_t  ntiles  = (size_t)std::max<int64_t>(1, k_max + (n_pairs - k_max) / 8);
+                    pq42_max_ws_ints      = std::max(pq42_max_ws_ints, ws_ints);
+                    pq42_max_tile_bytes   = std::max(pq42_max_tile_bytes, ntiles * 4 * sizeof(int32_t));
+                }
+            }
+        }
+    }
+    ggml_cuda_pool_alloc<int32_t>   pq42_moe_ws_cache(cuda_ctx->pool(cuda_ctx->device));
+    ggml_cuda_pool_alloc<char>      pq42_moe_tiles_cache(cuda_ctx->pool(cuda_ctx->device));
+    ggml_cuda_pq4_2_moe_cache_guard pq42_moe_cache_guard;
+    if (pq42_max_ws_ints > 0 && pq42_max_tile_bytes > 0) {
+        int32_t * ws_ptr    = pq42_moe_ws_cache.alloc(pq42_max_ws_ints);
+        char    * tiles_ptr = pq42_moe_tiles_cache.alloc(pq42_max_tile_bytes);
+        pq42_moe_cache_guard.activate(cuda_ctx->device, ws_ptr, pq42_max_ws_ints, tiles_ptr, pq42_max_tile_bytes);
+    }
 
 #ifdef USE_CUDA_GRAPH
     if (use_cuda_graph && cuda_graph_update_required) {

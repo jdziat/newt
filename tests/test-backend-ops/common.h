@@ -398,7 +398,7 @@ struct test_case {
 
     static const int sentinel_size = 1024;
 
-    test_mode mode;
+    test_mode mode = MODE_TEST;
 
     std::vector<ggml_tensor *> sentinels;
 
