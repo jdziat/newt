@@ -3599,14 +3599,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
 static ggml_cuda_graph_key ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     ggml_cuda_graph_key key{};
-    if (ggml_cuda_graph_cache_limit() == 0) {
+    const size_t cache_limit = ggml_cuda_graph_cache_limit();
+    if (cache_limit == 0) {
         key.first_node_ptr = cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr;
-        return key;
+    } else {
+        // Structural signature: (n_nodes, n_leafs, graph_shape_hash) decoupled from transient ggml_context host addresses.
+        key.first_node_ptr = reinterpret_cast<const void *>(static_cast<uintptr_t>(cgraph->n_leafs));
+        key.n_nodes = cgraph->n_nodes;
     }
-
-    // Structural signature: (n_nodes, n_leafs, graph_shape_hash) decoupled from transient ggml_context host addresses.
-    key.first_node_ptr = reinterpret_cast<const void *>(static_cast<uintptr_t>(cgraph->n_leafs));
-    key.n_nodes = cgraph->n_nodes;
     uint64_t h = 14695981039346656037ULL;
     auto mix = [&](uint64_t v) {
         h ^= v;
@@ -3623,8 +3623,17 @@ static ggml_cuda_graph_key ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
             continue;
         }
         mix((static_cast<uint64_t>(node->op) << 32) | static_cast<uint64_t>(node->type));
+        // Always include every input tensor's op and dtype in the graph key so distinct dtypes
+        // with identical byte sizes (e.g. F16 vs BF16 MUL_MAT_ID) never collide in the LRU cache.
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (const ggml_tensor * src = node->src[j]) {
+                mix((static_cast<uint64_t>(j + 1) << 48) |
+                    (static_cast<uint64_t>(src->op) << 24) |
+                    static_cast<uint64_t>(src->type));
+            }
+        }
 
-        if (!ggml_cuda_is_view_or_noop(node)) {
+        if (cache_limit != 0 && !ggml_cuda_is_view_or_noop(node)) {
             // Only hash dimensions/strides for real compute nodes so KV-cache VIEW/PERMUTE/RESHAPE
             // growth keeps the structural graph key stable for in-place cudaGraphExecUpdate.
             mix((static_cast<uint64_t>(node->ne[0]) << 32) ^ static_cast<uint64_t>(node->ne[1]));

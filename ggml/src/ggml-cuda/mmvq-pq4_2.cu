@@ -1372,6 +1372,54 @@ static __device__ __forceinline__ void pq4_2_ldmatrix_B_swizzled(
         : "=r"(B.x[0]), "=r"(B.x[1])
         : "l"(p));
 }
+
+// Unpack a 16x32 INT8 A-fragment directly from SMEM block_pq4_2[64] into registers for m16n8k32 MMA,
+// eliminating w_i8[64][128B] SMEM, w_scale[64] SMEM, ldmatrix_A, and 2-4 __syncthreads() per super-block.
+// Zero SMEM bank conflicts: sizeof(block_pq4_2)=144B (36 u32 words, stride mod 32 == 4) -> 8 rows hit
+// 8 distinct banks and (col4=0,2) / (col4=1,3) broadcast the identical uint32_t word.
+static __device__ __forceinline__ void pq4_2_load_A_reg(
+        ggml_cuda_mma::tile<16, 8, int> & A,
+        const block_pq4_2 * __restrict__ raw_w,
+        const uint2 * __restrict__ s_lut,
+        const int row_base,
+        const int half_b,
+        const int k_chunk,
+        const int lane,
+        const bool valid0,
+        const bool valid1,
+        const uint32_t sc_word0,
+        const uint32_t sc_word1) {
+    const int row0  = lane >> 2; // 0..7
+    const int col4  = lane & 3;  // 0..3
+    const int w_sub = col4 & 1;
+    const int s_lo  = k_chunk * 2;
+    const int s_hi  = s_lo + 1;
+
+    if (valid0) {
+        const uint32_t * qs0 = (const uint32_t *)(raw_w[row_base + row0].qs + 64 * half_b);
+        const uint2 lut_lo   = s_lut[(sc_word0 >> (4 * s_lo)) & 0xFu];
+        const uint2 lut_hi   = s_lut[(sc_word0 >> (4 * s_hi)) & 0xFu];
+        const uint32_t qw_lo = qs0[2 * s_lo + w_sub];
+        const uint32_t qw_hi = qs0[2 * s_hi + w_sub];
+        A.x[0] = (col4 & 2) ? pq4_2_unpack_hi(qw_lo, lut_lo) : pq4_2_unpack_lo(qw_lo, lut_lo);
+        A.x[2] = (col4 & 2) ? pq4_2_unpack_hi(qw_hi, lut_hi) : pq4_2_unpack_lo(qw_hi, lut_hi);
+    } else {
+        A.x[0] = 0;
+        A.x[2] = 0;
+    }
+    if (valid1) {
+        const uint32_t * qs1 = (const uint32_t *)(raw_w[row_base + 8 + row0].qs + 64 * half_b);
+        const uint2 lut_lo   = s_lut[(sc_word1 >> (4 * s_lo)) & 0xFu];
+        const uint2 lut_hi   = s_lut[(sc_word1 >> (4 * s_hi)) & 0xFu];
+        const uint32_t qw_lo = qs1[2 * s_lo + w_sub];
+        const uint32_t qw_hi = qs1[2 * s_hi + w_sub];
+        A.x[1] = (col4 & 2) ? pq4_2_unpack_hi(qw_lo, lut_lo) : pq4_2_unpack_lo(qw_lo, lut_lo);
+        A.x[3] = (col4 & 2) ? pq4_2_unpack_hi(qw_hi, lut_hi) : pq4_2_unpack_lo(qw_hi, lut_hi);
+    } else {
+        A.x[1] = 0;
+        A.x[3] = 0;
+    }
+}
 #endif
 
 // Unpack one 128-element half from raw_w[64] into swizzled w_i8[64][128B] + w_scale[64].
@@ -1673,21 +1721,20 @@ void mul_mat_tgemm_pq4_2_s8_mma(
 #endif
 }
 
-// Narrow INT8 MMA kernel: TILE_M=64, TILE_N=16, TILE_K=256, 4 warps (4 M x 1 N), 31.4 KB SMEM -> 2+ CTAs/SM.
+// Narrow INT8 MMA kernel: TILE_M=64, TILE_N=16, TILE_K=256, 4 warps (4 M x 1 N), 22.3 KB SMEM -> 4 CTAs/SM.
+// Direct-to-register PQ4_2 unpacking eliminates w_i8/w_scale SMEM, ldmatrix_A, and halves __syncthreads().
 #define PQ42_MMA_N_TILE_M   64
 #define PQ42_MMA_N_TILE_N   16
 #define PQ42_MMA_N_NWARPS    4
 
 static constexpr size_t pq4_2_mma_narrow_smem_bytes() {
     return 2 * PQ42_MMA_N_TILE_M * sizeof(block_pq4_2)
-         + PQ42_MMA_N_TILE_M * 128
          + 2 * PQ42_MMA_N_TILE_N * 128
-         + PQ42_MMA_N_TILE_M * sizeof(float)
          + 2 * PQ42_MMA_N_TILE_N * sizeof(float)
          + 16 * sizeof(uint2);
 }
 
-static __global__ __launch_bounds__(32 * PQ42_MMA_N_NWARPS, 2)
+static __global__ __launch_bounds__(32 * PQ42_MMA_N_NWARPS, 4)
 void mul_mat_tgemm_pq4_2_s8_mma_narrow(
         const void * __restrict__ vx,
         const block_q8_pq128_r * __restrict__ vy_q8,
@@ -1708,15 +1755,14 @@ void mul_mat_tgemm_pq4_2_s8_mma_narrow(
     const int lane    = threadIdx.x;
     const int warp_id = threadIdx.y; // 0..3 -> 16 rows/warp x 16 tokens
     const int tid     = warp_id * 32 + lane;
+    const bool has_nt1 = (block_n + 8) < ntokens;
 
     extern __shared__ __align__(16) char smem_raw[];
     size_t off = 0;
     block_pq4_2 * raw_w_0  = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_N_TILE_M * sizeof(block_pq4_2);
     block_pq4_2 * raw_w_1  = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_N_TILE_M * sizeof(block_pq4_2);
-    int         * w_i8_i32 = (int *)(smem_raw + off);         off += PQ42_MMA_N_TILE_M * 128;
     int         * a_i8_0   = (int *)(smem_raw + off);         off += PQ42_MMA_N_TILE_N * 128;
     int         * a_i8_1   = (int *)(smem_raw + off);         off += PQ42_MMA_N_TILE_N * 128;
-    float       * w_scale  = (float *)(smem_raw + off);       off += PQ42_MMA_N_TILE_M * sizeof(float);
     float       * a_scale0 = (float *)(smem_raw + off);       off += PQ42_MMA_N_TILE_N * sizeof(float);
     float       * a_scale1 = (float *)(smem_raw + off);       off += PQ42_MMA_N_TILE_N * sizeof(float);
     uint2       * s_lut    = (uint2 *)(smem_raw + off);
@@ -1724,7 +1770,6 @@ void mul_mat_tgemm_pq4_2_s8_mma_narrow(
     block_pq4_2 * raw_w[2] = { raw_w_0, raw_w_1 };
     int         * a_i8[2]  = { a_i8_0,  a_i8_1 };
     float       * a_sc[2]  = { a_scale0, a_scale1 };
-    int4        * w_i8_v4  = (int4 *)w_i8_i32;
 
     pq4_2_load_lut_smem(s_lut, tid);
 
@@ -1782,32 +1827,48 @@ void mul_mat_tgemm_pq4_2_s8_mma_narrow(
     using namespace ggml_cuda_mma;
     tile<16, 8, float> D[2];
 
-    const int row_in_tile0 = lane >> 2;
-    const int col_in_tile0 = (lane & 3) << 1;
+    const int  row_base     = warp_id * 16;
+    const int  row_in_tile0 = lane >> 2;
+    const int  col_in_tile0 = (lane & 3) << 1;
+    const bool r_valid0     = (block_m + row_base + 0 + row_in_tile0) < nrows;
+    const bool r_valid1     = (block_m + row_base + 8 + row_in_tile0) < nrows;
 
-    auto compute_half = [&](const int hbuf) {
+    auto compute_half = [&](const block_pq4_2 * rw, const int half_b, const int hbuf) {
+        const uint32_t sc0 = r_valid0 ? rw[row_base + 0 + row_in_tile0].sc[half_b] : 0u;
+        const uint32_t sc1 = r_valid1 ? rw[row_base + 8 + row_in_tile0].sc[half_b] : 0u;
         tile<16, 8, int> C[2];
         #pragma unroll
         for (int k_chunk = 0; k_chunk < 4; k_chunk++) {
             tile<16, 8, int> A;
-            pq4_2_ldmatrix_A_swizzled(A, w_i8_i32, warp_id * 16, k_chunk, lane);
-            #pragma unroll
-            for (int nt = 0; nt < 2; nt++) {
-                tile<8, 8, int> B;
-                pq4_2_ldmatrix_B_swizzled(B, a_i8[hbuf], nt * 8, k_chunk, lane);
-                mma(C[nt], A, B);
+            pq4_2_load_A_reg(A, rw, s_lut, row_base, half_b, k_chunk, lane, r_valid0, r_valid1, sc0, sc1);
+            {
+                tile<8, 8, int> B0;
+                pq4_2_ldmatrix_B_swizzled(B0, a_i8[hbuf], 0, k_chunk, lane);
+                mma(C[0], A, B0);
+            }
+            if (has_nt1) {
+                tile<8, 8, int> B1;
+                pq4_2_ldmatrix_B_swizzled(B1, a_i8[hbuf], 8, k_chunk, lane);
+                mma(C[1], A, B1);
             }
         }
-        const float wd0 = w_scale[warp_id * 16 + 0 + row_in_tile0];
-        const float wd1 = w_scale[warp_id * 16 + 8 + row_in_tile0];
-        #pragma unroll
-        for (int nt = 0; nt < 2; nt++) {
-            const float ad0 = a_sc[hbuf][nt * 8 + col_in_tile0 + 0];
-            const float ad1 = a_sc[hbuf][nt * 8 + col_in_tile0 + 1];
-            D[nt].x[0] += (wd0 * ad0) * (float)C[nt].x[0];
-            D[nt].x[1] += (wd0 * ad1) * (float)C[nt].x[1];
-            D[nt].x[2] += (wd1 * ad0) * (float)C[nt].x[2];
-            D[nt].x[3] += (wd1 * ad1) * (float)C[nt].x[3];
+        const float wd0 = r_valid0 ? rw[row_base + 0 + row_in_tile0].d[half_b] : 0.0f;
+        const float wd1 = r_valid1 ? rw[row_base + 8 + row_in_tile0].d[half_b] : 0.0f;
+        {
+            const float ad0 = a_sc[hbuf][col_in_tile0 + 0];
+            const float ad1 = a_sc[hbuf][col_in_tile0 + 1];
+            D[0].x[0] += (wd0 * ad0) * (float)C[0].x[0];
+            D[0].x[1] += (wd0 * ad1) * (float)C[0].x[1];
+            D[0].x[2] += (wd1 * ad0) * (float)C[0].x[2];
+            D[0].x[3] += (wd1 * ad1) * (float)C[0].x[3];
+        }
+        if (has_nt1) {
+            const float ad0 = a_sc[hbuf][8 + col_in_tile0 + 0];
+            const float ad1 = a_sc[hbuf][8 + col_in_tile0 + 1];
+            D[1].x[0] += (wd0 * ad0) * (float)C[1].x[0];
+            D[1].x[1] += (wd0 * ad1) * (float)C[1].x[1];
+            D[1].x[2] += (wd1 * ad0) * (float)C[1].x[2];
+            D[1].x[3] += (wd1 * ad1) * (float)C[1].x[3];
         }
     };
 
@@ -1831,9 +1892,7 @@ void mul_mat_tgemm_pq4_2_s8_mma_narrow(
         }
         pq4_2_cp_commit();
 
-        pq4_2_unpack_half64_to_swizzled_smem(raw_w[cur], w_i8_v4, w_scale, s_lut, 0, block_m, nrows, tid);
-        __syncthreads();
-        compute_half(0);
+        compute_half(raw_w[cur], 0, 0);
 
         pq4_2_cp_wait<1>();
         __syncthreads();
@@ -1843,13 +1902,12 @@ void mul_mat_tgemm_pq4_2_s8_mma_narrow(
         }
         pq4_2_cp_commit();
 
-        pq4_2_unpack_half64_to_swizzled_smem(raw_w[cur], w_i8_v4, w_scale, s_lut, 1, block_m, nrows, tid);
-        __syncthreads();
-        compute_half(1);
+        compute_half(raw_w[cur], 1, 1);
     }
 
     #pragma unroll
     for (int nt = 0; nt < 2; nt++) {
+        if (nt == 1 && !has_nt1) break;
         #pragma unroll
         for (int l = 0; l < 4; l++) {
             const int out_row = block_m + warp_id * 16 + D[nt].get_i(l);
@@ -2115,15 +2173,21 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped(
 
 static constexpr size_t pq4_2_mma_grouped_n16_smem_bytes() {
     return 2 * PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2)
-         + PQ42_MMA_GN_TILE_M * 128
          + 2 * PQ42_MMA_GN_TILE_N * 128
-         + PQ42_MMA_GN_TILE_M * sizeof(float)
          + 2 * PQ42_MMA_GN_TILE_N * sizeof(float)
          + 16 * sizeof(uint2)
          + PQ42_MMA_GN_TILE_N * sizeof(int64_t);
 }
 
-static __global__ __launch_bounds__(32 * PQ42_MMA_GN_NWARPS, 2)
+static constexpr size_t pq4_2_mma_grouped_n16_swiglu_smem_bytes() {
+    return 4 * PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2)
+         + 2 * PQ42_MMA_GN_TILE_N * 128
+         + 2 * PQ42_MMA_GN_TILE_N * sizeof(float)
+         + 16 * sizeof(uint2)
+         + PQ42_MMA_GN_TILE_N * sizeof(int64_t);
+}
+
+static __global__ __launch_bounds__(32 * PQ42_MMA_GN_NWARPS, 4)
 void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16(
         const void * __restrict__ vx,
         const block_q8_pq128_r * __restrict__ vy_q8,
@@ -2158,10 +2222,8 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16(
     size_t off = 0;
     block_pq4_2 * raw_w_0   = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2);
     block_pq4_2 * raw_w_1   = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2);
-    int         * w_i8_i32  = (int *)(smem_raw + off);         off += PQ42_MMA_GN_TILE_M * 128;
     int         * a_i8_0    = (int *)(smem_raw + off);         off += PQ42_MMA_GN_TILE_N * 128;
     int         * a_i8_1    = (int *)(smem_raw + off);         off += PQ42_MMA_GN_TILE_N * 128;
-    float       * w_scale   = (float *)(smem_raw + off);       off += PQ42_MMA_GN_TILE_M * sizeof(float);
     float       * a_scale0  = (float *)(smem_raw + off);       off += PQ42_MMA_GN_TILE_N * sizeof(float);
     float       * a_scale1  = (float *)(smem_raw + off);       off += PQ42_MMA_GN_TILE_N * sizeof(float);
     uint2       * s_lut     = (uint2 *)(smem_raw + off);       off += 16 * sizeof(uint2);
@@ -2170,7 +2232,6 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16(
     block_pq4_2 * raw_w[2] = { raw_w_0, raw_w_1 };
     int         * a_i8[2]  = { a_i8_0,  a_i8_1 };
     float       * a_sc[2]  = { a_scale0, a_scale1 };
-    int4        * w_i8_v4  = (int4 *)w_i8_i32;
 
     pq4_2_load_lut_smem(s_lut, tid);
     if (tid < desc.tok_count) {
@@ -2233,15 +2294,20 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16(
     using namespace ggml_cuda_mma;
     tile<16, 8, float> D[2];
 
-    const int row_in_tile0 = lane >> 2;
-    const int col_in_tile0 = (lane & 3) << 1;
+    const int  row_base     = warp_id * 16;
+    const int  row_in_tile0 = lane >> 2;
+    const int  col_in_tile0 = (lane & 3) << 1;
+    const bool r_valid0     = (desc.row_offset + row_base + 0 + row_in_tile0) < nrows;
+    const bool r_valid1     = (desc.row_offset + row_base + 8 + row_in_tile0) < nrows;
 
-    auto compute_half = [&](const int hbuf) {
+    auto compute_half = [&](const block_pq4_2 * rw, const int half_b, const int hbuf) {
+        const uint32_t sc0 = r_valid0 ? rw[row_base + 0 + row_in_tile0].sc[half_b] : 0u;
+        const uint32_t sc1 = r_valid1 ? rw[row_base + 8 + row_in_tile0].sc[half_b] : 0u;
         tile<16, 8, int> C[2];
         #pragma unroll
         for (int k_chunk = 0; k_chunk < 4; k_chunk++) {
             tile<16, 8, int> A;
-            pq4_2_ldmatrix_A_swizzled(A, w_i8_i32, warp_id * 16, k_chunk, lane);
+            pq4_2_load_A_reg(A, rw, s_lut, row_base, half_b, k_chunk, lane, r_valid0, r_valid1, sc0, sc1);
             {
                 tile<8, 8, int> B0;
                 pq4_2_ldmatrix_B_swizzled(B0, a_i8[hbuf], 0, k_chunk, lane);
@@ -2253,8 +2319,8 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16(
                 mma(C[1], A, B1);
             }
         }
-        const float wd0 = w_scale[warp_id * 16 + 0 + row_in_tile0];
-        const float wd1 = w_scale[warp_id * 16 + 8 + row_in_tile0];
+        const float wd0 = r_valid0 ? rw[row_base + 0 + row_in_tile0].d[half_b] : 0.0f;
+        const float wd1 = r_valid1 ? rw[row_base + 8 + row_in_tile0].d[half_b] : 0.0f;
         {
             const float ad0 = a_sc[hbuf][col_in_tile0 + 0];
             const float ad1 = a_sc[hbuf][col_in_tile0 + 1];
@@ -2293,9 +2359,7 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16(
         }
         pq4_2_cp_commit();
 
-        pq4_2_unpack_half64_to_swizzled_smem(raw_w[cur], w_i8_v4, w_scale, s_lut, 0, desc.row_offset, nrows, tid);
-        __syncthreads();
-        compute_half(0);
+        compute_half(raw_w[cur], 0, 0);
 
         pq4_2_cp_wait<1>();
         __syncthreads();
@@ -2305,9 +2369,7 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16(
         }
         pq4_2_cp_commit();
 
-        pq4_2_unpack_half64_to_swizzled_smem(raw_w[cur], w_i8_v4, w_scale, s_lut, 1, desc.row_offset, nrows, tid);
-        __syncthreads();
-        compute_half(1);
+        compute_half(raw_w[cur], 1, 1);
     }
 
     if (n_sb == 0) {
@@ -2329,10 +2391,9 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16(
 #endif
 }
 
-// Fused Batched Grouped MoE gate + up + SwiGLU INT8 MMA kernel (TILE_M=64, TILE_N=16, 4 M-warps, 30.6 KB SMEM).
-// Reads shared activation vy_q8[n_tok] once per tile, ping-pongs gate/up weights through raw_w[0..1],
-// computes SiLU(gate) * up in registers, and writes directly to glu dst (eliminating 2nd group/sort,
-// 15x redundant FWHT quantizations, both gate/up intermediate writes, scatter passes, and GLU kernel).
+// Fused Batched Grouped MoE gate + up + SwiGLU INT8 MMA kernel (TILE_M=64, TILE_N=16, 4 M-warps, 40.4 KB SMEM -> 2 CTAs/SM).
+// Direct-to-register PQ4_2 unpacking frees 8.4 KB SMEM for true 4-buffer double-buffered cp.async pipelining of BOTH
+// gate[0..1] and up[0..1] across super-blocks, cutting barriers from 6 -> 2 per super-block and hiding full GDDR7 latency.
 static __global__ __launch_bounds__(32 * PQ42_MMA_GN_NWARPS, 2)
 void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16_swiglu(
         const void * __restrict__ vx_gate,
@@ -2368,21 +2429,21 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16_swiglu(
 
     extern __shared__ __align__(16) char smem_raw[];
     size_t off = 0;
-    block_pq4_2 * raw_w_0   = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2);
-    block_pq4_2 * raw_w_1   = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2);
-    int         * w_i8_i32  = (int *)(smem_raw + off);         off += PQ42_MMA_GN_TILE_M * 128;
+    block_pq4_2 * raw_wg_0  = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2);
+    block_pq4_2 * raw_wg_1  = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2);
+    block_pq4_2 * raw_wu_0  = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2);
+    block_pq4_2 * raw_wu_1  = (block_pq4_2 *)(smem_raw + off); off += PQ42_MMA_GN_TILE_M * sizeof(block_pq4_2);
     int         * a_i8_0    = (int *)(smem_raw + off);         off += PQ42_MMA_GN_TILE_N * 128;
     int         * a_i8_1    = (int *)(smem_raw + off);         off += PQ42_MMA_GN_TILE_N * 128;
-    float       * w_scale   = (float *)(smem_raw + off);       off += PQ42_MMA_GN_TILE_M * sizeof(float);
     float       * a_scale0  = (float *)(smem_raw + off);       off += PQ42_MMA_GN_TILE_N * sizeof(float);
     float       * a_scale1  = (float *)(smem_raw + off);       off += PQ42_MMA_GN_TILE_N * sizeof(float);
     uint2       * s_lut     = (uint2 *)(smem_raw + off);       off += 16 * sizeof(uint2);
     int64_t     * s_dst_off = (int64_t *)(smem_raw + off);
 
-    block_pq4_2 * raw_w[2] = { raw_w_0, raw_w_1 };
-    int         * a_i8[2]  = { a_i8_0,  a_i8_1 };
-    float       * a_sc[2]  = { a_scale0, a_scale1 };
-    int4        * w_i8_v4  = (int4 *)w_i8_i32;
+    block_pq4_2 * raw_wg[2] = { raw_wg_0, raw_wg_1 };
+    block_pq4_2 * raw_wu[2] = { raw_wu_0, raw_wu_1 };
+    int         * a_i8[2]   = { a_i8_0,   a_i8_1 };
+    float       * a_sc[2]   = { a_scale0, a_scale1 };
 
     pq4_2_load_lut_smem(s_lut, tid);
     if (tid < desc.tok_count) {
@@ -2422,24 +2483,15 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16_swiglu(
     const block_q8_pq128_r * a_row = a_val ? (vy_q8 + (int64_t)a_src_i * y_stride_halves) : nullptr;
     const int a_swz  = a_tok * 8 + (a_c16 ^ (a_tok & 7));
 
-    auto copy_raw_w_g = [&](const int sb_idx) {
-        char * dst_base = (char *)raw_w[0];
+    auto copy_raw_w_gu = [&](const int stage, const int sb_idx) {
+        char * dst_g = (char *)raw_wg[stage];
+        char * dst_u = (char *)raw_wu[stage];
         const int64_t sb_off = (int64_t)sb_idx * (int64_t)sizeof(block_pq4_2);
         #pragma unroll
         for (int k = 0; k < 5; k++) {
             if (rw_valid[k]) {
-                pq4_2_copy_16B(dst_base + rw_soff[k], rw_gptr_g[k] + sb_off);
-            }
-        }
-    };
-
-    auto copy_raw_w_u = [&](const int sb_idx) {
-        char * dst_base = (char *)raw_w[1];
-        const int64_t sb_off = (int64_t)sb_idx * (int64_t)sizeof(block_pq4_2);
-        #pragma unroll
-        for (int k = 0; k < 5; k++) {
-            if (rw_valid[k]) {
-                pq4_2_copy_16B(dst_base + rw_soff[k], rw_gptr_u[k] + sb_off);
+                pq4_2_copy_16B(dst_g + rw_soff[k], rw_gptr_g[k] + sb_off);
+                pq4_2_copy_16B(dst_u + rw_soff[k], rw_gptr_u[k] + sb_off);
             }
         }
     };
@@ -2460,15 +2512,20 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16_swiglu(
     tile<16, 8, float> D_gate[2];
     tile<16, 8, float> D_up[2];
 
-    const int row_in_tile0 = lane >> 2;
-    const int col_in_tile0 = (lane & 3) << 1;
+    const int  row_base     = warp_id * 16;
+    const int  row_in_tile0 = lane >> 2;
+    const int  col_in_tile0 = (lane & 3) << 1;
+    const bool r_valid0     = (desc.row_offset + row_base + 0 + row_in_tile0) < nrows;
+    const bool r_valid1     = (desc.row_offset + row_base + 8 + row_in_tile0) < nrows;
 
-    auto compute_half = [&](tile<16, 8, float> D_acc[2], const int hbuf) {
+    auto compute_half = [&](tile<16, 8, float> D_acc[2], const block_pq4_2 * rw, const int half_b, const int hbuf) {
+        const uint32_t sc0 = r_valid0 ? rw[row_base + 0 + row_in_tile0].sc[half_b] : 0u;
+        const uint32_t sc1 = r_valid1 ? rw[row_base + 8 + row_in_tile0].sc[half_b] : 0u;
         tile<16, 8, int> C[2];
         #pragma unroll
         for (int k_chunk = 0; k_chunk < 4; k_chunk++) {
             tile<16, 8, int> A;
-            pq4_2_ldmatrix_A_swizzled(A, w_i8_i32, warp_id * 16, k_chunk, lane);
+            pq4_2_load_A_reg(A, rw, s_lut, row_base, half_b, k_chunk, lane, r_valid0, r_valid1, sc0, sc1);
             {
                 tile<8, 8, int> B0;
                 pq4_2_ldmatrix_B_swizzled(B0, a_i8[hbuf], 0, k_chunk, lane);
@@ -2480,8 +2537,8 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16_swiglu(
                 mma(C[1], A, B1);
             }
         }
-        const float wd0 = w_scale[warp_id * 16 + 0 + row_in_tile0];
-        const float wd1 = w_scale[warp_id * 16 + 8 + row_in_tile0];
+        const float wd0 = r_valid0 ? rw[row_base + 0 + row_in_tile0].d[half_b] : 0.0f;
+        const float wd1 = r_valid1 ? rw[row_base + 8 + row_in_tile0].d[half_b] : 0.0f;
         {
             const float ad0 = a_sc[hbuf][col_in_tile0 + 0];
             const float ad1 = a_sc[hbuf][col_in_tile0 + 1];
@@ -2501,54 +2558,38 @@ void mul_mat_tgemm_pq4_2_s8_mma_grouped_n16_swiglu(
     };
 
     if (n_sb > 0) {
-        copy_raw_w_g(0);
+        copy_raw_w_gu(0, 0);
         copy_a_half(0, 0);
-        pq4_2_cp_commit();
-        copy_raw_w_u(0);
         pq4_2_cp_commit();
     }
 
     for (int sb = 0; sb < n_sb; sb++) {
-        // Wait for gate[sb] + a[2*sb] (up[sb] remains in flight).
-        pq4_2_cp_wait<1>();
+        const int cur = sb & 1;
+        const int nxt = cur ^ 1;
+
+        pq4_2_cp_wait<0>();
         __syncthreads();
 
         copy_a_half(1, sb * 2 + 1);
         pq4_2_cp_commit();
+        if (sb + 1 < n_sb) {
+            copy_raw_w_gu(nxt, sb + 1);
+        }
+        pq4_2_cp_commit();
 
-        pq4_2_unpack_half64_to_swizzled_smem(raw_w[0], w_i8_v4, w_scale, s_lut, 0, desc.row_offset, nrows, tid);
-        __syncthreads();
-        compute_half(D_gate, 0);
+        compute_half(D_gate, raw_wg[cur], 0, 0);
+        compute_half(D_up,   raw_wu[cur], 0, 0);
 
-        // Wait for up[sb] (a[2*sb+1] remains in flight).
         pq4_2_cp_wait<1>();
         __syncthreads();
 
-        pq4_2_unpack_half64_to_swizzled_smem(raw_w[1], w_i8_v4, w_scale, s_lut, 0, desc.row_offset, nrows, tid);
-        __syncthreads();
-        compute_half(D_up, 0);
-
-        // Wait for a[2*sb+1] (0 groups in flight; a_i8[0] is free after compute_half(D_up, 0)).
-        pq4_2_cp_wait<0>();
-        __syncthreads();
-
-        pq4_2_unpack_half64_to_swizzled_smem(raw_w[0], w_i8_v4, w_scale, s_lut, 1, desc.row_offset, nrows, tid);
-        __syncthreads();
         if (sb + 1 < n_sb) {
-            copy_raw_w_g(sb + 1);
             copy_a_half(0, (sb + 1) * 2);
-            pq4_2_cp_commit();
         }
-        compute_half(D_gate, 1);
-        __syncthreads();
+        pq4_2_cp_commit();
 
-        pq4_2_unpack_half64_to_swizzled_smem(raw_w[1], w_i8_v4, w_scale, s_lut, 1, desc.row_offset, nrows, tid);
-        __syncthreads();
-        if (sb + 1 < n_sb) {
-            copy_raw_w_u(sb + 1);
-            pq4_2_cp_commit();
-        }
-        compute_half(D_up, 1);
+        compute_half(D_gate, raw_wg[cur], 1, 1);
+        compute_half(D_up,   raw_wu[cur], 1, 1);
     }
 
     if (n_sb == 0) {
@@ -3003,10 +3044,14 @@ void ggml_cuda_mul_mat_pq4_2(
         return;
     }
 
-    const bool no_mma         = getenv("GGML_PQ42_NO_MMA") != nullptr;
-    const bool has_mma        = turing_mma_available(cc) && !no_mma;
-    const bool use_mma_wide   = ntokens >= 64 && has_mma && ggml_cuda_info().devices[id].smpbo >= pq4_2_mma_wide_smem_bytes();
-    const bool use_mma_narrow = ntokens >= 8 && !use_mma_wide && has_mma;
+    const int     nsm            = ggml_cuda_info().devices[id].nsm;
+    const int64_t wide_ctas      = ((nrows   + PQ42_MMA_W_TILE_M - 1) / PQ42_MMA_W_TILE_M) *
+                                   ((ntokens + PQ42_MMA_W_TILE_N - 1) / PQ42_MMA_W_TILE_N);
+    const bool    no_mma         = getenv("GGML_PQ42_NO_MMA") != nullptr;
+    const bool    has_mma        = turing_mma_available(cc) && !no_mma;
+    const bool    use_mma_wide   = ntokens >= 64 && has_mma && wide_ctas >= nsm &&
+                                   ggml_cuda_info().devices[id].smpbo >= pq4_2_mma_wide_smem_bytes();
+    const bool    use_mma_narrow = ntokens >= 8 && !use_mma_wide && has_mma;
 
     if (use_mma_narrow) {
         ggml_cuda_pool_alloc<block_q8_pq128_r> q8_buf(ctx.pool(id), (size_t)(n_halves * ntokens));
@@ -3391,7 +3436,9 @@ bool ggml_cuda_mul_mat_id_pq4_2_swiglu_supported(
     if (ntokens <= 8 || (ntokens <= 16 && n_expert_used == 1)) {
         return true;
     }
-    return turing_mma_available(cc) && getenv("GGML_PQ42_NO_MMA") == nullptr;
+    const int id = ggml_cuda_get_device();
+    return turing_mma_available(cc) && getenv("GGML_PQ42_NO_MMA") == nullptr &&
+           ggml_cuda_info().devices[id].smpbo >= pq4_2_mma_grouped_n16_swiglu_smem_bytes();
 }
 
 bool ggml_cuda_mul_mat_id_pq4_2_swiglu(
@@ -4112,7 +4159,7 @@ static bool ggml_cuda_mul_mat_id_pq4_2_swiglu_grouped_gpu(
         (const float *)src1->data, q8_buf.get(), ncols, 1, n_tok,
         0, src1_stride_tok, 0, n_halves, stream);
 
-    constexpr size_t smem_size = pq4_2_mma_grouped_n16_smem_bytes();
+    constexpr size_t smem_size = pq4_2_mma_grouped_n16_swiglu_smem_bytes();
     CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_tgemm_pq4_2_s8_mma_grouped_n16_swiglu, smem_size);
     mul_mat_tgemm_pq4_2_s8_mma_grouped_n16_swiglu<<<(unsigned)max_n_tiles, dim3(32, PQ42_MMA_GN_NWARPS), smem_size, stream>>>(
         w_gate->data, w_up->data, q8_buf.get(), (float *)glu->data, tiles_dev.get(),
