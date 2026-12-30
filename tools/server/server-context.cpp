@@ -150,15 +150,19 @@ static common_speculative_output_limits server_output_limits(const common_params
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
 
-    // Always reserve enough output capacity for OpenAI `prediction.content` (FastApply) drafting
-    // up to 128 draft tokens (+1 anchor = 129 outputs) bounded by n_ubatch and n_batch, even when
+    // Reserve output capacity for OpenAI `prediction.content` (FastApply) drafting up to
+    // 127 draft tokens (+1 anchor = 128 outputs) bounded by n_ubatch and n_batch, even when
     // the server is launched without `--spec-type` or with small `--spec-draft-n-max` (e.g. MTP=2).
-    const int32_t ubatch_eff = params.n_ubatch > 0
-            ? std::min<int32_t>(params.n_ubatch, params.n_batch)
-            : params.n_batch;
-    const int32_t fastapply_per_seq = std::min<int32_t>(ubatch_eff, 129);
-    result.per_seq = std::min<int32_t>(params.n_batch, std::max<int32_t>(result.per_seq, fastapply_per_seq));
-    result.total   = std::min<int32_t>(params.n_batch, std::max<int32_t>(result.total, result.per_seq));
+    // At high concurrency with backend sampling (n_parallel >= 8), keep per_seq at the speculative
+    // limit so build_sampling does not multiply graph nodes by n_parallel * 128.
+    if (!params.sampling.backend_sampling || params.n_parallel < 8) {
+        const int32_t ubatch_eff = params.n_ubatch > 0
+                ? std::min<int32_t>(params.n_ubatch, params.n_batch)
+                : params.n_batch;
+        const int32_t fastapply_per_seq = std::min<int32_t>(ubatch_eff, 128);
+        result.per_seq = std::min<int32_t>(params.n_batch, std::max<int32_t>(result.per_seq, fastapply_per_seq));
+        result.total   = std::min<int32_t>(params.n_batch, std::max<int32_t>(result.total, result.per_seq));
+    }
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -1871,7 +1875,48 @@ private:
 
         const bool is_resume = sleeping;
 
+        // Auto-enable GPU backend sampling at high concurrency (n_parallel >= 8) to eliminate
+        // >100 MB/step FP32 logit D2H copies and CPU sampling overhead, while still allowing
+        // per-slot CPU fallback for grammar, logprobs, or unsupported samplers.
+        if (params.n_parallel >= 8 &&
+                !params.sampling.backend_sampling &&
+                !common_auto_backend_sampling_disabled(params) &&
+                !params.tp_enabled() &&
+                params.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+                !params.embedding) {
+            params.sampling.backend_sampling = true;
+            SRV_INF("auto-enabling backend sampling for n_parallel = %d (set LLAMA_NO_AUTO_BACKEND_SAMPLING=1 to disable)\n",
+                    params.n_parallel);
+        }
+
         params_base = params;
+
+        // Auto-enable rs_replay rollback ring depth (n_rs_seq = 127 -> verify batch up to 128)
+        // for low-concurrency servers (n_parallel <= 4, < 95 MB/slot) so standalone OpenAI
+        // `prediction.content` on DeltaNet/KDA models avoids 63 MB/step checkpoint copies and
+        // duplicate replay passes without risking OOM on high-concurrency -np 128 deployments.
+        if (params_base.n_parallel <= 4 && !params_base.embedding && !params_base.tp_enabled()) {
+            const char * env_n_rs  = std::getenv("LLAMA_N_RS_SEQ");
+            const char * env_no_rs = std::getenv("LLAMA_NO_AUTO_RS_REPLAY");
+            const bool   rs_off    = (env_n_rs != nullptr && std::strcmp(env_n_rs, "0") == 0) ||
+                                     (env_no_rs != nullptr && env_no_rs[0] != '\0' &&
+                                      std::strcmp(env_no_rs, "0") != 0 &&
+                                      std::strcmp(env_no_rs, "false") != 0 &&
+                                      std::strcmp(env_no_rs, "FALSE") != 0 &&
+                                      std::strcmp(env_no_rs, "off") != 0 &&
+                                      std::strcmp(env_no_rs, "OFF") != 0);
+            if (!rs_off) {
+                uint32_t target_rs = 127u;
+                if (env_n_rs != nullptr && env_n_rs[0] != '\0') {
+                    const int parsed = std::atoi(env_n_rs);
+                    if (parsed > 0) {
+                        target_rs = (uint32_t) std::min(parsed, 127);
+                    }
+                }
+                params_base.n_rs_seq_min = std::max<uint32_t>(params_base.n_rs_seq_min, target_rs);
+            }
+        }
+
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -3407,6 +3452,24 @@ private:
                 }
             }
 
+            // Auto-enable GPU greedy argmax backend sampling for strictly greedy FastApply
+            // (`has_prediction` with temp == 0, no grammar, no n_probs, no penalties/biases) so
+            // 16..128-token verify batches transfer 512 bytes of token IDs instead of ~127 MB FP32 logits.
+            const bool pred_greedy_eligible =
+                    task.params.has_prediction &&
+                    server_sampling_is_pure_greedy(sampling) &&
+                    sampling.temp == 0.0f &&
+                    sampling.n_probs == 0 &&
+                    !task.params.llg_jump_forward &&
+                    task.params.n_cmpl <= 1 &&
+                    !params_base.tp_enabled() &&
+                    params_base.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+                    !common_auto_backend_sampling_disabled(params_base);
+            if (pred_greedy_eligible && !sampling.backend_sampling) {
+                sampling.backend_sampling             = true;
+                task.params.sampling.backend_sampling = true;
+            }
+
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, sampling));
             } catch (std::exception & e) {
@@ -3428,11 +3491,13 @@ private:
                 return false;
             }
 
-            bool use_backend_sampling = task.params.sampling.backend_sampling;
+            bool use_backend_sampling = sampling.backend_sampling;
 
 
-            // TODO: getting pre sampling logits is not yet supported with backend sampling
+            // Logprobs / pre-sampling logits and grammars fall back seamlessly to CPU sampling per slot
             use_backend_sampling &= !need_pre_sample_logits;
+            use_backend_sampling &= (sampling.n_probs == 0);
+            use_backend_sampling &= common_grammar_value(sampling.grammar).empty();
             use_backend_sampling &= common_sampler_is_backend_sampling(slot.smpl.get());
 
             use_backend_sampling &= !(slot.spec_escalate && task.params.spec_escalate.enabled);
@@ -3450,7 +3515,21 @@ private:
             use_backend_sampling &= !llama_judi_is_active(&judi_cfg_task);
             use_backend_sampling &= !(params_base.speculative.judge_eps > 0.0f && sampling.temp <= 0.0f);
             use_backend_sampling &= !(params_base.inkling_exit_entropy > 0.0f && slots.size() == 1);
-            use_backend_sampling &= !task.params.has_prediction;
+
+            // Stochastic `has_prediction` requires raw logits for rejection sampling; strictly greedy
+            // verification only needs argmax(logits[i]) and uses the 2D GPU argmax backend fast-path.
+            bool is_pure_greedy_chain = false;
+            if (llama_sampler * chain = common_sampler_get(slot.smpl.get())) {
+                if (llama_sampler_chain_n(chain) == 1) {
+                    const llama_sampler * s0 = llama_sampler_chain_get(chain, 0);
+                    is_pure_greedy_chain = (s0 != nullptr && std::strcmp(llama_sampler_name(s0), "greedy") == 0);
+                }
+            }
+            const bool pred_greedy_ok =
+                    is_pure_greedy_chain &&
+                    server_sampling_is_pure_greedy(sampling) &&
+                    sampling.n_probs == 0;
+            use_backend_sampling &= (!task.params.has_prediction || pred_greedy_ok);
             use_backend_sampling &= !task.params.llg_jump_forward;
             // For n > 1 shared-prefix forks (G=8 RLVR rollouts), sibling slots sample independently
             // from the shared prefill logit row using distinct RNG seeds (seed + k).
@@ -6638,6 +6717,15 @@ private:
         const int32_t ctx_out_per_seq = params_base.n_outputs_max_per_seq > 0 ? params_base.n_outputs_max_per_seq : ctx_out_max;
         const int32_t ctx_ubatch      = (int32_t) llama_n_ubatch(ctx_tgt);
 
+        constexpr int32_t kFastApplyMaxDraft = 127; // 127 + 1 anchor = 128 exact power-of-2 verify batch
+        auto fastapply_bucket_floor = [](int32_t k) -> int32_t {
+            if (k >= 127) { return 127; }
+            if (k >= 63)  { return 63;  }
+            if (k >= 31)  { return 31;  }
+            if (k >= 15)  { return 15;  }
+            return k;
+        };
+
         auto try_fastapply_prediction_draft = [&](server_slot & slot, int32_t max_budget_rem, bool allow_non_pred_fallback) -> bool {
             if (!slot.spec_draft.empty()) {
                 return false;
@@ -6650,7 +6738,7 @@ private:
 
             const int32_t batch_rem_cap = std::max<int32_t>(0, batch.n_tokens_alloc - batch.size() - 1);
             const int32_t k_cap = std::min<int32_t>({
-                    LLAMA_SUFFIX_MAX_DRAFT_TOKENS,
+                    kFastApplyMaxDraft,
                     batch_rem_cap,
                     task_params::clamp_prediction_draft_len(
                             slot.get_n_draft_max(),
@@ -6692,10 +6780,17 @@ private:
                 return false;
             }
 
-            int32_t k_emit = std::min<int32_t>(smatch.n_draft, from_pred ? k_cap : std::min<int32_t>(k_cap, 32));
+            // Locked FastApply prediction drafts use the 4-bucket ladder {15, 31, 63, 127}
+            // (n_verify in {16, 32, 64, 128}) for hot CUDA graph reuse, while preserving exact
+            // end-of-prediction remainders (< 15); non-prediction fallbacks stay capped at 31.
+            int32_t k_emit = std::min<int32_t>(smatch.n_draft, from_pred ? k_cap : std::min<int32_t>(k_cap, 31));
+            if (from_pred && k_emit >= 15) {
+                k_emit = fastapply_bucket_floor(k_emit);
+            }
             if (k_emit <= 0) {
                 return false;
             }
+            smatch.n_draft = k_emit;
 
             slot.spec_ckpt.update_pos(
                     slot.prompt.n_tokens(),
@@ -6872,7 +6967,7 @@ private:
                 int n_draft_eff = dsv4_spec_off ? 0 : task_params::clamp_prediction_draft_len(
                         n_draft_max, ctx_ubatch, ctx_out_max, ctx_out_per_seq);
                 if (slot.task && slot.task->params.has_prediction) {
-                    n_draft_eff = std::min<int32_t>(n_draft_eff, LLAMA_SUFFIX_MAX_DRAFT_TOKENS);
+                    n_draft_eff = std::min<int32_t>(n_draft_eff, kFastApplyMaxDraft);
                 }
                 if (n_draft_eff > 0 && common_speculative_is_zaya_sf(spec.get())) {
                     int n_busy = 0;
@@ -7129,7 +7224,14 @@ private:
                         (int32_t) sp->spec_draft.size(),
                         ctx_ubatch, ctx_out_max, ctx_out_per_seq, outputs_budget_rem);
                 if ((int32_t) sp->spec_draft.size() > safe_len) {
-                    sp->spec_draft.resize((size_t) safe_len);
+                    int32_t clamped = safe_len;
+                    if (sp->spec_draft_from_prediction && clamped >= 15) {
+                        clamped = fastapply_bucket_floor(clamped);
+                    }
+                    sp->spec_draft.resize((size_t) clamped);
+                    if (sp->suffix_draft_active) {
+                        sp->suffix_last_match.n_draft = clamped;
+                    }
                 }
                 outputs_budget_rem = std::max<int32_t>(0, outputs_budget_rem - (int32_t) sp->spec_draft.size());
             }
