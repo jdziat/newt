@@ -413,7 +413,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const bool out_logits = !rnn_state || g.n_outputs > 0;
 
     // Live greedy Weights-That-Stay persistent megakernel graph path:
-    // Dispatches directly via llama_dspark_mega_walk() when LLAMA_DSPARK_MEGAKERNEL=1,
+    // Dispatches directly via dspark_mega_walk_internal() when LLAMA_DSPARK_MEGAKERNEL=1,
     // greedy mode without full-block output logits, and either host FP32 OR device-resident CUDA FP32
     // Markov weights (direct device-pointer zero-copy path!).
     const auto is_host_f32 = [](const ggml_tensor * t) {

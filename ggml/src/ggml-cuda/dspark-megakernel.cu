@@ -631,9 +631,28 @@ static inline uint64_t dspark_mix64(uint64_t h) {
     return h ^ (h >> 31);
 }
 
+static bool dspark_is_device_ptr(const void * ptr) {
+    if (!ptr) {
+        return false;
+    }
+    cudaPointerAttributes attr{};
+    const cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+    if (err != cudaSuccess) {
+        cudaGetLastError(); // Clear sticky error for plain host pointers on older drivers
+        return false;
+    }
+    return attr.type == cudaMemoryTypeDevice;
+}
+
 static uint64_t dspark_fingerprint_bytes(const void * ptr, size_t nbytes) {
     if (!ptr || nbytes == 0u) {
         return 0u;
+    }
+    // Never dereference CUDA device memory on the host.
+    if (dspark_is_device_ptr(ptr)) {
+        return dspark_mix64(reinterpret_cast<uintptr_t>(ptr) ^
+                            static_cast<uint64_t>(nbytes) ^
+                            0x9e3779b97f4a7c15ULL);
     }
     const auto * p = static_cast<const uint8_t *>(ptr);
     uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(nbytes);
@@ -657,19 +676,6 @@ static uint64_t dspark_fingerprint_bytes(const void * ptr, size_t nbytes) {
         feed_u32(off);
     }
     return dspark_mix64(h);
-}
-
-static bool dspark_is_device_ptr(const void * ptr) {
-    if (!ptr) {
-        return false;
-    }
-    cudaPointerAttributes attr{};
-    const cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
-    if (err != cudaSuccess) {
-        cudaGetLastError(); // Clear sticky error for plain host pointers on older drivers
-        return false;
-    }
-    return attr.type == cudaMemoryTypeDevice;
 }
 
 struct dspark_cuda_buf {
@@ -1011,10 +1017,24 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
     const size_t oprob_bytes  = (size_t) hp->n_blocks * (size_t) hp->n_steps * sizeof(float);
     const size_t onst_bytes   = (size_t) hp->n_blocks * sizeof(int32_t);
 
-    const bool w1_is_dev   = dspark_is_device_ptr(hp->w1);
-    const bool w2_is_dev   = dspark_is_device_ptr(hp->w2);
-    const bool base_is_dev = dspark_is_device_ptr(hp->base_logits);
-    const bool otok_is_dev = dspark_is_device_ptr(hp->out_tokens);
+    const bool w1_is_dev     = dspark_is_device_ptr(hp->w1);
+    const bool w2_is_dev     = dspark_is_device_ptr(hp->w2);
+    const bool w2b_is_dev    = w2b_bytes    && dspark_is_device_ptr(hp->w2_b);
+    const bool jp_is_dev     = jp_bytes     && dspark_is_device_ptr(hp->joint_proj);
+    const bool jpb_is_dev    = jpb_bytes    && dspark_is_device_ptr(hp->joint_proj_b);
+    const bool cproj_is_dev  = cproj_bytes  && dspark_is_device_ptr(hp->conf_proj);
+    const bool cprojb_is_dev = cprojb_bytes && dspark_is_device_ptr(hp->conf_proj_b);
+    const bool d2t_is_dev    = d2t_bytes    && dspark_is_device_ptr(hp->d2t);
+
+    const bool base_is_dev   = dspark_is_device_ptr(hp->base_logits);
+    const bool hidden_is_dev = hidden_bytes && dspark_is_device_ptr(hp->hidden);
+    const bool frnn_is_dev   = frnn_bytes   && dspark_is_device_ptr(hp->f_rnn);
+    const bool cinp_is_dev   = cinp_bytes   && dspark_is_device_ptr(hp->conf_inp);
+    const bool anchor_is_dev = dspark_is_device_ptr(hp->anchor_tokens);
+    const bool otok_is_dev   = dspark_is_device_ptr(hp->out_tokens);
+    const bool oprob_is_dev  = hp->out_probs   && dspark_is_device_ptr(hp->out_probs);
+    const bool oconf_is_dev  = hp->out_confs   && dspark_is_device_ptr(hp->out_confs);
+    const bool onst_is_dev   = hp->out_n_steps && dspark_is_device_ptr(hp->out_n_steps);
 
     cudaStream_t stream = hp->stream ? static_cast<cudaStream_t>(hp->stream) : nullptr;
 
@@ -1022,53 +1042,49 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
     std::lock_guard<std::mutex> lk(mgr.mu);
     dspark_cuda_scratch * sc = mgr.get_scratch_locked(dev_id);
 
-    // 1. Resolve persistent device pointers for weights (ZERO H2D upload on device-ptr or cache hit!).
-    const float   * d_w1_ptr     = nullptr;
-    const float   * d_w2_ptr     = nullptr;
-    const float   * d_w2b_ptr    = nullptr;
-    const float   * d_jp_ptr     = nullptr;
-    const float   * d_jpb_ptr    = nullptr;
-    const float   * d_cproj_ptr  = nullptr;
-    const float   * d_cprojb_ptr = nullptr;
-    const int32_t * d_d2t_ptr    = nullptr;
+    // 1. Resolve persistent device pointers for weights (per-pointer device check:
+    //    device-resident weights pass directly with zero H2D/D2D copy and zero CPU read).
+    const float   * d_w1_ptr     = w1_is_dev     ? hp->w1           : nullptr;
+    const float   * d_w2_ptr     = w2_is_dev     ? hp->w2           : nullptr;
+    const float   * d_w2b_ptr    = w2b_is_dev    ? hp->w2_b         : nullptr;
+    const float   * d_jp_ptr     = jp_is_dev     ? hp->joint_proj   : nullptr;
+    const float   * d_jpb_ptr    = jpb_is_dev    ? hp->joint_proj_b : nullptr;
+    const float   * d_cproj_ptr  = cproj_is_dev  ? hp->conf_proj    : nullptr;
+    const float   * d_cprojb_ptr = cprojb_is_dev ? hp->conf_proj_b  : nullptr;
+    const int32_t * d_d2t_ptr    = d2t_is_dev    ? hp->d2t          : nullptr;
 
-    if (w1_is_dev && w2_is_dev &&
-        (!w2b_bytes    || dspark_is_device_ptr(hp->w2_b)) &&
-        (!jp_bytes     || dspark_is_device_ptr(hp->joint_proj)) &&
-        (!jpb_bytes    || dspark_is_device_ptr(hp->joint_proj_b)) &&
-        (!cproj_bytes  || dspark_is_device_ptr(hp->conf_proj)) &&
-        (!cprojb_bytes || dspark_is_device_ptr(hp->conf_proj_b)) &&
-        (!d2t_bytes    || dspark_is_device_ptr(hp->d2t))) {
-        d_w1_ptr     = hp->w1;
-        d_w2_ptr     = hp->w2;
-        d_w2b_ptr    = hp->w2_b;
-        d_jp_ptr     = hp->joint_proj;
-        d_jpb_ptr    = hp->joint_proj_b;
-        d_cproj_ptr  = hp->conf_proj;
-        d_cprojb_ptr = hp->conf_proj_b;
-        d_d2t_ptr    = hp->d2t;
+    const bool all_weights_on_dev =
+        w1_is_dev && w2_is_dev &&
+        (!w2b_bytes    || w2b_is_dev) &&
+        (!jp_bytes     || jp_is_dev) &&
+        (!jpb_bytes    || jpb_is_dev) &&
+        (!cproj_bytes  || cproj_is_dev) &&
+        (!cprojb_bytes || cprojb_is_dev) &&
+        (!d2t_bytes    || d2t_is_dev);
+
+    if (all_weights_on_dev) {
         mgr.weight_cache_hits.fetch_add(1, std::memory_order_relaxed);
     } else {
-        // Guard against dereferencing device pointers on host when weight pointers are mixed host/device.
-        bool has_mixed_device_weight = false;
-        auto fp_weight = [&](const void * ptr, size_t nbytes) -> uint64_t {
+        auto fp_weight = [](const void * ptr, size_t nbytes, bool is_dev) -> uint64_t {
             if (!ptr || nbytes == 0u) {
                 return 0u;
             }
-            if (dspark_is_device_ptr(ptr)) {
-                has_mixed_device_weight = true;
-                return dspark_mix64(reinterpret_cast<uintptr_t>(ptr) ^ static_cast<uint64_t>(nbytes));
+            if (is_dev) {
+                return dspark_mix64(reinterpret_cast<uintptr_t>(ptr) ^
+                                    static_cast<uint64_t>(nbytes) ^
+                                    0x9e3779b97f4a7c15ULL);
             }
             return dspark_fingerprint_bytes(ptr, nbytes);
         };
-        uint64_t fp = fp_weight(hp->w1, w1_bytes);
-        fp = dspark_mix64(fp ^ fp_weight(hp->w2, w2_bytes));
-        if (w2b_bytes)    fp = dspark_mix64(fp ^ fp_weight(hp->w2_b, w2b_bytes));
-        if (jp_bytes)     fp = dspark_mix64(fp ^ fp_weight(hp->joint_proj, jp_bytes));
-        if (jpb_bytes)    fp = dspark_mix64(fp ^ fp_weight(hp->joint_proj_b, jpb_bytes));
-        if (cproj_bytes)  fp = dspark_mix64(fp ^ fp_weight(hp->conf_proj, cproj_bytes));
-        if (cprojb_bytes) fp = dspark_mix64(fp ^ fp_weight(hp->conf_proj_b, cprojb_bytes));
-        if (d2t_bytes)    fp = dspark_mix64(fp ^ fp_weight(hp->d2t, d2t_bytes));
+
+        uint64_t fp = fp_weight(hp->w1, w1_bytes, w1_is_dev);
+        fp = dspark_mix64(fp ^ fp_weight(hp->w2, w2_bytes, w2_is_dev));
+        if (w2b_bytes)    fp = dspark_mix64(fp ^ fp_weight(hp->w2_b, w2b_bytes, w2b_is_dev));
+        if (jp_bytes)     fp = dspark_mix64(fp ^ fp_weight(hp->joint_proj, jp_bytes, jp_is_dev));
+        if (jpb_bytes)    fp = dspark_mix64(fp ^ fp_weight(hp->joint_proj_b, jpb_bytes, jpb_is_dev));
+        if (cproj_bytes)  fp = dspark_mix64(fp ^ fp_weight(hp->conf_proj, cproj_bytes, cproj_is_dev));
+        if (cprojb_bytes) fp = dspark_mix64(fp ^ fp_weight(hp->conf_proj_b, cprojb_bytes, cprojb_is_dev));
+        if (d2t_bytes)    fp = dspark_mix64(fp ^ fp_weight(hp->d2t, d2t_bytes, d2t_is_dev));
 
         int match_idx = -1;
         int lru_idx   = 0;
@@ -1097,7 +1113,7 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
         const uint64_t now_tick = ++mgr.tick;
         bool need_upload = false;
         dspark_cuda_weight_slot * slot = nullptr;
-        if (match_idx >= 0 && !has_mixed_device_weight) {
+        if (match_idx >= 0) {
             slot = &mgr.slots[match_idx];
             if (slot->fp == fp) {
                 slot->lru_tick = now_tick;
@@ -1107,7 +1123,7 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
                 mgr.weight_cache_invalidations.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
-            slot = (match_idx >= 0) ? &mgr.slots[match_idx] : &mgr.slots[lru_idx];
+            slot = &mgr.slots[lru_idx];
             if (slot->valid && slot->device_id != dev_id) {
                 cudaSetDevice(slot->device_id);
                 slot->release();
@@ -1118,32 +1134,27 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
 
         if (need_upload) {
             const bool alloc_ok =
-                slot->d_w1.ensure(w1_bytes) &&
-                slot->d_w2.ensure(w2_bytes) &&
-                (!w2b_bytes    || slot->d_w2b.ensure(w2b_bytes)) &&
-                (!jp_bytes     || slot->d_jp.ensure(jp_bytes)) &&
-                (!jpb_bytes    || slot->d_jpb.ensure(jpb_bytes)) &&
-                (!cproj_bytes  || slot->d_cproj.ensure(cproj_bytes)) &&
-                (!cprojb_bytes || slot->d_cprojb.ensure(cprojb_bytes)) &&
-                (!d2t_bytes    || slot->d_d2t.ensure(d2t_bytes));
+                (w1_is_dev     || slot->d_w1.ensure(w1_bytes)) &&
+                (w2_is_dev     || slot->d_w2.ensure(w2_bytes)) &&
+                (!w2b_bytes    || w2b_is_dev    || slot->d_w2b.ensure(w2b_bytes)) &&
+                (!jp_bytes     || jp_is_dev     || slot->d_jp.ensure(jp_bytes)) &&
+                (!jpb_bytes    || jpb_is_dev    || slot->d_jpb.ensure(jpb_bytes)) &&
+                (!cproj_bytes  || cproj_is_dev  || slot->d_cproj.ensure(cproj_bytes)) &&
+                (!cprojb_bytes || cprojb_is_dev || slot->d_cprojb.ensure(cprojb_bytes)) &&
+                (!d2t_bytes    || d2t_is_dev    || slot->d_d2t.ensure(d2t_bytes));
             if (!alloc_ok) {
                 return -5;
             }
 
-            auto memcpy_kind = [](const void * p) {
-                return dspark_is_device_ptr(p) ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
-            };
             const bool cpy_ok =
-                cudaMemcpyAsync(slot->d_w1.ptr, hp->w1, w1_bytes,
-                        w1_is_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, stream) == cudaSuccess &&
-                cudaMemcpyAsync(slot->d_w2.ptr, hp->w2, w2_bytes,
-                        w2_is_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, stream) == cudaSuccess &&
-                (!w2b_bytes    || cudaMemcpyAsync(slot->d_w2b.ptr,    hp->w2_b,         w2b_bytes,    memcpy_kind(hp->w2_b),         stream) == cudaSuccess) &&
-                (!jp_bytes     || cudaMemcpyAsync(slot->d_jp.ptr,     hp->joint_proj,   jp_bytes,     memcpy_kind(hp->joint_proj),   stream) == cudaSuccess) &&
-                (!jpb_bytes    || cudaMemcpyAsync(slot->d_jpb.ptr,    hp->joint_proj_b, jpb_bytes,    memcpy_kind(hp->joint_proj_b), stream) == cudaSuccess) &&
-                (!cproj_bytes  || cudaMemcpyAsync(slot->d_cproj.ptr,  hp->conf_proj,    cproj_bytes,  memcpy_kind(hp->conf_proj),    stream) == cudaSuccess) &&
-                (!cprojb_bytes || cudaMemcpyAsync(slot->d_cprojb.ptr, hp->conf_proj_b,  cprojb_bytes, memcpy_kind(hp->conf_proj_b),  stream) == cudaSuccess) &&
-                (!d2t_bytes    || cudaMemcpyAsync(slot->d_d2t.ptr,    hp->d2t,          d2t_bytes,    memcpy_kind(hp->d2t),          stream) == cudaSuccess);
+                (w1_is_dev     || cudaMemcpyAsync(slot->d_w1.ptr,     hp->w1,           w1_bytes,     cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+                (w2_is_dev     || cudaMemcpyAsync(slot->d_w2.ptr,     hp->w2,           w2_bytes,     cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+                (!w2b_bytes    || w2b_is_dev    || cudaMemcpyAsync(slot->d_w2b.ptr,    hp->w2_b,         w2b_bytes,    cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+                (!jp_bytes     || jp_is_dev     || cudaMemcpyAsync(slot->d_jp.ptr,     hp->joint_proj,   jp_bytes,     cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+                (!jpb_bytes    || jpb_is_dev    || cudaMemcpyAsync(slot->d_jpb.ptr,    hp->joint_proj_b, jpb_bytes,    cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+                (!cproj_bytes  || cproj_is_dev  || cudaMemcpyAsync(slot->d_cproj.ptr,  hp->conf_proj,    cproj_bytes,  cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+                (!cprojb_bytes || cprojb_is_dev || cudaMemcpyAsync(slot->d_cprojb.ptr, hp->conf_proj_b,  cprojb_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+                (!d2t_bytes    || d2t_is_dev    || cudaMemcpyAsync(slot->d_d2t.ptr,    hp->d2t,          d2t_bytes,    cudaMemcpyHostToDevice, stream) == cudaSuccess);
             if (!cpy_ok) {
                 return -5;
             }
@@ -1169,60 +1180,59 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
             mgr.weight_uploads.fetch_add(1, std::memory_order_relaxed);
         }
 
-        d_w1_ptr     = static_cast<const float *>(slot->d_w1.ptr);
-        d_w2_ptr     = static_cast<const float *>(slot->d_w2.ptr);
-        d_w2b_ptr    = w2b_bytes    ? static_cast<const float   *>(slot->d_w2b.ptr)    : nullptr;
-        d_jp_ptr     = jp_bytes     ? static_cast<const float   *>(slot->d_jp.ptr)     : nullptr;
-        d_jpb_ptr    = jpb_bytes    ? static_cast<const float   *>(slot->d_jpb.ptr)    : nullptr;
-        d_cproj_ptr  = cproj_bytes  ? static_cast<const float   *>(slot->d_cproj.ptr)  : nullptr;
-        d_cprojb_ptr = cprojb_bytes ? static_cast<const float   *>(slot->d_cprojb.ptr) : nullptr;
-        d_d2t_ptr    = d2t_bytes    ? static_cast<const int32_t *>(slot->d_d2t.ptr)    : nullptr;
+        if (!w1_is_dev)                    d_w1_ptr     = static_cast<const float   *>(slot->d_w1.ptr);
+        if (!w2_is_dev)                    d_w2_ptr     = static_cast<const float   *>(slot->d_w2.ptr);
+        if (w2b_bytes    && !w2b_is_dev)   d_w2b_ptr    = static_cast<const float   *>(slot->d_w2b.ptr);
+        if (jp_bytes     && !jp_is_dev)    d_jp_ptr     = static_cast<const float   *>(slot->d_jp.ptr);
+        if (jpb_bytes    && !jpb_is_dev)   d_jpb_ptr    = static_cast<const float   *>(slot->d_jpb.ptr);
+        if (cproj_bytes  && !cproj_is_dev) d_cproj_ptr  = static_cast<const float   *>(slot->d_cproj.ptr);
+        if (cprojb_bytes && !cprojb_is_dev)d_cprojb_ptr = static_cast<const float   *>(slot->d_cprojb.ptr);
+        if (d2t_bytes    && !d2t_is_dev)   d_d2t_ptr    = static_cast<const int32_t *>(slot->d_d2t.ptr);
     }
 
-    // 2. Copy only per-step dynamic inputs into reusable scratch buffers (zero cudaMalloc after warm-up).
+    // 2. Copy only host-resident per-step dynamic inputs into reusable scratch buffers (zero cudaMalloc after warm-up).
     const bool sc_alloc_ok =
         (base_is_dev   || sc->d_base.ensure(base_bytes)) &&
-        (!hidden_bytes || sc->d_hidden.ensure(hidden_bytes)) &&
-        (!frnn_bytes   || sc->d_frnn.ensure(frnn_bytes)) &&
-        (!cinp_bytes   || sc->d_cinp.ensure(cinp_bytes)) &&
-        sc->d_anchor.ensure(anchor_bytes) &&
+        (!hidden_bytes || hidden_is_dev || sc->d_hidden.ensure(hidden_bytes)) &&
+        (!frnn_bytes   || frnn_is_dev   || sc->d_frnn.ensure(frnn_bytes)) &&
+        (!cinp_bytes   || cinp_is_dev   || sc->d_cinp.ensure(cinp_bytes)) &&
+        (anchor_is_dev || sc->d_anchor.ensure(anchor_bytes)) &&
         (otok_is_dev   || sc->d_otok.ensure(otok_bytes)) &&
-        (!hp->out_probs   || sc->d_oprob.ensure(oprob_bytes)) &&
-        (!hp->out_confs   || sc->d_oconf.ensure(oprob_bytes)) &&
-        (!hp->out_n_steps || sc->d_onst.ensure(onst_bytes));
+        (!hp->out_probs   || oprob_is_dev || sc->d_oprob.ensure(oprob_bytes)) &&
+        (!hp->out_confs   || oconf_is_dev || sc->d_oconf.ensure(oprob_bytes)) &&
+        (!hp->out_n_steps || onst_is_dev  || sc->d_onst.ensure(onst_bytes));
     if (!sc_alloc_ok) {
         return -5;
     }
 
     const bool dyn_cpy_ok =
         (base_is_dev   || cudaMemcpyAsync(sc->d_base.ptr,   hp->base_logits,   base_bytes,   cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
-        (!hidden_bytes || cudaMemcpyAsync(sc->d_hidden.ptr, hp->hidden,        hidden_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
-        (!frnn_bytes   || cudaMemcpyAsync(sc->d_frnn.ptr,   hp->f_rnn,         frnn_bytes,   cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
-        (!cinp_bytes   || cudaMemcpyAsync(sc->d_cinp.ptr,   hp->conf_inp,      cinp_bytes,   cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
-        cudaMemcpyAsync(sc->d_anchor.ptr, hp->anchor_tokens, anchor_bytes,
-                dspark_is_device_ptr(hp->anchor_tokens) ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, stream) == cudaSuccess;
+        (!hidden_bytes || hidden_is_dev || cudaMemcpyAsync(sc->d_hidden.ptr, hp->hidden,        hidden_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+        (!frnn_bytes   || frnn_is_dev   || cudaMemcpyAsync(sc->d_frnn.ptr,   hp->f_rnn,         frnn_bytes,   cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+        (!cinp_bytes   || cinp_is_dev   || cudaMemcpyAsync(sc->d_cinp.ptr,   hp->conf_inp,      cinp_bytes,   cudaMemcpyHostToDevice, stream) == cudaSuccess) &&
+        (anchor_is_dev || cudaMemcpyAsync(sc->d_anchor.ptr, hp->anchor_tokens, anchor_bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess);
     if (!dyn_cpy_ok) {
         return -5;
     }
 
     ggml_dspark_megakernel_params dp = *hp;
-    dp.base_logits   = base_is_dev ? hp->base_logits : static_cast<const float *>(sc->d_base.ptr);
+    dp.base_logits   = base_is_dev   ? hp->base_logits   : static_cast<const float *>(sc->d_base.ptr);
     dp.w1            = d_w1_ptr;
     dp.w2            = d_w2_ptr;
     dp.w2_b          = d_w2b_ptr;
-    dp.hidden        = hidden_bytes ? static_cast<const float *>(sc->d_hidden.ptr) : nullptr;
-    dp.f_rnn         = frnn_bytes   ? static_cast<const float *>(sc->d_frnn.ptr)   : nullptr;
+    dp.hidden        = hidden_bytes ? (hidden_is_dev ? hp->hidden   : static_cast<const float *>(sc->d_hidden.ptr)) : nullptr;
+    dp.f_rnn         = frnn_bytes   ? (frnn_is_dev   ? hp->f_rnn    : static_cast<const float *>(sc->d_frnn.ptr))   : nullptr;
     dp.joint_proj    = d_jp_ptr;
     dp.joint_proj_b  = d_jpb_ptr;
-    dp.conf_inp      = cinp_bytes   ? static_cast<const float *>(sc->d_cinp.ptr)   : nullptr;
+    dp.conf_inp      = cinp_bytes   ? (cinp_is_dev   ? hp->conf_inp : static_cast<const float *>(sc->d_cinp.ptr))   : nullptr;
     dp.conf_proj     = d_cproj_ptr;
     dp.conf_proj_b   = d_cprojb_ptr;
     dp.d2t           = d_d2t_ptr;
-    dp.anchor_tokens = static_cast<const int32_t *>(sc->d_anchor.ptr);
-    dp.out_tokens    = otok_is_dev ? hp->out_tokens : static_cast<int32_t *>(sc->d_otok.ptr);
-    dp.out_probs     = hp->out_probs   ? static_cast<float   *>(sc->d_oprob.ptr) : nullptr;
-    dp.out_confs     = hp->out_confs   ? static_cast<float   *>(sc->d_oconf.ptr) : nullptr;
-    dp.out_n_steps   = hp->out_n_steps ? static_cast<int32_t *>(sc->d_onst.ptr)  : nullptr;
+    dp.anchor_tokens = anchor_is_dev ? hp->anchor_tokens : static_cast<const int32_t *>(sc->d_anchor.ptr);
+    dp.out_tokens    = otok_is_dev   ? hp->out_tokens    : static_cast<int32_t *>(sc->d_otok.ptr);
+    dp.out_probs     = hp->out_probs   ? (oprob_is_dev ? hp->out_probs   : static_cast<float   *>(sc->d_oprob.ptr)) : nullptr;
+    dp.out_confs     = hp->out_confs   ? (oconf_is_dev ? hp->out_confs   : static_cast<float   *>(sc->d_oconf.ptr)) : nullptr;
+    dp.out_n_steps   = hp->out_n_steps ? (onst_is_dev  ? hp->out_n_steps : static_cast<int32_t *>(sc->d_onst.ptr))  : nullptr;
     dp.n_vocab_in    = n_vocab_in;
 
     const int lrc = launch_dspark_walk_device_internal(&dp, sc);
@@ -1232,9 +1242,9 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
 
     const bool d2h_ok =
         (otok_is_dev      || cudaMemcpyAsync(hp->out_tokens,  sc->d_otok.ptr,  otok_bytes,  cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
-        (!hp->out_probs   || cudaMemcpyAsync(hp->out_probs,   sc->d_oprob.ptr, oprob_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
-        (!hp->out_confs   || cudaMemcpyAsync(hp->out_confs,   sc->d_oconf.ptr, oprob_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
-        (!hp->out_n_steps || cudaMemcpyAsync(hp->out_n_steps, sc->d_onst.ptr,  onst_bytes,  cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
+        (!hp->out_probs   || oprob_is_dev || cudaMemcpyAsync(hp->out_probs,   sc->d_oprob.ptr, oprob_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
+        (!hp->out_confs   || oconf_is_dev || cudaMemcpyAsync(hp->out_confs,   sc->d_oconf.ptr, oprob_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
+        (!hp->out_n_steps || onst_is_dev  || cudaMemcpyAsync(hp->out_n_steps, sc->d_onst.ptr,  onst_bytes,  cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
         (stream ? (cudaStreamSynchronize(stream) == cudaSuccess) : (cudaDeviceSynchronize() == cudaSuccess));
 
     return d2h_ok ? 0 : -6;

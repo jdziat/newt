@@ -298,6 +298,13 @@ struct common_speculative_impl {
             int32_t                     /*max_branches*/) const {
         return 0;
     }
+
+    // (optional) expose per-sequence top-B candidate verification alternatives captured during drafting
+    // (e.g. DSpark logits top-2..4 alternatives) so Saguaro pre-speculates realistic branch outcomes.
+    virtual void get_saguaro_candidate_alts(
+            llama_seq_id                                     /*seq_id*/,
+            std::vector<llama_saguaro_candidate_alt>  & /*out_alts*/) const {
+    }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1973,10 +1980,16 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<float>        block_state;
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
+    std::vector<std::vector<llama_saguaro_candidate_alt>> last_saguaro_alts;
+    std::vector<llama_tokens>                                  last_draft_spine;
+    std::vector<std::vector<float>>                            last_draft_probs;
 
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
+        last_saguaro_alts.resize(n_seq);
+        last_draft_spine.resize(n_seq);
+        last_draft_probs.resize(n_seq);
         const llama_model * model_dft = llama_get_model(this->params.ctx_dft);
 
         {
@@ -2061,11 +2074,104 @@ protected:
 public:
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // the markov context draws: reseed per request rather than per round, or two identical requests differ
-        if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
-            draw_seed[seq_id] = -1;
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            if (has_markov_context) {
+                draw_seed[seq_id] = -1;
+            }
+            last_saguaro_alts[(size_t) seq_id].clear();
+            last_draft_spine[(size_t) seq_id].clear();
+            last_draft_probs[(size_t) seq_id].clear();
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void get_saguaro_candidate_alts(
+            llama_seq_id                                    seq_id,
+            std::vector<llama_saguaro_candidate_alt> & out_alts) const override {
+        if (seq_id < 0 || (size_t) seq_id >= last_saguaro_alts.size()) {
+            return;
+        }
+        const auto & src = last_saguaro_alts[(size_t) seq_id];
+        out_alts.insert(out_alts.end(), src.begin(), src.end());
+    }
+
+    // Seed verified partial-accept suffix continuations from DSpark's own multi-step block
+    // directly into Saguaro cache (zero extra GPU work; when target accepts k < n_draft tokens
+    // and emits a bonus token matching DSpark's spine/alt, Saguaro serves the verified tail!).
+    int32_t seed_saguaro_branches(
+            llama_seq_id                seq_id,
+            llama_saguaro_engine * saguaro,
+            int64_t                     anchor_pos,
+            const llama_token    * tail_prefix,
+            size_t                      n_tail,
+            size_t                      total_len,
+            uint64_t                    pre_hash,
+            int32_t                     horizon,
+            int32_t                     max_branches) const override {
+        if (!saguaro || !tail_prefix || n_tail == 0u || max_branches <= 0 ||
+            seq_id < 0 || (size_t) seq_id >= last_draft_spine.size()) {
+            return 0;
+        }
+        const auto & spine = last_draft_spine[(size_t) seq_id];
+        const auto & probs = last_draft_probs[(size_t) seq_id];
+        const int32_t nd = (int32_t) spine.size();
+        if (nd < 3) {
+            return 0;
+        }
+
+        int32_t seeded = 0;
+        // Seed top-B partial-accept continuation sub-chains (k = 1 .. min(max_branches, nd - 2)):
+        // If target accepts k tokens and emits spine[k] as bonus (or agrees with spine[k]),
+        // the remaining high-confidence tail spine[k+1..nd-1] is immediately cached!
+        for (int32_t k = 0; k + 2 < nd && seeded < max_branches; ++k) {
+            const float p_next = ((size_t) (k + 1) < probs.size()) ? probs[(size_t) (k + 1)] : 0.75f;
+            if (p_next < 0.55f) {
+                continue;
+            }
+            const int32_t rem = std::min<int32_t>(nd - (k + 1), LLAMA_SAGUARO_MAX_TREE_NODES - 1);
+            if (rem < 2) {
+                continue;
+            }
+            llama_saguaro_tree tree{};
+            tree.n_nodes             = 1 + rem;
+            tree.tokens[0]           = spine[(size_t) k];
+            tree.parents[0]          = -1;
+            tree.depths[0]           = 0;
+            tree.probs[0]            = 1.0f;
+            tree.verified_len        = k;
+            tree.accepted_last_token = spine[(size_t) k];
+            tree.prefix_hash         = pre_hash;
+            for (int32_t j = 0; j < rem; ++j) {
+                const size_t idx = (size_t) (k + 1 + j);
+                tree.tokens[1 + j]  = spine[idx];
+                tree.parents[1 + j] = j;
+                tree.depths[1 + j]  = j + 1;
+                const float pj = (idx < probs.size() && probs[idx] > 0.0f) ? probs[idx] : 0.75f;
+                tree.probs[1 + j]   = std::clamp(pj, 0.05f, 0.99f);
+            }
+
+            std::vector<llama_token> work_tail(tail_prefix, tail_prefix + n_tail);
+            for (int32_t j = 0; j <= k; ++j) {
+                work_tail.push_back(spine[(size_t) j]);
+            }
+            const size_t work_total = total_len + (size_t) (k + 1);
+            const uint64_t post_hash = llama_saguaro_hash_prefix_window(
+                    work_tail.data(), work_tail.size(), work_total);
+            llama_saguaro_put(saguaro, post_hash, 0, spine[(size_t) k], &tree);
+            if (pre_hash != 0u) {
+                llama_saguaro_put(saguaro, pre_hash, k, spine[(size_t) k], &tree);
+            }
+            if (anchor_pos >= 0) {
+                const uint64_t ahash = llama_saguaro_hash_anchor_outcome(
+                        anchor_pos + k + 1, work_tail.data(), work_tail.size(), horizon);
+                if (ahash != post_hash) {
+                    llama_saguaro_put(saguaro, ahash, 0, spine[(size_t) k], &tree);
+                }
+            }
+            seeded++;
+        }
+        return seeded;
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -2203,21 +2309,32 @@ public:
                 // greedy drafts: [token, conf_or_max_prob] packed in h_nextn; truncate below p_min when enabled
                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                last_saguaro_alts[(size_t) seq_id].clear();
+                last_draft_spine[(size_t) seq_id].clear();
+                last_draft_probs[(size_t) seq_id].clear();
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
                     if (params.p_min > 0.0f && row[1] < params.p_min) {
                         break;
                     }
-                    result.push_back((llama_token) row[0]);
+                    const llama_token tok = (llama_token) row[0];
+                    result.push_back(tok);
+                    last_draft_spine[(size_t) seq_id].push_back(tok);
+                    last_draft_probs[(size_t) seq_id].push_back(row[1]);
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
+                    last_draft_spine[(size_t) seq_id].clear();
+                    last_draft_probs[(size_t) seq_id].clear();
                 }
                 continue;
             }
 
             // DSpark: read from the first draft slot, truncate below the confidence threshold
             const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+            last_saguaro_alts[(size_t) seq_id].clear();
+            last_draft_spine[(size_t) seq_id].clear();
+            last_draft_probs[(size_t) seq_id].clear();
             for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                 const int32_t idx = beg + i;
 
@@ -2236,14 +2353,29 @@ public:
                 }
 
                 const llama_token id = cur_p->data[0].id;
+                const int32_t pos_out = (int32_t) result.size();
+                for (int k = 1; k < std::min(4, (int) cur_p->size); ++k) {
+                    if (cur_p->data[k].id != id && cur_p->data[k].p >= 0.08f) {
+                        llama_saguaro_candidate_alt alt{};
+                        alt.verified_len = pos_out;
+                        alt.token        = cur_p->data[k].id;
+                        alt.prob         = cur_p->data[k].p;
+                        last_saguaro_alts[(size_t) seq_id].push_back(alt);
+                    }
+                }
 
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                last_draft_spine[(size_t) seq_id].push_back(id);
+                last_draft_probs[(size_t) seq_id].push_back(cur_p->size > 0 ? cur_p->data[0].p : 0.75f);
             }
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
+                last_saguaro_alts[(size_t) seq_id].clear();
+                last_draft_spine[(size_t) seq_id].clear();
+                last_draft_probs[(size_t) seq_id].clear();
             }
         }
     }
@@ -8198,6 +8330,8 @@ struct common_speculative {
     // Tier-0 multi-source Zero-VRAM CPU SuffixDecoding (runs ahead of neural drafters)
     bool tier0_enabled = true;
     bool has_neural    = false;
+    bool has_dflash2   = false;
+    bool has_dspark    = false;
     std::vector<std::unique_ptr<llama_suffix_tree, void (*)(llama_suffix_tree *)>> tier0_trees;
     std::vector<llama_suffix_match> tier0_last_match;
     std::vector<bool>                    tier0_last_used;
@@ -8288,11 +8422,21 @@ static int32_t common_speculative_saguaro_async_draft_cb(
     // Quality gate: when a neural drafter (DSpark / DFlash2 / draft model) is present,
     // only populate Saguaro cache with high-confidence suffix matches so acceptance rate
     // never collapses below neural baseline.
-    if (spec->has_neural) {
+    // For DFlash2, require very high confidence (>= 0.90) & long match (>= 6) so stale
+    // unconditioned guesses NEVER replace fresh target-hidden-conditioned DFlash2 drafts!
+    if (spec->has_dflash2) {
         const bool from_pred    = (sm.source == LLAMA_SUFFIX_SRC_PREDICTION);
-        const float conf_thresh = from_pred ? 0.55f : 0.80f;
-        const int32_t min_ml    = from_pred ? 1 : 4;
-        const int32_t min_emit  = from_pred ? 1 : 3;
+        const float conf_thresh = from_pred ? 0.85f : 0.90f;
+        const int32_t min_ml    = from_pred ? 4 : 6;
+        const int32_t min_emit  = from_pred ? 4 : 6;
+        if (sm.confidence < conf_thresh || sm.match_len < min_ml || sm.n_draft < min_emit) {
+            return 0;
+        }
+    } else if (spec->has_neural) {
+        const bool from_pred    = (sm.source == LLAMA_SUFFIX_SRC_PREDICTION);
+        const float conf_thresh = from_pred ? 0.55f : (spec->has_dspark ? 0.70f : 0.80f);
+        const int32_t min_ml    = from_pred ? 1 : (spec->has_dspark ? 2 : 4);
+        const int32_t min_emit  = from_pred ? 1 : (spec->has_dspark ? 2 : 3);
         if (sm.confidence < conf_thresh || sm.match_len < min_ml || sm.n_draft < min_emit) {
             return 0;
         }
@@ -8507,6 +8651,14 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
         }
     }
 
+    if (n_max == 0) {
+        if (const char * env_js = std::getenv("LLAMA_JETSPEC_MODEL_PATH")) {
+            if (env_js[0] != '\0') {
+                n_max = std::max<int32_t>(spec->draft.n_max, 8);
+            }
+        }
+    }
+
     return n_max;
 }
 
@@ -8519,6 +8671,13 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
 
     for (const auto & impl : spec->impls) {
         n_max = std::max(n_max, std::max(0, impl->n_max));
+    }
+
+    if (spec->jetspec_model != nullptr) {
+        llama_jetspec_config jcfg{};
+        if (llama_jetspec_get_config(spec->jetspec_model, &jcfg)) {
+            n_max = std::max<int32_t>(n_max, std::max<int32_t>(jcfg.block_size, jcfg.max_tree_nodes - 1));
+        }
     }
 
     return n_max;
@@ -9093,7 +9252,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     }
 
-    if (impls.empty()) {
+    const char * env_js_pre = std::getenv("LLAMA_JETSPEC_MODEL_PATH");
+    const bool has_env_jetspec = (env_js_pre != nullptr && env_js_pre[0] != '\0');
+
+    if (impls.empty() && !has_env_jetspec) {
         SPC_TRC("%s", "no implementations specified for speculative decoding\n");
         return nullptr;
     }
@@ -9138,6 +9300,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     });
 
+    const bool has_dflash2_impl = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
+        return impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+    });
+    const bool has_dspark_impl = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
+        return impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+    });
+
     common_speculative_ptr result(new common_speculative {
         /* .dparams          = */ common_speculative_draft_params_vec(n_seq),
         /* .impls            = */ std::move(impls),
@@ -9145,7 +9314,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .synth_probs      = */ {},
         /* .lowrank_head     = */ { nullptr, &llama_lowrank_head_free },
         /* .tier0_enabled    = */ true,
-        /* .has_neural       = */ has_neural_impl,
+        /* .has_neural       = */ has_neural_impl || has_env_jetspec,
+        /* .has_dflash2      = */ has_dflash2_impl,
+        /* .has_dspark       = */ has_dspark_impl,
         /* .tier0_trees      = */ {},
         /* .tier0_last_match = */ std::vector<llama_suffix_match>(n_seq),
         /* .tier0_last_used  = */ std::vector<bool>(n_seq, false),
@@ -9190,13 +9361,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
     }
 
-    if (const char * env_js = std::getenv("LLAMA_JETSPEC_MODEL_PATH")) {
-        if (env_js[0] != '\0') {
-            if (llama_jetspec_model * jm = llama_jetspec_load_gguf(env_js)) {
-                common_speculative_attach_jetspec(result.get(), jm, /*take_ownership=*/ true);
-                SPC_INF("JetSpec++ causal parallel tree drafter loaded from '%s'\n", env_js);
-            } else {
-                SPC_WRN("Failed to load JetSpec++ GGUF from '%s'\n", env_js);
+    if (has_env_jetspec) {
+        if (llama_jetspec_model * jm = llama_jetspec_load_gguf(env_js_pre)) {
+            common_speculative_attach_jetspec(result.get(), jm, /*take_ownership=*/ true);
+            SPC_INF("JetSpec++ causal parallel tree drafter auto-enabled from '%s'\n", env_js_pre);
+        } else {
+            SPC_WRN("Failed to load JetSpec++ GGUF from '%s'\n", env_js_pre);
+            if (result->impls.empty()) {
+                return nullptr;
             }
         }
     }
@@ -9544,9 +9716,11 @@ void common_speculative_draft(common_speculative * spec) {
             spec->saguaro_active_seq.store((int32_t) seq_id, std::memory_order_relaxed);
         }
 
-        // 1. Zero-cost neural branch seeding (e.g. DFlash2 selector lattice rank-2 alternatives)
-        //    directly into Saguaro cache without touching live ctx_dft KV/hidden states.
-        if (neural_impl != nullptr) {
+        // 1. Zero-cost neural branch seeding directly into Saguaro cache without touching live
+        //    ctx_dft KV/hidden states. Skip low-confidence unconditioned rank-2 lattice stubs for
+        //    DFlash2 (which regressed Strix Qwen4+DFlash2-B16 acceptance 42.2% -> 19.5%); DFlash2
+        //    only serves verified high-confidence continuations (conf >= 0.90, len >= 6).
+        if (neural_impl != nullptr && neural_impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
             neural_impl->seed_saguaro_branches(
                     seq_id, spec->saguaro.get(), anchor_p, tail_buf, n_tail, total_len, pre_hash, horizon, 4);
         }
@@ -9556,8 +9730,12 @@ void common_speculative_draft(common_speculative * spec) {
 
         // 3. Build top-B candidate verification alternatives:
         //    - Exclude impossible (vlen=pos, token=draft[pos]) self-collisions from draft_q
+        //    - Include neural-captured top-B candidate alternatives (e.g. DSpark logits top-2..4)
         //    - Predict full-accept bonus token (vlen = n_draft) from isolated scratch suffix tree
         std::vector<llama_saguaro_candidate_alt> alts;
+        if (neural_impl != nullptr) {
+            neural_impl->get_saguaro_candidate_alts(seq_id, alts);
+        }
         if (draft_q && !draft_q->empty()) {
             const size_t n_pos = std::min(draft_q->size(), draft_spine.size());
             for (size_t pos = 0; pos < n_pos; ++pos) {
@@ -9586,9 +9764,12 @@ void common_speculative_draft(common_speculative * spec) {
                 if (llama_suffix_tree_lookup(
                         spec->saguaro_scratch_trees[(size_t) seq_id].get(),
                         full_acc.data(), full_acc.size(), 1, &bm) && bm.n_draft > 0) {
-                    const bool ok_qual = !spec->has_neural ||
-                            bm.source == LLAMA_SUFFIX_SRC_PREDICTION ||
-                            (bm.confidence >= 0.75f && bm.match_len >= 4);
+                    const bool ok_qual = spec->has_dflash2
+                            ? (bm.source == LLAMA_SUFFIX_SRC_PREDICTION || (bm.confidence >= 0.90f && bm.match_len >= 6))
+                            : (!spec->has_neural ||
+                               bm.source == LLAMA_SUFFIX_SRC_PREDICTION ||
+                               (bm.confidence >= (spec->has_dspark ? 0.68f : 0.75f) &&
+                                bm.match_len >= (spec->has_dspark ? 2 : 4)));
                     if (ok_qual) {
                         llama_saguaro_candidate_alt alt{};
                         alt.verified_len = (int32_t) draft_spine.size();
@@ -9641,8 +9822,11 @@ void common_speculative_draft(common_speculative * spec) {
                 const int64_t  anchor_p = (dp.pos0 >= 0) ? (int64_t) dp.pos0 : (int64_t) (total_len > 0u ? total_len - 1u : 0u);
                 const int32_t  horizon  = (dp.n_max > 0) ? dp.n_max : 0;
 
+                llama_saguaro_stats sag_st{};
+                llama_saguaro_get_stats(spec->saguaro.get(), &sag_st);
+
                 llama_saguaro_tree st{};
-                if (n_tail > 0u && llama_saguaro_lookup_outcome(
+                if (!sag_st.circuit_breaker_open && n_tail > 0u && llama_saguaro_lookup_outcome(
                         spec->saguaro.get(),
                         anchor_p,
                         tail_buf,
@@ -9654,6 +9838,8 @@ void common_speculative_draft(common_speculative * spec) {
                         horizon,
                         &st) && st.n_nodes >= 2) {
                     llama_tokens sag_toks;
+                    float sag_prob_sum = 0.0f;
+                    int32_t sag_prob_n = 0;
                     int32_t cur = 0;
                     while (true) {
                         int32_t next = -1;
@@ -9665,9 +9851,17 @@ void common_speculative_draft(common_speculative * spec) {
                         }
                         if (next < 0) break;
                         sag_toks.push_back(st.tokens[next]);
+                        if (sag_prob_n < 6) {
+                            sag_prob_sum += st.probs[next];
+                            sag_prob_n++;
+                        }
                         cur = next;
                     }
-                    if (!sag_toks.empty()) {
+                    // Guard for DFlash2: never override fresh target-hidden-conditioned DFlash2
+                    // with a short or low-confidence cached stub; require >= 6 tokens & conf >= 0.90!
+                    const float mean_conf = (sag_prob_n > 0) ? (sag_prob_sum / (float) sag_prob_n) : 0.0f;
+                    const bool dflash2_ok = !spec->has_dflash2 || ((int32_t) sag_toks.size() >= 6 && mean_conf >= 0.90f);
+                    if (!sag_toks.empty() && dflash2_ok) {
                         if (dp.n_max > 0 && (int32_t) sag_toks.size() > dp.n_max) {
                             sag_toks.resize((size_t) dp.n_max);
                         }
@@ -9922,7 +10116,12 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     // JetSpec++ Causal Parallel Tree Drafter fallback/live dispatch when attached.
-    // Strictly validates target vocab size and exact hidden-state dimension before reading!
+    // Supports:
+    //   1. Exact prefused hidden (`n_embd_tgt == jcfg.d_draft`)
+    //   2. Exact multi-layer concat (`n_embd_tgt == jcfg.n_fusion_layers * jcfg.d_tgt`)
+    //   3. Single-layer target hidden (`n_embd_tgt == jcfg.d_tgt` with `raw_concat == n_fusion_layers * d_tgt`),
+    //      reading real 3-layer taps via `llama_get_layer_output` when populated, or cleanly tiling
+    //      the target's final hidden state across all `n_fusion_layers` slots!
     if (spec->jetspec_model != nullptr && spec->ctx_tgt_ref != nullptr) {
         llama_jetspec_config jcfg{};
         const llama_model * model_tgt = llama_get_model(spec->ctx_tgt_ref);
@@ -9931,23 +10130,75 @@ void common_speculative_draft(common_speculative * spec) {
         const int32_t n_embd_tgt      = model_tgt ? llama_model_n_embd(model_tgt) : 0;
 
         if (llama_jetspec_get_config(spec->jetspec_model, &jcfg) && n_vocab_tgt > 0 && n_embd_tgt > 0) {
-            const int32_t n_raw_concat = jcfg.n_fusion_layers * jcfg.d_tgt;
-            const bool vocab_ok        = (n_vocab_tgt == jcfg.n_vocab);
-            const bool dim_is_prefused = (n_embd_tgt == jcfg.d_draft);
-            const bool dim_is_raw      = (n_embd_tgt == n_raw_concat);
+            const int32_t n_raw_concat        = jcfg.n_fusion_layers * jcfg.d_tgt;
+            const bool    vocab_ok            = (n_vocab_tgt == jcfg.n_vocab);
+            const bool    dim_is_prefused     = (n_embd_tgt == jcfg.d_draft);
+            const bool    dim_is_raw          = (n_embd_tgt == n_raw_concat);
+            const bool    dim_is_single_layer = (n_embd_tgt == jcfg.d_tgt &&
+                                                 jcfg.n_fusion_layers > 0 &&
+                                                 n_raw_concat == jcfg.n_fusion_layers * n_embd_tgt);
 
-            if (!vocab_ok || (!dim_is_prefused && !dim_is_raw)) {
+            if (!vocab_ok || (!dim_is_prefused && !dim_is_raw && !dim_is_single_layer)) {
                 static std::atomic<bool> s_jetspec_mismatch_warned{false};
                 if (!s_jetspec_mismatch_warned.exchange(true, std::memory_order_relaxed)) {
                     SPC_WRN("skipping JetSpec++ live dispatch due to shape mismatch "
-                            "(tgt vocab=%d embd=%d vs jetspec vocab=%d d_draft=%d raw_concat=%d)\n",
-                            n_vocab_tgt, n_embd_tgt, jcfg.n_vocab, jcfg.d_draft, n_raw_concat);
+                            "(tgt vocab=%d embd=%d vs jetspec vocab=%d d_draft=%d d_tgt=%d raw_concat=%d)\n",
+                            n_vocab_tgt, n_embd_tgt, jcfg.n_vocab, jcfg.d_draft, jcfg.d_tgt, n_raw_concat);
                 }
             } else {
-                const float * embd_nextn = llama_get_embeddings_nextn(spec->ctx_tgt_ref);
-                const float * embd_any   = embd_nextn ? embd_nextn : llama_get_embeddings(spec->ctx_tgt_ref);
-                const bool use_prefused  = dim_is_prefused && !dim_is_raw;
-                if (embd_any != nullptr) {
+                std::vector<float> assembled_raw;
+                const float * hidden_ptr = nullptr;
+                int32_t hidden_dim       = 0;
+
+                // Try real multi-layer taps first when single-layer target embd matches d_tgt.
+                if (dim_is_single_layer && !dim_is_raw && jcfg.n_fusion_layers > 1) {
+                    const int32_t n_layer = llama_model_n_layer(model_tgt);
+                    if (n_layer >= jcfg.n_fusion_layers) {
+                        std::vector<int32_t> tap_ids((size_t) jcfg.n_fusion_layers);
+                        for (int32_t l = 0; l < jcfg.n_fusion_layers; ++l) {
+                            tap_ids[(size_t) l] = (l == jcfg.n_fusion_layers - 1)
+                                ? (n_layer - 1)
+                                : ((l + 1) * n_layer / (jcfg.n_fusion_layers + 1));
+                        }
+                        bool all_taps_ok = true;
+                        assembled_raw.resize((size_t) n_raw_concat);
+                        for (int32_t l = 0; l < jcfg.n_fusion_layers; ++l) {
+                            const float * lo = llama_get_layer_output(spec->ctx_tgt_ref, tap_ids[(size_t) l]);
+                            const int32_t nt = llama_get_layer_output_n_tokens(spec->ctx_tgt_ref, tap_ids[(size_t) l]);
+                            if (!lo || nt <= 0) {
+                                all_taps_ok = false;
+                                break;
+                            }
+                            const float * last_row = lo + (size_t) (nt - 1) * (size_t) n_embd_tgt;
+                            std::memcpy(assembled_raw.data() + (size_t) l * (size_t) n_embd_tgt,
+                                        last_row, (size_t) n_embd_tgt * sizeof(float));
+                        }
+                        if (all_taps_ok) {
+                            hidden_ptr = assembled_raw.data();
+                            hidden_dim = n_raw_concat;
+                        }
+                    }
+                }
+
+                if (hidden_ptr == nullptr) {
+                    const float * embd_last  = llama_get_embeddings_last(spec->ctx_tgt_ref);
+                    const float * embd_nextn = embd_last ? embd_last : llama_get_embeddings_nextn(spec->ctx_tgt_ref);
+                    const float * embd_any   = embd_nextn ? embd_nextn : llama_get_embeddings(spec->ctx_tgt_ref);
+                    if (embd_any != nullptr) {
+                        hidden_ptr = embd_any;
+                        hidden_dim = n_embd_tgt;
+                        if (dim_is_single_layer && !dim_is_raw && !dim_is_prefused) {
+                            static std::atomic<bool> s_jetspec_tile_logged{false};
+                            if (!s_jetspec_tile_logged.exchange(true, std::memory_order_relaxed)) {
+                                SPC_INF("JetSpec++ live dispatch tiling single-layer target hidden state "
+                                        "[embd=%d -> %d*%d=%d]\n",
+                                        n_embd_tgt, jcfg.n_fusion_layers, jcfg.d_tgt, n_raw_concat);
+                            }
+                        }
+                    }
+                }
+
+                if (hidden_ptr != nullptr) {
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
                         auto & dp = dparams[seq_id];
                         if (!dp.drafting || !dp.result) {
@@ -9955,8 +10206,8 @@ void common_speculative_draft(common_speculative * spec) {
                         }
                         common_speculative_verify_tree jtree;
                         const int32_t cap = (dp.n_max > 0) ? (dp.n_max + 1) : jcfg.max_tree_nodes;
-                        if (common_speculative_jetspec_draft_tree(
-                                spec, seq_id, dp.id_last, embd_any, use_prefused, cap, jtree)) {
+                        if (common_speculative_jetspec_draft_tree_from_embd(
+                                spec, seq_id, dp.id_last, hidden_ptr, hidden_dim, cap, jtree)) {
                             // Extract greedy spine into dp.result and full causal tree into dp.result_tree.
                             int32_t cur = 0;
                             while (true) {
@@ -10004,12 +10255,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 
     const int32_t n_drafted = spec->last_draft_len[(size_t) seq_id];
+    const bool was_sag_hit  = ((size_t) seq_id < spec->saguaro_last_used.size()) && spec->saguaro_last_used[(size_t) seq_id];
     if (spec->saguaro_enabled && spec->saguaro) {
         if ((size_t) seq_id < spec->saguaro_last_verified_len.size()) {
             spec->saguaro_last_verified_len[(size_t) seq_id] = (int32_t) n_accepted;
         }
         if (n_drafted > 0) {
-            llama_saguaro_observe_accept(spec->saguaro.get(), n_drafted, (int32_t) n_accepted);
+            llama_saguaro_observe_accept_source(spec->saguaro.get(), n_drafted, (int32_t) n_accepted, was_sag_hit);
         }
     }
     if (spec->spmoe_ctrl && n_drafted > 0) {
@@ -11176,6 +11428,52 @@ bool common_speculative_jetspec_draft_tree(
         *out_ref_entropy = jtree.refined_entropy;
     }
     return true;
+}
+
+bool common_speculative_jetspec_draft_tree_from_embd(
+        common_speculative             * spec,
+        llama_seq_id                     seq_id,
+        llama_token                      id_last,
+        const float                    * hidden_in,
+        int32_t                          hidden_dim,
+        int32_t                          max_nodes,
+        common_speculative_verify_tree & out_tree,
+        std::vector<float>             * out_cum_probs,
+        float                          * out_unref_entropy,
+        float                          * out_ref_entropy) {
+    out_tree.clear();
+    if (out_cum_probs) {
+        out_cum_probs->clear();
+    }
+    if (!spec || !spec->jetspec_model || !hidden_in || hidden_dim <= 0) {
+        return false;
+    }
+    llama_jetspec_config jcfg{};
+    if (!llama_jetspec_get_config(spec->jetspec_model, &jcfg)) {
+        return false;
+    }
+    const int32_t n_raw_concat = jcfg.n_fusion_layers * jcfg.d_tgt;
+    if (hidden_dim == n_raw_concat) {
+        return common_speculative_jetspec_draft_tree(
+                spec, seq_id, id_last, hidden_in, /*is_prefused=*/ false, max_nodes,
+                out_tree, out_cum_probs, out_unref_entropy, out_ref_entropy);
+    }
+    if (hidden_dim == jcfg.d_draft) {
+        return common_speculative_jetspec_draft_tree(
+                spec, seq_id, id_last, hidden_in, /*is_prefused=*/ true, max_nodes,
+                out_tree, out_cum_probs, out_unref_entropy, out_ref_entropy);
+    }
+    if (hidden_dim == jcfg.d_tgt && jcfg.n_fusion_layers > 0 && n_raw_concat == jcfg.n_fusion_layers * hidden_dim) {
+        std::vector<float> tiled((size_t) n_raw_concat);
+        for (int32_t l = 0; l < jcfg.n_fusion_layers; ++l) {
+            std::memcpy(tiled.data() + (size_t) l * (size_t) hidden_dim,
+                        hidden_in, (size_t) hidden_dim * sizeof(float));
+        }
+        return common_speculative_jetspec_draft_tree(
+                spec, seq_id, id_last, tiled.data(), /*is_prefused=*/ false, max_nodes,
+                out_tree, out_cum_probs, out_unref_entropy, out_ref_entropy);
+    }
+    return false;
 }
 
 bool common_speculative_jetspec_verify_tree_lossless(

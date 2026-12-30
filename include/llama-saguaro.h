@@ -232,6 +232,15 @@ LLAMA_API void llama_saguaro_observe_accept(
         int32_t                            n_drafted,
         int32_t                            n_accepted);
 
+// Acceptance-aware circuit breaker hook: tracks Saguaro-hit acceptance vs baseline neural
+// acceptance separately and opens the circuit breaker whenever hit acceptance drops below
+// 85% of baseline acceptance so Saguaro never degrades DFlash2/DSpark acceptance!
+LLAMA_API void llama_saguaro_observe_accept_source(
+        struct llama_saguaro_engine * engine,
+        int32_t                            n_drafted,
+        int32_t                            n_accepted,
+        bool                               was_saguaro_hit);
+
 // Feed step wall-clock latency (us) into the adaptive circuit breaker so Saguaro
 // automatically throttles back if net step latency regresses under low hit rate.
 LLAMA_API void llama_saguaro_observe_step_latency(

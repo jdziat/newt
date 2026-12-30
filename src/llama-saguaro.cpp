@@ -148,6 +148,10 @@ struct llama_saguaro_engine {
     uint64_t latency_obs_misses  = 0u;
     double   ema_baseline_us     = 0.0;
     uint64_t baseline_obs        = 0u;
+    double   hit_accept_ema      = 0.0;
+    double   baseline_accept_ema = 0.0;
+    uint64_t hit_accept_obs      = 0u;
+    uint64_t baseline_accept_obs = 0u;
 
     // Async worker state
     std::atomic<uint64_t>   active_gen{1};
@@ -652,8 +656,12 @@ void llama_saguaro_reset(struct llama_saguaro_engine * engine) {
         engine->ema_miss_step_us   = 0.0;
         engine->latency_obs_hits   = 0u;
         engine->latency_obs_misses = 0u;
-        engine->ema_baseline_us    = 0.0;
-        engine->baseline_obs       = 0u;
+        engine->ema_baseline_us     = 0.0;
+        engine->baseline_obs        = 0u;
+        engine->hit_accept_ema      = 0.0;
+        engine->baseline_accept_ema = 0.0;
+        engine->hit_accept_obs      = 0u;
+        engine->baseline_accept_obs = 0u;
     }
 }
 
@@ -1021,6 +1029,59 @@ void llama_saguaro_observe_accept(
     const double obs = std::clamp(static_cast<double>(n_accepted) / static_cast<double>(n_drafted), 0.0, 1.0);
     std::lock_guard<std::mutex> lk(engine->accept_mu);
     engine->accept_rate_ema = 0.75 * engine->accept_rate_ema + 0.25 * obs;
+}
+
+void llama_saguaro_observe_accept_source(
+        struct llama_saguaro_engine * engine,
+        int32_t                            n_drafted,
+        int32_t                            n_accepted,
+        bool                               was_saguaro_hit) {
+    if (!engine || n_drafted <= 0) {
+        return;
+    }
+    const double obs = std::clamp(static_cast<double>(n_accepted) / static_cast<double>(n_drafted), 0.0, 1.0);
+    bool should_clear_cache = false;
+    {
+        std::lock_guard<std::mutex> lk(engine->accept_mu);
+        engine->accept_rate_ema = 0.75 * engine->accept_rate_ema + 0.25 * obs;
+        if (was_saguaro_hit) {
+            engine->hit_accept_ema = (engine->hit_accept_obs == 0u)
+                ? obs
+                : (0.75 * engine->hit_accept_ema + 0.25 * obs);
+            engine->hit_accept_obs++;
+        } else {
+            engine->baseline_accept_ema = (engine->baseline_accept_obs == 0u)
+                ? obs
+                : (0.75 * engine->baseline_accept_ema + 0.25 * obs);
+            engine->baseline_accept_obs++;
+        }
+
+        // Acceptance-aware circuit breaker: if Saguaro hits degrade acceptance below 85%
+        // of the fresh neural drafter's rolling acceptance, trip breaker without re-latching
+        // on subsequent baseline observations during cooldown.
+        if (engine->cfg.enable_circuit_breaker &&
+            was_saguaro_hit &&
+            !engine->breaker_open &&
+            engine->hit_accept_obs >= 4u &&
+            engine->baseline_accept_obs >= 4u &&
+            engine->baseline_accept_ema > 0.05 &&
+            engine->hit_accept_ema < 0.85 * engine->baseline_accept_ema) {
+            engine->circuit_breaker_trips.fetch_add(1, std::memory_order_relaxed);
+            engine->breaker_open      = true;
+            engine->breaker_cooldown  = kBreakerCooldownSteps;
+            engine->breaker_probe_rem = 0u;
+            engine->hit_accept_obs    = 0u;
+            should_clear_cache        = true;
+        }
+    }
+    if (should_clear_cache) {
+        for (size_t s = 0; s < kNumCacheShards; ++s) {
+            std::lock_guard<std::mutex> lk(engine->shards[s].mu);
+            engine->shards[s].map.clear();
+            engine->shards[s].lru.clear();
+        }
+        engine->active_entries.store(0u, std::memory_order_relaxed);
+    }
 }
 
 void llama_saguaro_observe_step_latency(
