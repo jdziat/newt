@@ -71,6 +71,7 @@ set(LLAMA_CORE_SOURCES
     llama-cls-v2.cpp
     llama-duo-shadowkv.cpp
     llama-nvfp4-scalesearch.cpp
+    llama-paroquant.cpp
     llama-moe-skip.cpp
     llama-ecospec.cpp
     llama-suffix-tree.cpp
@@ -114,6 +115,7 @@ add_library(llama
             ../include/llama-cls-v2.h
             ../include/llama-duo-shadowkv.h
             ../include/llama-nvfp4-scalesearch.h
+            ../include/llama-paroquant.h
             ../include/llama-moe-skip.h
             ../include/llama-tp-overlap.h
             ../include/llama-sinkstate.h

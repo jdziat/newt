@@ -2718,3 +2718,13 @@ target_include_directories(test-visionzip PRIVATE
 target_link_libraries(test-visionzip PRIVATE mtmd ggml Threads::Threads)
 add_test(NAME test-visionzip COMMAND $<TARGET_FILE:test-visionzip>)
 set_property(TEST test-visionzip PROPERTY LABELS "main")
+
+# test-posttrain-quant-v2 - ParoQuant (Givens+scales+.slpq), Qronos (Cholesky cross-layer PTQ) & Quartet-II MS-EDEN FP4
+add_executable(test-posttrain-quant-v2 test-posttrain-quant-v2.cpp)
+target_compile_features(test-posttrain-quant-v2 PRIVATE cxx_std_17)
+target_include_directories(test-posttrain-quant-v2 PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include)
+target_link_libraries(test-posttrain-quant-v2 PRIVATE llama ggml Threads::Threads)
+add_test(NAME test-posttrain-quant-v2 COMMAND $<TARGET_FILE:test-posttrain-quant-v2>)
+set_property(TEST test-posttrain-quant-v2 PROPERTY LABELS main)

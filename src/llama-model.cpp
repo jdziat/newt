@@ -1660,6 +1660,23 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     load_hparams_hadamard(ml);
 
+    // Fail fast if weights were rotated by ParoQuant (W * diag(s) * R) without runtime .slpq activation folding.
+    {
+        const int pq_kid = gguf_find_key(ctx, "llama.paroquant.enabled");
+        if (pq_kid >= 0 && gguf_get_kv_type(ctx, pq_kid) == GGUF_TYPE_BOOL && gguf_get_val_bool(ctx, pq_kid)) {
+            std::string sidecar_hint = "<model>.slpq";
+            const int sc_kid = gguf_find_key(ctx, "llama.paroquant.sidecar");
+            if (sc_kid >= 0 && gguf_get_kv_type(ctx, sc_kid) == GGUF_TYPE_STRING) {
+                sidecar_hint = gguf_get_val_str(ctx, sc_kid);
+            }
+            throw std::runtime_error(format(
+                "model has ParoQuant-rotated weights (llama.paroquant.enabled=true, sidecar='%s'), "
+                "which require matching runtime activation folding X * diag(1/s) * R from the .slpq sidecar; "
+                "refusing to load uncompensated rotated weights to prevent corrupted output",
+                sidecar_hint.c_str()));
+        }
+    }
+
     // get general kv
     ml.get_key(LLM_KV_GENERAL_NAME, name, false);
 
