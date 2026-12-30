@@ -134,7 +134,6 @@ int32_t mtmd_helper_decode_image_chunk(
     int32_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
     bool visionzip_applied = false;
     if (chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE &&
-        !mtmd_decode_use_mrope(ctx) &&
         encoded_embd == mtmd_get_output_embd(ctx)) {
         const size_t enc_n_tokens = mtmd_get_output_n_tokens(ctx);
         if (enc_n_tokens > 0 && enc_n_tokens < (size_t) n_tokens) {
@@ -153,9 +152,10 @@ int32_t mtmd_helper_decode_image_chunk(
                 LOG_ERR("failed to decode chunk: image tokens are null\n");
                 return -1;
             }
-            const auto n_tokens = mtmd_image_tokens_get_n_tokens(image_tokens);
-            std::vector<mtmd_decoder_pos> rel_pos(n_tokens);
-            mtmd_helper_image_get_decoder_pos(image_tokens, n_past, rel_pos.data());
+            std::vector<mtmd_decoder_pos> rel_pos((size_t) n_tokens);
+            for (int32_t i = 0; i < n_tokens; ++i) {
+                rel_pos[(size_t) i] = mtmd_image_tokens_get_decoder_pos(image_tokens, n_past, (size_t) i);
+            }
             batch_embd.set_position_mrope_2d(rel_pos, seq_id);
         } else if (chunk_type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
             batch_embd.set_position_mrope_1d(n_past, seq_id);
@@ -211,7 +211,9 @@ int32_t mtmd_helper_decode_image_chunk(
         i_batch++;
     }
 
-    n_past += visionzip_applied ? (llama_pos) n_tokens : mtmd_input_chunk_get_n_pos(chunk);
+    n_past += (visionzip_applied && !mtmd_decode_use_mrope(ctx))
+        ? (llama_pos) n_tokens
+        : mtmd_input_chunk_get_n_pos(chunk);
     *new_n_past = n_past;
 
     return 0;

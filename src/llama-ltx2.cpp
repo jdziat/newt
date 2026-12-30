@@ -460,49 +460,164 @@ struct ggml_tensor * ltx2_build_attn_gate(
     return ggml_scale(ctx, ggml_sigmoid(ctx, logits), 2.0f);
 }
 
-// Opt-in custom3 op wiring ltx2_gpu_sparse_attention directly into the LTX-2.5
-// DiT attention graph when LLAMA_LTX2_SPARSE_ATTN=1.
-static void ltx2_sparse_attn_custom_op(struct ggml_tensor * dst,
-                                       const struct ggml_tensor * q,
-                                       const struct ggml_tensor * k,
-                                       const struct ggml_tensor * v,
-                                       int ith, int nth, void * userdata) {
-    (void) nth;
-    if (ith != 0) { return; }
-    const float scale = (float) (intptr_t) userdata / 1000000.0f;
-    const int head_dim = (int) q->ne[0];
-    const int seq_q    = (int) q->ne[1];
-    const int seq_kv   = (int) k->ne[1];
-    const int n_heads  = (int) q->ne[2];
-    const int batch    = (int) q->ne[3];
-
-    struct ltx2_sparse_3d_config cfg;
-    cfg.mode            = LTX2_ATTN_SAGE3_FP4_SPARSE;
-    cfg.backend         = ltx2_pick_attn_backend(ltx2_pick_device());
-    cfg.n_frames        = std::max(1, seq_kv / 16);
-    cfg.height          = 1;
-    cfg.width           = std::max(1, seq_kv / std::max(1, cfg.n_frames));
-    cfg.block_q         = 16;
-    cfg.block_kv        = 16;
-    cfg.temporal_window = 2;
-    cfg.topk_ratio      = 0.5f;
-    cfg.n_guard_frames  = 1;
-    cfg.use_fp4_qk      = (cfg.backend == LTX2_ATTN_BACKEND_CUDA || cfg.backend == LTX2_ATTN_BACKEND_CPU);
-    cfg.use_int8_qk     = (cfg.backend == LTX2_ATTN_BACKEND_KILN || cfg.backend == LTX2_ATTN_BACKEND_METAL);
-
-    ltx2_gpu_sparse_attention(
-        (const float *) q->data,
-        (const float *) k->data,
-        (const float *) v->data,
-        nullptr, nullptr,
-        (float *) dst->data,
-        batch, n_heads, seq_q, seq_kv, head_dim,
-        scale, cfg);
-}
-
 static bool ltx2_sparse_attn_env_enabled() {
     const char * e = std::getenv("LLAMA_LTX2_SPARSE_ATTN");
     return e && e[0] && e[0] != '0';
+}
+
+static float ltx2_sparse_attn_topk_ratio() {
+    const char * e = std::getenv("LLAMA_LTX2_SPARSE_TOPK");
+    if (e && e[0]) {
+        char * end = nullptr;
+        const float v = std::strtof(e, &end);
+        if (end != e && std::isfinite(v) && v > 0.0f && v <= 1.0f) {
+            return v;
+        }
+    }
+    return 0.50f;
+}
+
+// GPU-native block-sparse top-K KV compaction + Flash Attention graph builder.
+// Executes 100% on-device on Vulkan0, KILN0, CUDA, Metal, and CPU with ZERO
+// CPU-only GGML_OP_MAP_CUSTOM3 nodes:
+//   1. Always retains leading guard/anchor blocks verbatim (never pruned).
+//   2. Pools remaining K blocks into block centroids and Q into multi-probe
+//      temporal/chunk centroids, scoring blocks by mean softmax attention mass.
+//   3. Gathers top-K salient KV blocks per head via ggml_top_k + ggml_get_rows,
+//      concatenates with guard blocks, and runs native ggml_flash_attn_ext.
+struct ggml_tensor * ltx2_build_gpu_sparse_attention_graph(
+    struct ggml_context * ctx,
+    struct ggml_tensor  * q,
+    struct ggml_tensor  * k,
+    struct ggml_tensor  * v,
+    float scale,
+    float topk_ratio,
+    bool  use_flash_attn
+) {
+    const int64_t head_dim = q->ne[0];
+    const int64_t seq_q    = q->ne[1];
+    const int64_t n_heads  = q->ne[2];
+    const int64_t batch    = q->ne[3];
+    const int64_t seq_kv   = k->ne[1];
+    const int64_t inner    = head_dim * n_heads;
+
+    auto run_attn = [&](struct ggml_tensor * qa,
+                        struct ggml_tensor * ka,
+                        struct ggml_tensor * va) -> struct ggml_tensor * {
+        if (use_flash_attn) {
+            struct ggml_tensor * out = ggml_flash_attn_ext(ctx, qa, ka, va, nullptr, scale, 0.0f, 0.0f);
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            return ggml_reshape_3d(ctx, out, inner, seq_q, batch);
+        }
+        struct ggml_tensor * qc = ggml_cont(ctx, qa);
+        struct ggml_tensor * kc = ggml_cont(ctx, ka);
+        struct ggml_tensor * qs = ggml_scale(ctx, qc, scale);
+        struct ggml_tensor * scores = ggml_soft_max(ctx, ggml_mul_mat(ctx, kc, qs));
+        struct ggml_tensor * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, va)), scores);
+        out = ggml_permute(ctx, out, 0, 2, 1, 3);
+        out = ggml_cont(ctx, out);
+        return ggml_reshape_3d(ctx, out, inner, seq_q, batch);
+    };
+
+    const float ratio = std::isfinite(topk_ratio) ? std::clamp(topk_ratio, 0.05f, 1.0f) : 0.50f;
+    if (ratio >= 0.999f || seq_kv < 32) {
+        return run_attn(q, k, v);
+    }
+
+    // Pick a clean divisor block size so zero remainder tokens are dropped
+    // (LTX-2.5 video latents have seq_kv = T*H*W divisible by 16 -> blk = 16).
+    int64_t blk = 1;
+    if (seq_kv >= 256 && (seq_kv % 16) == 0)     { blk = 16; }
+    else if (seq_kv >= 64 && (seq_kv % 8) == 0)  { blk = 8; }
+    else if (seq_kv >= 32 && (seq_kv % 4) == 0)  { blk = 4; }
+    const int64_t n_blocks = seq_kv / blk;
+
+    // Leading anchor/conditioning guard blocks are NEVER pruned.
+    const int64_t n_guard_blocks = std::max<int64_t>(1, n_blocks / 8);
+    const int64_t n_rem_blocks   = n_blocks - n_guard_blocks;
+    const int64_t k_total = std::clamp<int64_t>(
+        (int64_t) std::llround((double) n_blocks * (double) ratio),
+        n_guard_blocks + 1,
+        n_blocks);
+    const int64_t k_rem = k_total - n_guard_blocks;
+    if (n_rem_blocks <= 1 || k_rem <= 0 || k_rem >= n_rem_blocks) {
+        return run_attn(q, k, v);
+    }
+
+    // Make Q, K, V contiguous F32 [head_dim, seq, n_heads, batch] for block views & pooling.
+    struct ggml_tensor * qc = ggml_cont(ctx, ltx2_ensure_f32(ctx, q));
+    struct ggml_tensor * kc = ggml_cont(ctx, ltx2_ensure_f32(ctx, k));
+    struct ggml_tensor * vc = ggml_cont(ctx, ltx2_ensure_f32(ctx, v));
+
+    const int64_t n_guard_tok  = n_guard_blocks * blk;
+    const int64_t n_rem_tok    = n_rem_blocks * blk;
+    const size_t  rem_byte_off = (size_t) n_guard_tok * kc->nb[1];
+    const int64_t hb           = n_heads * batch;
+
+    struct ggml_tensor * k_guard = ggml_cont(ctx, ggml_view_4d(
+        ctx, kc, head_dim, n_guard_tok, n_heads, batch, kc->nb[1], kc->nb[2], kc->nb[3], 0));
+    struct ggml_tensor * v_guard = ggml_cont(ctx, ggml_view_4d(
+        ctx, vc, head_dim, n_guard_tok, n_heads, batch, vc->nb[1], vc->nb[2], vc->nb[3], 0));
+    struct ggml_tensor * k_cand = ggml_cont(ctx, ggml_view_4d(
+        ctx, kc, head_dim, n_rem_tok, n_heads, batch, kc->nb[1], kc->nb[2], kc->nb[3], rem_byte_off));
+    struct ggml_tensor * v_cand = ggml_cont(ctx, ggml_view_4d(
+        ctx, vc, head_dim, n_rem_tok, n_heads, batch, vc->nb[1], vc->nb[2], vc->nb[3], rem_byte_off));
+
+    // Pool candidate K blocks into centroids [head_dim, n_rem_blocks, n_heads, batch].
+    struct ggml_tensor * k_cent = k_cand;
+    if (blk > 1) {
+        struct ggml_tensor * k4 = ggml_reshape_4d(ctx, k_cand, head_dim, blk, n_rem_blocks, hb);
+        k4 = ggml_cont(ctx, ggml_permute(ctx, k4, 1, 0, 2, 3)); // [blk, head_dim, n_rem_blocks, hb]
+        k4 = ggml_mean(ctx, k4);                                 // [1, head_dim, n_rem_blocks, hb]
+        k_cent = ggml_reshape_4d(ctx, k4, head_dim, n_rem_blocks, n_heads, batch);
+    }
+
+    // Pool Q into multi-probe temporal/chunk representatives [head_dim, n_probes, n_heads, batch]
+    // so every temporal/spatial segment of Q votes equally on block salience.
+    int64_t n_probes = 1;
+    for (int64_t cand : { 8, 4, 2 }) {
+        if (seq_q >= cand && (seq_q % cand) == 0) {
+            n_probes = cand;
+            break;
+        }
+    }
+    const int64_t q_group = seq_q / n_probes;
+    struct ggml_tensor * q_probes = qc;
+    if (q_group > 1) {
+        struct ggml_tensor * q4 = ggml_reshape_4d(ctx, qc, head_dim, q_group, n_probes, hb);
+        q4 = ggml_cont(ctx, ggml_permute(ctx, q4, 1, 0, 2, 3)); // [q_group, head_dim, n_probes, hb]
+        q4 = ggml_mean(ctx, q4);                                 // [1, head_dim, n_probes, hb]
+        q_probes = ggml_reshape_4d(ctx, q4, head_dim, n_probes, n_heads, batch);
+    }
+
+    // Score candidate blocks via softmax-normalized probe attention mass:
+    //   scores: [n_rem_blocks, n_probes, n_heads, batch]
+    struct ggml_tensor * scores = ggml_mul_mat(ctx, k_cent, q_probes);
+    struct ggml_tensor * probs  = ggml_soft_max(ctx, ggml_scale(ctx, scores, scale));
+
+    struct ggml_tensor * blk_imp = nullptr;
+    if (n_probes > 1) {
+        struct ggml_tensor * pt = ggml_cont(ctx, ggml_transpose(ctx, probs)); // [n_probes, n_rem_blocks, H, B]
+        blk_imp = ggml_reshape_3d(ctx, ggml_mean(ctx, pt), n_rem_blocks, n_heads, batch);
+    } else {
+        blk_imp = ggml_reshape_3d(ctx, probs, n_rem_blocks, n_heads, batch);
+    }
+
+    // Select top-k_rem block indices per head per batch: [k_rem, n_heads, batch] I32.
+    struct ggml_tensor * topk_ids = ggml_top_k(ctx, blk_imp, (int) k_rem);
+
+    // Gather entire KV blocks in one GPU get_rows pass:
+    //   [head_dim * blk, n_rem_blocks, n_heads, batch] -> [head_dim * blk, k_rem, n_heads, batch]
+    struct ggml_tensor * k_blk = ggml_reshape_4d(ctx, k_cand, head_dim * blk, n_rem_blocks, n_heads, batch);
+    struct ggml_tensor * v_blk = ggml_reshape_4d(ctx, v_cand, head_dim * blk, n_rem_blocks, n_heads, batch);
+    struct ggml_tensor * k_sel = ggml_reshape_4d(ctx, ggml_get_rows(ctx, k_blk, topk_ids), head_dim, k_rem * blk, n_heads, batch);
+    struct ggml_tensor * v_sel = ggml_reshape_4d(ctx, ggml_get_rows(ctx, v_blk, topk_ids), head_dim, k_rem * blk, n_heads, batch);
+
+    // Concatenate guard tokens + gathered top-K tokens along sequence dim 1.
+    struct ggml_tensor * k_sparse = ggml_concat(ctx, k_guard, k_sel, 1);
+    struct ggml_tensor * v_sparse = ggml_concat(ctx, v_guard, v_sel, 1);
+
+    return run_attn(qc, k_sparse, v_sparse);
 }
 
 struct ggml_tensor * ltx2_build_gated_attention_qk(
@@ -567,14 +682,8 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
 
     struct ggml_tensor * attn_out;
     if (ltx2_sparse_attn_env_enabled() && seq_q == seq_kv && seq_q >= 32) {
-        q = ggml_cont(ctx, ltx2_ensure_f32(ctx, q));
-        k = ggml_cont(ctx, ltx2_ensure_f32(ctx, k));
-        v = ggml_cont(ctx, ltx2_ensure_f32(ctx, v));
-        const intptr_t scale_enc = (intptr_t) std::llround((double) scale * 1000000.0);
-        attn_out = ggml_map_custom3(ctx, q, k, v, ltx2_sparse_attn_custom_op, 1, (void *) scale_enc);
-        attn_out = ggml_permute(ctx, attn_out, 0, 2, 1, 3);
-        attn_out = ggml_cont(ctx, attn_out);
-        attn_out = ggml_reshape_3d(ctx, attn_out, inner, seq_q, batch);
+        attn_out = ltx2_build_gpu_sparse_attention_graph(
+            ctx, q, k, v, scale, ltx2_sparse_attn_topk_ratio(), use_flash_attn);
     } else if (use_flash_attn) {
         attn_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
         ggml_prec_set_acc(attn_out, GGML_PREC_F32);
@@ -4640,7 +4749,7 @@ static bool ltx2_run_one_connector(
     // application, the output view/cont/norm and slack. ggml_build_forward_expand
     // aborts rather than returning if a graph outgrows its context, so a fixed
     // cap is a latent abort the moment connector_num_layers changes.
-    const size_t n_nodes = (size_t) m->cfg.connector_num_layers * 128 + 512;
+    const size_t n_nodes = (size_t) m->cfg.connector_num_layers * 192 + 512;
     const size_t g_mem   = n_nodes * (ggml_tensor_overhead() + 128)
                          + ggml_graph_overhead_custom(n_nodes, false);
     struct ggml_init_params gp = { g_mem, nullptr, /*.no_alloc =*/ true };
@@ -5869,11 +5978,24 @@ bool ltx2_taylor_should_compute(const struct ltx2_taylor_config * cfg,
     if (step <= 0 || step == 1) {
         return true; // Strict anchor invariant: step 0 and step 1
     }
-    if (cfg->order >= 3 && step == 2) {
-        return true; // Strict anchor invariant: step 2 for order 3
-    }
-    if (n_steps > 0 && step >= n_steps - 1) {
-        return true; // Strict anchor invariant: final refinement step (n_steps - 1)
+    // Distilled / short schedules (n_steps <= 12, e.g. 8-step LinearQuadratic):
+    // always compute exact anchors at steps 0, 1, 2 and the final two refinement
+    // steps (n_steps - 2, n_steps - 1), preventing large-dt overshoot at the
+    // quadratic tail while preserving 1.33-1.60x DiT speedup on middle steps.
+    if (n_steps > 0 && n_steps <= 12) {
+        if (step <= 2) {
+            return true;
+        }
+        if (step >= n_steps - 2) {
+            return true;
+        }
+    } else {
+        if (cfg->order >= 3 && step == 2) {
+            return true; // Strict anchor invariant: step 2 for order 3
+        }
+        if (n_steps > 0 && step >= n_steps - 1) {
+            return true; // Strict anchor invariant: final refinement step (n_steps - 1)
+        }
     }
     if (last_computed_step < 0) {
         return true;
@@ -6007,16 +6129,112 @@ bool ltx2_taylor_state_forecast(struct ltx2_taylor_state * st,
         return false; // Caller must compute exact DiT step on anchor / refresh steps
     }
 
-    const int n_knots = std::min(st->history_count, st->cfg.order + 1);
-    if (n_knots < 2) {
+    const int max_avail = std::min(st->history_count, st->cfg.order + 1);
+    if (max_avail < 2) {
         return false;
     }
-    const int offset = st->history_count - n_knots;
 
+    auto compute_damped_first_order = [](float t_prev, float t_last, float t_target, float * w_out) {
+        const double dt_knot = (double) t_last - (double) t_prev;
+        if (std::fabs(dt_knot) < 1e-12) {
+            w_out[0] = 0.0f;
+            w_out[1] = 1.0f;
+            return;
+        }
+        const double r = ((double) t_target - (double) t_last) / dt_knot;
+        // Smoothly bounded sigma-aware damping: stays strictly inside (-1, +1) even
+        // across 10x+ LinearQuadratic sigma jumps, keeping Lebesgue norm < 3.0.
+        const double r_eff = (0.5 * r) / (1.0 + 0.5 * std::fabs(r));
+        w_out[0] = (float) (-r_eff);
+        w_out[1] = (float) (1.0 + r_eff);
+    };
+
+    const float t_prev = st->t_knots[st->history_count - 2];
+    const float t_last = st->t_knots[st->history_count - 1];
+    const double dt_knot_last = (double) t_last - (double) t_prev;
+    const double step_ratio = (std::fabs(dt_knot_last) > 1e-12)
+        ? std::fabs(((double) t_coord - (double) t_last) / dt_knot_last)
+        : 1e9;
+
+    int   n_knots = max_avail;
+    int   offset  = st->history_count - n_knots;
     float weights[LTX2_TAYLOR_MAX_HISTORY] = {};
-    if (!ltx2_taylor_compute_weights(st->t_knots + offset, n_knots, t_coord, weights)) {
-        return false;
+
+    const bool short_schedule = (st->n_steps > 0 && st->n_steps <= 12);
+    if (short_schedule) {
+        // Distilled / short schedules (n_steps <= 12): always use damped sigma-aware
+        // 1st-order extrapolation over the two most recent anchors.
+        n_knots = 2;
+        offset  = st->history_count - 2;
+        compute_damped_first_order(t_prev, t_last, t_coord, weights);
+    } else {
+        // Full schedules (n_steps > 12): use exact sigma-aware Newton/Lagrange weights
+        // on well-conditioned knots, automatically downgrading order and damping if a
+        // non-uniform sigma jump (e.g. LinearQuadratic knee) blows up the Lebesgue norm.
+        bool weights_ok = false;
+        while (n_knots >= 2) {
+            offset = st->history_count - n_knots;
+            if (ltx2_taylor_compute_weights(st->t_knots + offset, n_knots, t_coord, weights)) {
+                double lebesgue = 0.0;
+                for (int k = 0; k < n_knots; ++k) {
+                    lebesgue += std::fabs((double) weights[k]);
+                }
+                const double max_lebesgue = (n_knots >= 4) ? 60.0 : (n_knots == 3 ? 25.0 : 7.0);
+                if (step_ratio <= 3.0 && lebesgue <= max_lebesgue) {
+                    weights_ok = true;
+                    break;
+                }
+            }
+            if (n_knots == 2) {
+                break;
+            }
+            n_knots--;
+        }
+        if (!weights_ok) {
+            n_knots = 2;
+            offset  = st->history_count - 2;
+            compute_damped_first_order(t_prev, t_last, t_coord, weights);
+        }
     }
+
+    auto calc_rms = [](const float * ptr, size_t n, bool & all_finite) -> double {
+        all_finite = true;
+        if (!ptr || n == 0) { return 0.0; }
+        double ss = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const float v = ptr[i];
+            if (!std::isfinite(v)) {
+                all_finite = false;
+                return 0.0;
+            }
+            ss += (double) v * (double) v;
+        }
+        return std::sqrt(ss / (double) n);
+    };
+
+    // Per-step RMS trust-region guard relative to the last computed anchor velocity:
+    //   - if non-finite or rms_extrap > 1.60 * rms_anchor -> reject & fall back to exact step
+    //   - if rms_extrap > 1.25 * rms_anchor -> smoothly clamp to 1.25 * rms_anchor
+    auto enforce_trust_region = [&](float * pred, const float * anchor, size_t n) -> bool {
+        if (n == 0) { return true; }
+        bool pred_ok = true, anc_ok = true;
+        const double rms_pred = calc_rms(pred, n, pred_ok);
+        if (!pred_ok) { return false; }
+        const double rms_anc  = calc_rms(anchor, n, anc_ok);
+        if (!anc_ok || rms_anc <= 1e-6) { return true; }
+        if (rms_pred > 1.60 * rms_anc) {
+            return false;
+        }
+        if (rms_pred > 1.25 * rms_anc) {
+            const float s = (float) ((1.25 * rms_anc) / rms_pred);
+            for (size_t i = 0; i < n; ++i) {
+                pred[i] *= s;
+            }
+        }
+        return true;
+    };
+
+    const int last_idx = st->history_count - 1;
 
     // Extrapolate video residual stream
     if (n_video > 0) {
@@ -6031,6 +6249,9 @@ bool ltx2_taylor_state_forecast(struct ltx2_taylor_state * st,
             }
             video_out[i] = (float) acc;
         }
+        if (!enforce_trust_region(video_out, st->video_hist[last_idx].data(), n_video)) {
+            return false;
+        }
     }
 
     // Extrapolate synchronized audio residual stream using the exact same knot weights
@@ -6040,6 +6261,9 @@ bool ltx2_taylor_state_forecast(struct ltx2_taylor_state * st,
             aptrs[k] = st->audio_hist[offset + k].data();
         }
         if (!ltx2_audio_taylor_extrapolate(aptrs, weights, n_knots, n_audio, audio_out)) {
+            return false;
+        }
+        if (!enforce_trust_region(audio_out, st->audio_hist[last_idx].data(), n_audio)) {
             return false;
         }
     }

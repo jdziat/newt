@@ -187,7 +187,7 @@ static int test_visionzip_dominant_and_contextual_merging() {
     return 0;
 }
 
-static int test_visionzip_e2e_bounds_and_mrope_skip() {
+static int test_visionzip_e2e_bounds_and_mrope() {
     CHECK(mtmd_get_output_n_tokens(nullptr) == 0, "null ctx returns 0 output tokens");
     CHECK(mtmd_batch_get_output_n_tokens(nullptr, nullptr) == 0, "null batch returns 0 tokens");
 
@@ -199,23 +199,161 @@ static int test_visionzip_e2e_bounds_and_mrope_skip() {
     CHECK(rep_tok == 64, "reported output tokens must equal compressed count 64");
     CHECK(buf_floats == rep_tok * 64, "out_embd size must exactly equal reported_tokens * n_embd");
 
-    // 2. M-RoPE 2D positional model with ratio=0.25: VisionZip MUST be skipped so
-    //    2D nx*ny positional grids remain intact and reported_tokens == 256!
+    // 2. M-RoPE 2D positional model with ratio=0.25: VisionZip is NOW supported on
+    //    Qwen-VL 2D M-RoPE models -> compresses 256 (16x16) -> 64 tokens cleanly!
     size_t mrope_tok = 0, mrope_floats = 0;
     CHECK(mtmd_test_visionzip_e2e(256, 64, 0.25f, /*use_mrope=*/true, &mrope_tok, &mrope_floats),
-          "e2e mrope skip");
-    CHECK(mrope_tok == 256, "M-RoPE model must skip VisionZip and preserve all 256 tokens");
-    CHECK(mrope_floats == 256 * 64, "M-RoPE buffer stays full 256 * 64 floats");
+          "e2e mrope visionzip");
+    CHECK(mrope_tok == 64, "M-RoPE model must compress 256 -> 64 tokens at ratio=0.25");
+    CHECK(mrope_floats == 64 * 64, "M-RoPE buffer must equal 64 * 64 floats");
 
-    std::printf("[PASS] test_visionzip_e2e_bounds_and_mrope_skip (normal=%zu/%zu floats, mrope=%zu/%zu floats)\n",
+    std::printf("[PASS] test_visionzip_e2e_bounds_and_mrope (normal=%zu/%zu floats, mrope=%zu/%zu floats)\n",
                 rep_tok, buf_floats, mrope_tok, mrope_floats);
+    return 0;
+}
+
+static int test_visionzip_qwen_vl_2d_mrope_positions() {
+    // Reproduces Qwen4-VL 1024x1024 visual token grid: 32 x 32 = 1,024 patch tokens at ratio = 0.35
+    const uint32_t nx = 32;
+    const uint32_t ny = 32;
+    const uint32_t nz = 1;
+    const size_t   N  = (size_t) nx * ny * nz;
+    const size_t   D  = 64;
+    const float    ratio = 0.35f; // ~358 visual tokens kept (~2.86x reduction)
+
+    std::mt19937 rng(20261230);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+
+    // Background embedding + two distinct foreground squares (red at y=[4..9],x=[4..9],
+    // green at y=[20..25],x=[20..25]) with high attention saliency.
+    std::vector<float> bg(D), fg_red(D), fg_green(D);
+    for (size_t d = 0; d < D; ++d) {
+        bg[d]       = 0.2f * std::sin((float) d * 0.17f);
+        fg_red[d]   = 1.4f * std::cos((float) d * 0.29f);
+        fg_green[d] = 1.4f * std::sin((float) d * 0.37f + 0.7f);
+    }
+
+    std::vector<float> embd_in(N * D);
+    std::vector<float> attn_scores(N, 0.05f);
+    std::set<int32_t> fg_indices;
+
+    for (uint32_t y = 0; y < ny; ++y) {
+        for (uint32_t x = 0; x < nx; ++x) {
+            const size_t idx = (size_t) y * nx + x;
+            const bool is_red   = (y >= 4 && y <= 9 && x >= 4 && x <= 9);
+            const bool is_green = (y >= 20 && y <= 25 && x >= 20 && x <= 25);
+            const auto & base   = is_red ? fg_red : (is_green ? fg_green : bg);
+            for (size_t d = 0; d < D; ++d) {
+                embd_in[idx * D + d] = base[d] + nd(rng);
+            }
+            if (is_red || is_green) {
+                attn_scores[idx] = 12.0f + 0.01f * (float) idx;
+                fg_indices.insert((int32_t) idx);
+            } else {
+                attn_scores[idx] = 0.05f + 0.0001f * (float) (idx % 31);
+            }
+        }
+    }
+
+    mtmd_visionzip_params params = mtmd_visionzip_params_default();
+    params.ratio             = ratio;
+    params.contextual_frac   = 0.20f;
+    params.preserve_cls      = false; // Qwen-VL patch grids have no CLS token
+    params.n_spatial_anchors = 4;
+
+    const size_t expected_out = mtmd_visionzip_output_tokens(N, ratio);
+    CHECK(expected_out == 358, "1024 * 0.35 must equal 358 visual tokens");
+
+    std::vector<float>            embd_out(expected_out * D, 0.0f);
+    std::vector<int32_t>          out_idx(expected_out, -99);
+    std::vector<mtmd_decoder_pos> out_pos(expected_out);
+    mtmd_visionzip_result         res = {};
+
+    CHECK(mtmd_visionzip_compress_mrope(
+              embd_in.data(), N, D, nx, ny, nz, attn_scores.data(),
+              params, embd_out.data(), out_idx.data(), out_pos.data(), &res) == 0,
+          "mtmd_visionzip_compress_mrope");
+
+    CHECK(res.n_tokens_in == 1024 && res.n_tokens_out == 358, "exact 1024 -> 358 reduction");
+    CHECK(res.n_anchors == 4, "4 spatial anchors preserved");
+    CHECK(res.n_dominant >= 200 && res.n_contextual >= 50, "dominant + contextual budget split");
+
+    // 1. Verify EVERY kept anchor/dominant token has EXACT original 2D M-RoPE (t, y, x) coordinates!
+    std::set<int32_t> kept_set;
+    const size_t n_kept = res.n_anchors + res.n_dominant;
+    for (size_t i = 0; i < n_kept; ++i) {
+        const int32_t src_i = out_idx[i];
+        CHECK(src_i >= 0 && src_i < (int32_t) N, "kept token src index in range");
+        const uint32_t exp_y = (uint32_t) src_i / nx;
+        const uint32_t exp_x = (uint32_t) src_i % nx;
+        CHECK(out_pos[i].t == 0u,    "2D image M-RoPE t must be 0");
+        CHECK(out_pos[i].y == exp_y, "kept token M-RoPE y must match exact source row");
+        CHECK(out_pos[i].x == exp_x, "kept token M-RoPE x must match exact source col");
+        CHECK(out_pos[i].z == 0u,    "M-RoPE z must be 0");
+        CHECK(std::memcmp(embd_out.data() + i * D, embd_in.data() + (size_t) src_i * D, D * sizeof(float)) == 0,
+              "kept token embedding preserved verbatim");
+        kept_set.insert(src_i);
+    }
+
+    // 2. Verify ALL 72 foreground tokens (both red and green squares) were retained!
+    for (int32_t fid : fg_indices) {
+        CHECK(kept_set.count(fid) == 1, "salient foreground 2D object patch must be retained");
+    }
+
+    // 3. Verify EVERY merged contextual token has valid in-grid centroid (t=0, y in [0,ny), x in [0,nx))!
+    for (size_t i = n_kept; i < res.n_tokens_out; ++i) {
+        CHECK(out_idx[i] == -1, "contextual token marker == -1");
+        CHECK(out_pos[i].t == 0u && out_pos[i].y < ny && out_pos[i].x < nx && out_pos[i].z == 0u,
+              "merged contextual centroid M-RoPE coords must lie strictly inside [0..ny) x [0..nx)");
+    }
+
+    // 4. Verify end-to-end M-RoPE post-encode helper + mtmd_image_tokens_get_decoder_pos()!
+    size_t e2e_tok = 0, e2e_floats = 0;
+    std::vector<mtmd_decoder_pos> e2e_pos(expected_out);
+    CHECK(mtmd_test_visionzip_mrope_e2e(nx, ny, D, ratio, &e2e_tok, &e2e_floats, e2e_pos.data(), e2e_pos.size()),
+          "mtmd_test_visionzip_mrope_e2e");
+    CHECK(e2e_tok == 358 && e2e_floats == 358 * D, "e2e M-RoPE token & float counts match");
+    for (size_t i = 0; i < e2e_tok; ++i) {
+        CHECK(e2e_pos[i].t == 0u && e2e_pos[i].y < ny && e2e_pos[i].x < nx,
+              "e2e M-RoPE coordinates valid");
+    }
+
+    // 5. Verify 3D multi-frame video M-RoPE (8x8 x 4 frames = 256 tokens -> 90 tokens) preserves (t, y, x)!
+    const uint32_t vnx = 8, vny = 8, vnz = 4;
+    const size_t vN = (size_t) vnx * vny * vnz;
+    const size_t v_out = mtmd_visionzip_output_tokens(vN, 0.35f);
+    std::vector<float> v_in(vN * D, 0.0f), v_embd(v_out * D, 0.0f);
+    for (size_t i = 0; i < v_in.size(); ++i) { v_in[i] = std::sin((float) i * 0.023f); }
+    std::vector<int32_t> v_idx(v_out, -99);
+    std::vector<mtmd_decoder_pos> v_pos(v_out);
+    mtmd_visionzip_result v_res = {};
+    CHECK(mtmd_visionzip_compress_mrope(
+              v_in.data(), vN, D, vnx, vny, vnz, nullptr,
+              params, v_embd.data(), v_idx.data(), v_pos.data(), &v_res) == 0,
+          "3D video M-RoPE VisionZip");
+    CHECK(v_res.n_tokens_out == v_out, "3D video output count");
+    for (size_t i = 0; i < v_res.n_anchors + v_res.n_dominant; ++i) {
+        const size_t si = (size_t) v_idx[i];
+        CHECK(v_pos[i].t == (uint32_t) (si / (vnx * vny)), "3D video exact frame t");
+        CHECK(v_pos[i].y == (uint32_t) ((si % (vnx * vny)) / vnx), "3D video exact y");
+        CHECK(v_pos[i].x == (uint32_t) ((si % (vnx * vny)) % vnx), "3D video exact x");
+    }
+    for (size_t i = v_res.n_anchors + v_res.n_dominant; i < v_res.n_tokens_out; ++i) {
+        CHECK(v_pos[i].t < vnz && v_pos[i].y < vny && v_pos[i].x < vnx, "3D video contextual centroid in bounds");
+    }
+
+    std::printf("[PASS] test_visionzip_qwen_vl_2d_mrope_positions "
+                "(32x32: 1024 -> %zu [%.2fx], anchors=%zu, dom=%zu, ctx=%zu; 3D 8x8x4: 256 -> %zu)\n",
+                res.n_tokens_out, (double) res.compression_ratio,
+                res.n_anchors, res.n_dominant, res.n_contextual, v_res.n_tokens_out);
     return 0;
 }
 
 int main() {
     if (test_visionzip_defaults_and_env() != 0)              { return 1; }
     if (test_visionzip_dominant_and_contextual_merging() != 0) { return 1; }
-    if (test_visionzip_e2e_bounds_and_mrope_skip() != 0)     { return 1; }
+    if (test_visionzip_e2e_bounds_and_mrope() != 0)          { return 1; }
+    if (test_visionzip_qwen_vl_2d_mrope_positions() != 0)    { return 1; }
     std::printf("ALL test-visionzip TESTS PASSED\n");
     return 0;
 }

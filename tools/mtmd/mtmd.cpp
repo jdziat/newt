@@ -49,7 +49,7 @@ std::string mtmd_format(const char * fmt, ...) {
 }
 
 // remember to bump this if the serialization format changes
-#define MTMD_SERIALIZATION_VERSION 5
+#define MTMD_SERIALIZATION_VERSION 6
 
 // oldest compat version that can be loaded
 #define MTMD_SERIALIZATION_VERSION_MIN 2
@@ -286,7 +286,22 @@ struct mtmd_image_tokens {
     mtmd_pos_type pos = MTMD_POS_TYPE_NORMAL;
     uint32_t image_idx = 0; // 0-based position of this image among image chunks in the prompt(used by pos == MTMD_POS_TYPE_HUNYUANVL)
     uint32_t n_temporal_merge = 1; // for qwen-vl style temporal merge
-    uint32_t n_tokens() const {
+    uint32_t visionzip_n_tokens = 0; // >0 when VisionZip compresses this chunk's output token count
+    mutable std::vector<mtmd_decoder_pos> visionzip_rel_pos; // relative (t,x,y,z) M-RoPE coords populated on encode
+
+    uint32_t nz_effective() const {
+        uint32_t nz = (uint32_t) batch_f32.entries.size();
+        if (n_temporal_merge > 1) {
+            if (nz % n_temporal_merge != 0) {
+                nz = nz / n_temporal_merge + 1;
+            } else {
+                nz = nz / n_temporal_merge;
+            }
+        }
+        return nz;
+    }
+
+    uint32_t raw_n_tokens() const {
         if (pos == MTMD_POS_TYPE_HUNYUANVL) {
             // [BOI] [row0 tokens + newline] ... [row(ny-1) tokens + newline] [EOI]
             return (nx + 1) * ny + 2;
@@ -299,17 +314,14 @@ struct mtmd_image_tokens {
             }
             return n;
         }
-        uint32_t nz = batch_f32.entries.size();
-        if (n_temporal_merge > 1) {
-            // [QWEN_VIDEO] this logic is quite ugly, it's mostly to make qwen-vl temporal merge work, can be improved in the future
-            // TODO: simplify this by repeating the last frame until it fits the temporal merge
-            if (nz % n_temporal_merge != 0) {
-                nz = nz / n_temporal_merge + 1;
-            } else {
-                nz = nz / n_temporal_merge;
-            }
+        return nx * ny * nz_effective();
+    }
+
+    uint32_t n_tokens() const {
+        if (visionzip_n_tokens > 0) {
+            return visionzip_n_tokens;
         }
-        return nx * ny * nz;
+        return raw_n_tokens();
     }
     mtmd_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
@@ -338,15 +350,17 @@ struct mtmd_image_tokens {
     }
 
     mtmd_image_tokens clone() {
-        return mtmd_image_tokens{
-            nx,
-            ny,
-            pos,
-            image_idx,
-            n_temporal_merge,
-            batch_f32.clone(),
-            id
-        };
+        mtmd_image_tokens c;
+        c.nx                 = nx;
+        c.ny                 = ny;
+        c.pos                = pos;
+        c.image_idx          = image_idx;
+        c.n_temporal_merge   = n_temporal_merge;
+        c.visionzip_n_tokens = visionzip_n_tokens;
+        c.visionzip_rel_pos  = visionzip_rel_pos;
+        c.batch_f32          = batch_f32.clone();
+        c.id                 = id;
+        return c;
     }
 
     void serialize(mtmd_serialization & ser) const {
@@ -358,6 +372,15 @@ struct mtmd_image_tokens {
         ser.write(n_temporal_merge);
         ser.write(id);
         batch_f32.serialize(ser);
+        ser.write(visionzip_n_tokens);
+        const uint32_t n_rel = (uint32_t) visionzip_rel_pos.size();
+        ser.write(n_rel);
+        for (uint32_t i = 0; i < n_rel; ++i) {
+            ser.write(visionzip_rel_pos[i].t);
+            ser.write(visionzip_rel_pos[i].x);
+            ser.write(visionzip_rel_pos[i].y);
+            ser.write(visionzip_rel_pos[i].z);
+        }
     }
     void deserialize(mtmd_serialization & ser) {
         nx = ser.read<uint32_t>();
@@ -371,6 +394,19 @@ struct mtmd_image_tokens {
         n_temporal_merge = ser.read<uint32_t>();
         id = ser.read<std::string>();
         batch_f32.deserialize(ser);
+        visionzip_n_tokens = 0;
+        visionzip_rel_pos.clear();
+        if (ser.version >= 6) {
+            visionzip_n_tokens = ser.read<uint32_t>();
+            const uint32_t n_rel = ser.read<uint32_t>();
+            visionzip_rel_pos.resize(n_rel);
+            for (uint32_t i = 0; i < n_rel; ++i) {
+                visionzip_rel_pos[i].t = ser.read<uint32_t>();
+                visionzip_rel_pos[i].x = ser.read<uint32_t>();
+                visionzip_rel_pos[i].y = ser.read<uint32_t>();
+                visionzip_rel_pos[i].z = ser.read<uint32_t>();
+            }
+        }
     }
 };
 using mtmd_image_tokens_ptr = std::unique_ptr<mtmd_image_tokens>;
@@ -2245,6 +2281,17 @@ struct mtmd_tokenizer {
                 image_tokens->batch_f32 = std::move(batch_f32);
                 image_tokens->id = bitmaps[0]->id; // optional
 
+                if (ctx->visionzip_ratio > 0.0f && ctx->visionzip_ratio < 1.0f &&
+                    (image_tokens->pos == MTMD_POS_TYPE_NORMAL || image_tokens->pos == MTMD_POS_TYPE_MROPE)) {
+                    const uint32_t raw_tok = image_tokens->raw_n_tokens();
+                    if (raw_tok > 2) {
+                        const size_t target_tok = mtmd_visionzip_output_tokens(raw_tok, ctx->visionzip_ratio);
+                        if (target_tok > 0 && target_tok < raw_tok) {
+                            image_tokens->visionzip_n_tokens = (uint32_t) target_tok;
+                        }
+                    }
+                }
+
                 LOG_DBG("image_tokens->nx = %d\n", image_tokens->nx);
                 LOG_DBG("image_tokens->ny = %d\n", image_tokens->ny);
                 LOG_DBG("batch_f32 size = %d\n", (int)image_tokens->batch_f32.entries.size());
@@ -2659,8 +2706,9 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
-// Shared post-encode VisionZip gate used by both mtmd_encode_impl and mtmd_test_visionzip_e2e
-// so production and E2E bounds tests execute the exact same logic.
+// Shared post-encode VisionZip gate used by mtmd_encode_impl, mtmd_batch_encode_impl,
+// and mtmd_test_visionzip_e2e so production and E2E bounds tests execute the exact same logic.
+// Supports both 1D normal visual token streams and 2D/3D M-RoPE grids (Qwen2-VL/2.5-VL/3-VL/4-VL).
 static bool mtmd_apply_visionzip_post_encode(
     std::vector<float> & out_embd,
     size_t               n_tokens_in,
@@ -2668,16 +2716,23 @@ static bool mtmd_apply_visionzip_post_encode(
     float                ratio,
     bool                 use_mrope,
     mtmd_pos_type        pos_type,
+    uint32_t             nx,
+    uint32_t             ny,
+    uint32_t             nz,
+    std::vector<mtmd_decoder_pos> * out_rel_pos,
     size_t             & last_encoded_n_tokens,
     mtmd_visionzip_result & last_result,
     bool               & has_last_result) {
     last_encoded_n_tokens = n_tokens_in;
     has_last_result = false;
+    if (out_rel_pos) {
+        out_rel_pos->clear();
+    }
     if (!(ratio > 0.0f && ratio < 1.0f)) {
         return true;
     }
-    if (use_mrope || pos_type != MTMD_POS_TYPE_NORMAL) {
-        LOG_DBG("%s: skipping VisionZip because model uses M-RoPE or non-normal 2D positions\n", __func__);
+    if (pos_type != MTMD_POS_TYPE_NORMAL && pos_type != MTMD_POS_TYPE_MROPE) {
+        LOG_DBG("%s: skipping VisionZip for specialized pos_type=%d\n", __func__, (int) pos_type);
         return true;
     }
     if (n_tokens_in <= 2) {
@@ -2691,9 +2746,29 @@ static bool mtmd_apply_visionzip_post_encode(
     }
     std::vector<float> compressed(target_tok * n_embd);
     mtmd_visionzip_result info = {};
-    if (mtmd_visionzip_compress(out_embd.data(), n_tokens_in, n_embd,
-                                nullptr, vz, compressed.data(), nullptr, &info) != 0) {
-        return false;
+    if (use_mrope || pos_type == MTMD_POS_TYPE_MROPE) {
+        // Qwen-VL M-RoPE patch grids have no CLS token: use global-mean saliency
+        // and preserve 4 spatial boundary anchors while tracking exact 2D (t, y, x) coords.
+        vz.preserve_cls = false;
+        vz.n_spatial_anchors = (n_tokens_in >= 16 && target_tok >= 8) ? 4 : 0;
+        const uint32_t eff_nx = (nx > 0) ? nx : (uint32_t) n_tokens_in;
+        const uint32_t eff_ny = (ny > 0) ? ny : 1u;
+        const uint32_t eff_nz = (nz > 0) ? nz : 1u;
+        std::vector<mtmd_decoder_pos> rel_pos(target_tok);
+        if (mtmd_visionzip_compress_mrope(out_embd.data(), n_tokens_in, n_embd,
+                                          eff_nx, eff_ny, eff_nz,
+                                          nullptr, vz, compressed.data(),
+                                          nullptr, rel_pos.data(), &info) != 0) {
+            return false;
+        }
+        if (out_rel_pos) {
+            *out_rel_pos = std::move(rel_pos);
+        }
+    } else {
+        if (mtmd_visionzip_compress(out_embd.data(), n_tokens_in, n_embd,
+                                    nullptr, vz, compressed.data(), nullptr, &info) != 0) {
+            return false;
+        }
     }
     out_embd = std::move(compressed);
     last_encoded_n_tokens = info.n_tokens_out;
@@ -2710,10 +2785,11 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
     }
 
     int n_embd_out = ctx->n_embd_out();
-    auto n_tokens_out = image_tokens->n_tokens();
-    out_embd.resize((size_t)n_embd_out * n_tokens_out);
+    const size_t n_tokens_raw = image_tokens->raw_n_tokens();
+    out_embd.resize((size_t)n_embd_out * n_tokens_raw);
     ctx->last_encoded_n_tokens = 0;
     ctx->has_last_visionzip_result = false;
+    image_tokens->visionzip_rel_pos.clear();
 
     if (image_tokens->is_placeholder()) {
         LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
@@ -2735,7 +2811,7 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
             offset += embd.size();
         }
         GGML_ASSERT(offset == out_embd.size());
-        ctx->last_encoded_n_tokens = n_tokens_out;
+        ctx->last_encoded_n_tokens = n_tokens_raw;
         return 0;
     }
 
@@ -2744,16 +2820,24 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
         out_embd);
 
     if (ok) {
-        ctx->last_encoded_n_tokens = n_tokens_out;
+        ctx->last_encoded_n_tokens = n_tokens_raw;
     }
 
     // Apply training-free VisionZip compression before visual embeddings enter LLM prefill.
-    // Skip cleanly for M-RoPE or non-normal 2D/canvas positional grids so nx*ny positions stay valid,
-    // and only run when the caller supports dynamic output token counts (`allow_visionzip`).
+    // Supports both 1D normal and 2D M-RoPE (Qwen-VL) grids, storing exact relative (t,y,x)
+    // coordinates on image_tokens->visionzip_rel_pos for downstream M-RoPE decoding.
     if (ok && allow_visionzip) {
+        float eff_ratio = ctx->visionzip_ratio;
+        if (!(eff_ratio > 0.0f && eff_ratio < 1.0f) &&
+            image_tokens->visionzip_n_tokens > 0 &&
+            image_tokens->visionzip_n_tokens < n_tokens_raw) {
+            eff_ratio = (float) image_tokens->visionzip_n_tokens / (float) n_tokens_raw;
+        }
         mtmd_apply_visionzip_post_encode(
-            out_embd, n_tokens_out, (size_t) n_embd_out,
-            ctx->visionzip_ratio, mtmd_decode_use_mrope(ctx), image_tokens->pos,
+            out_embd, n_tokens_raw, (size_t) n_embd_out,
+            eff_ratio, mtmd_decode_use_mrope(ctx), image_tokens->pos,
+            image_tokens->nx, image_tokens->ny, image_tokens->nz_effective(),
+            &image_tokens->visionzip_rel_pos,
             ctx->last_encoded_n_tokens, ctx->last_visionzip_result, ctx->has_last_visionzip_result);
     }
 
@@ -4982,6 +5066,10 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     // represent the whole batch as one single chunk
     mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
     if (batch_chunk->tokens_image) {
+        // Clear any per-chunk compressed count on the temporary merged ViT batch
+        // so the vision encoder computes all raw patch embeddings in one pass.
+        batch_chunk->tokens_image->visionzip_n_tokens = 0;
+        batch_chunk->tokens_image->visionzip_rel_pos.clear();
         auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
         // copy all entries from other chunks into the first chunk's batch_f32
         // note: skip first entry because it's already in batch_chunk
@@ -5012,15 +5100,79 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 
     LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
             __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
-    // Batch consumers (including server-context.cpp) index output_embd by
-    // mtmd_input_chunk_get_n_tokens(chunk); disable VisionZip shrinking on the
-    // batched path so offsets remain strictly in-bounds.
+
+    bool any_visionzip = false;
+    if (batch_chunk->tokens_image) {
+        for (const auto * c : batch->entries) {
+            if (c->tokens_image && c->tokens_image->visionzip_n_tokens > 0 &&
+                c->tokens_image->visionzip_n_tokens < c->tokens_image->raw_n_tokens()) {
+                any_visionzip = true;
+                break;
+            }
+        }
+    }
+
+    if (!any_visionzip) {
+        return mtmd_encode_chunk_impl(
+            batch->ctx,
+            batch_chunk.get(),
+            batch->output_embd,
+            /*allow_visionzip=*/ false);
+    }
+
+    std::vector<float> raw_embd;
     int32_t res = mtmd_encode_chunk_impl(
         batch->ctx,
         batch_chunk.get(),
-        batch->output_embd,
+        raw_embd,
         /*allow_visionzip=*/ false);
-    return res;
+    if (res != 0) {
+        return res;
+    }
+
+    // Compress each image chunk in the batch according to its tokenized VisionZip
+    // budget and populate per-chunk 2D M-RoPE coordinates so mtmd_batch_get_output_embd()
+    // and mtmd_image_tokens_get_decoder_pos() stay 100% consistent with server-context.
+    const size_t n_embd = (size_t) batch->ctx->n_embd_out();
+    batch->output_embd.clear();
+    size_t total_out_tok = 0;
+    for (const auto * c : batch->entries) {
+        total_out_tok += mtmd_input_chunk_get_n_tokens(c);
+    }
+    batch->output_embd.reserve(total_out_tok * n_embd);
+
+    size_t raw_off = 0;
+    const bool use_mrope = mtmd_decode_use_mrope(batch->ctx);
+    for (const auto * c : batch->entries) {
+        const auto * img = c->tokens_image.get();
+        const size_t raw_tok = img->raw_n_tokens();
+        GGML_ASSERT(raw_off + raw_tok * n_embd <= raw_embd.size());
+
+        std::vector<float> slice(raw_embd.begin() + (ptrdiff_t) raw_off,
+                                 raw_embd.begin() + (ptrdiff_t) (raw_off + raw_tok * n_embd));
+        raw_off += raw_tok * n_embd;
+
+        if (img->visionzip_n_tokens > 0 && img->visionzip_n_tokens < raw_tok) {
+            float ratio = batch->ctx->visionzip_ratio;
+            if (!(ratio > 0.0f && ratio < 1.0f)) {
+                ratio = (float) img->visionzip_n_tokens / (float) raw_tok;
+            }
+            size_t out_tok = 0;
+            if (!mtmd_apply_visionzip_post_encode(
+                    slice, raw_tok, n_embd, ratio, use_mrope, img->pos,
+                    img->nx, img->ny, img->nz_effective(),
+                    &img->visionzip_rel_pos,
+                    out_tok, batch->ctx->last_visionzip_result, batch->ctx->has_last_visionzip_result)) {
+                return 1;
+            }
+            GGML_ASSERT(out_tok == img->n_tokens());
+        } else {
+            img->visionzip_rel_pos.clear();
+        }
+        batch->output_embd.insert(batch->output_embd.end(), slice.begin(), slice.end());
+    }
+    batch->ctx->last_encoded_n_tokens = total_out_tok;
+    return 0;
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
@@ -5652,10 +5804,18 @@ mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * ima
     switch (image_tokens->pos) {
         case MTMD_POS_TYPE_MROPE:
             {
-                pos.t = pos_0;
-                pos.x = pos_0 + (i % image_tokens->nx);
-                pos.y = pos_0 + (i / image_tokens->nx);
-                pos.z = 0; // unused for now
+                if (!image_tokens->visionzip_rel_pos.empty() && i < image_tokens->visionzip_rel_pos.size()) {
+                    const mtmd_decoder_pos & rel = image_tokens->visionzip_rel_pos[i];
+                    pos.t = pos_0 + rel.t;
+                    pos.x = pos_0 + rel.x;
+                    pos.y = pos_0 + rel.y;
+                    pos.z = rel.z;
+                } else {
+                    pos.t = pos_0;
+                    pos.x = pos_0 + (i % image_tokens->nx);
+                    pos.y = pos_0 + (i / image_tokens->nx);
+                    pos.z = 0; // unused for now
+                }
             } break;
         case MTMD_POS_TYPE_NORMAL:
             {
@@ -7552,19 +7712,44 @@ size_t mtmd_visionzip_output_tokens(size_t n_tokens_in, float ratio) {
     return std::max<size_t>(1, std::min<size_t>(n_tokens_in, k));
 }
 
-int32_t mtmd_visionzip_compress(
+static int32_t mtmd_visionzip_compress_impl(
     const float * embd_in,
     size_t        n_tokens,
     size_t        n_embd,
+    uint32_t      nx,
+    uint32_t      ny,
+    uint32_t      nz,
     const float * attn_scores,
     struct mtmd_visionzip_params params,
     float       * embd_out,
     int32_t     * out_indices,
+    struct mtmd_decoder_pos * out_rel_pos,
     struct mtmd_visionzip_result * out_info) {
 
     if (!embd_in || !embd_out || n_tokens == 0 || n_embd == 0) {
         return -1;
     }
+
+    const uint32_t eff_nx = (nx > 0) ? nx : (uint32_t) n_tokens;
+    const uint32_t eff_ny = (ny > 0) ? ny : 1u;
+    const uint32_t eff_nz = (nz > 0) ? nz : 1u;
+    const uint32_t frame_sz = std::max<uint32_t>(1u, eff_nx * eff_ny);
+
+    auto idx_to_rel_pos = [&](size_t idx) -> mtmd_decoder_pos {
+        mtmd_decoder_pos p = {};
+        if (eff_nz > 1u) {
+            p.t = (uint32_t) (idx / frame_sz);
+            const size_t rem = idx % frame_sz;
+            p.y = (uint32_t) (rem / eff_nx);
+            p.x = (uint32_t) (rem % eff_nx);
+        } else {
+            p.t = 0u;
+            p.y = (uint32_t) (idx / eff_nx);
+            p.x = (uint32_t) (idx % eff_nx);
+        }
+        p.z = 0u;
+        return p;
+    };
 
     const size_t n_out = mtmd_visionzip_output_tokens(n_tokens, params.ratio);
 
@@ -7574,6 +7759,11 @@ int32_t mtmd_visionzip_compress(
         if (out_indices) {
             for (size_t i = 0; i < n_tokens; ++i) {
                 out_indices[i] = (int32_t) i;
+            }
+        }
+        if (out_rel_pos) {
+            for (size_t i = 0; i < n_tokens; ++i) {
+                out_rel_pos[i] = idx_to_rel_pos(i);
             }
         }
         if (out_info) {
@@ -7692,12 +7882,15 @@ int32_t mtmd_visionzip_compress(
     // Sort anchor + dominant tokens by original spatial index (CLS stays at slot 0)
     std::sort(kept_indices.begin(), kept_indices.end());
 
-    // Emit preserved anchor + dominant tokens verbatim
+    // Emit preserved anchor + dominant tokens verbatim with exact (t, y, x) M-RoPE coords
     for (size_t out_i = 0; out_i < kept_indices.size(); ++out_i) {
         const size_t src_i = kept_indices[out_i];
         std::memcpy(embd_out + out_i * n_embd, embd_in + src_i * n_embd, n_embd * sizeof(float));
         if (out_indices) {
             out_indices[out_i] = (int32_t) src_i;
+        }
+        if (out_rel_pos) {
+            out_rel_pos[out_i] = idx_to_rel_pos(src_i);
         }
     }
 
@@ -7732,12 +7925,22 @@ int32_t mtmd_visionzip_compress(
 
         std::vector<std::vector<double>> accum(actual_ctx, std::vector<double>(n_embd, 0.0));
         std::vector<double> weight_sum(actual_ctx, 0.0);
+        std::vector<double> acc_t(actual_ctx, 0.0);
+        std::vector<double> acc_y(actual_ctx, 0.0);
+        std::vector<double> acc_x(actual_ctx, 0.0);
 
         // Seed each cluster with its center token (weight 1.0)
         for (size_t c = 0; c < actual_ctx; ++c) {
-            const float * crow = embd_in + pruned[centers[c]] * n_embd;
+            const size_t src_i = pruned[centers[c]];
+            const float * crow = embd_in + src_i * n_embd;
             for (size_t d = 0; d < n_embd; ++d) {
                 accum[c][d] = (double) crow[d];
+            }
+            if (out_rel_pos) {
+                const mtmd_decoder_pos p = idx_to_rel_pos(src_i);
+                acc_t[c] = (double) p.t;
+                acc_y[c] = (double) p.y;
+                acc_x[c] = (double) p.x;
             }
             weight_sum[c] = 1.0;
         }
@@ -7747,7 +7950,8 @@ int32_t mtmd_visionzip_compress(
             if (is_center[pi]) {
                 continue;
             }
-            const float * urow = embd_in + pruned[pi] * n_embd;
+            const size_t src_i = pruned[pi];
+            const float * urow = embd_in + src_i * n_embd;
             const float unorm = norms[pi];
 
             size_t best_c = 0;
@@ -7775,6 +7979,12 @@ int32_t mtmd_visionzip_compress(
             for (size_t d = 0; d < n_embd; ++d) {
                 accum[best_c][d] += w * (double) urow[d];
             }
+            if (out_rel_pos) {
+                const mtmd_decoder_pos p = idx_to_rel_pos(src_i);
+                acc_t[best_c] += w * (double) p.t;
+                acc_y[best_c] += w * (double) p.y;
+                acc_x[best_c] += w * (double) p.x;
+            }
             weight_sum[best_c] += w;
         }
 
@@ -7787,6 +7997,17 @@ int32_t mtmd_visionzip_compress(
             }
             if (out_indices) {
                 out_indices[base_out + c] = -1; // merged contextual summary token
+            }
+            if (out_rel_pos) {
+                const long long max_t = (long long) std::max<uint32_t>(1u, eff_nz) - 1;
+                const long long max_y = (long long) std::max<uint32_t>(1u, eff_ny) - 1;
+                const long long max_x = (long long) std::max<uint32_t>(1u, eff_nx) - 1;
+                mtmd_decoder_pos cp = {};
+                cp.t = (uint32_t) std::clamp<long long>(std::llround(acc_t[c] * inv_w), 0, max_t);
+                cp.y = (uint32_t) std::clamp<long long>(std::llround(acc_y[c] * inv_w), 0, max_y);
+                cp.x = (uint32_t) std::clamp<long long>(std::llround(acc_x[c] * inv_w), 0, max_x);
+                cp.z = 0u;
+                out_rel_pos[base_out + c] = cp;
             }
         }
     }
@@ -7801,6 +8022,41 @@ int32_t mtmd_visionzip_compress(
         out_info->compression_ratio = (total_out > 0) ? ((float) n_tokens / (float) total_out) : 1.0f;
     }
     return 0;
+}
+
+int32_t mtmd_visionzip_compress(
+    const float * embd_in,
+    size_t        n_tokens,
+    size_t        n_embd,
+    const float * attn_scores,
+    struct mtmd_visionzip_params params,
+    float       * embd_out,
+    int32_t     * out_indices,
+    struct mtmd_visionzip_result * out_info) {
+    return mtmd_visionzip_compress_impl(
+        embd_in, n_tokens, n_embd, (uint32_t) n_tokens, 1u, 1u,
+        attn_scores, params, embd_out, out_indices, nullptr, out_info);
+}
+
+int32_t mtmd_visionzip_compress_mrope(
+    const float * embd_in,
+    size_t        n_tokens,
+    size_t        n_embd,
+    uint32_t      nx,
+    uint32_t      ny,
+    uint32_t      nz,
+    const float * attn_scores,
+    struct mtmd_visionzip_params params,
+    float       * embd_out,
+    int32_t     * out_indices,
+    struct mtmd_decoder_pos * out_rel_pos,
+    struct mtmd_visionzip_result * out_info) {
+    if (nx == 0 || ny == 0 || nz == 0 || (size_t) nx * (size_t) ny * (size_t) nz != n_tokens) {
+        return -1;
+    }
+    return mtmd_visionzip_compress_impl(
+        embd_in, n_tokens, n_embd, nx, ny, nz,
+        attn_scores, params, embd_out, out_indices, out_rel_pos, out_info);
 }
 
 void mtmd_context_set_visionzip_ratio(mtmd_context * ctx, float ratio) {
@@ -7845,18 +8101,34 @@ bool mtmd_test_visionzip_e2e(
         out_embd[i] = std::sin((float) i * 0.031f);
     }
 
+    uint32_t nx = (uint32_t) n_tokens_in;
+    uint32_t ny = 1u;
+    if (use_mrope) {
+        const uint32_t side = (uint32_t) std::sqrt((double) n_tokens_in);
+        if (side > 0 && (size_t) side * (size_t) side == n_tokens_in) {
+            nx = side;
+            ny = side;
+        }
+    }
+
     size_t reported_tokens = 0;
     mtmd_visionzip_result info = {};
     bool has_info = false;
+    std::vector<mtmd_decoder_pos> rel_pos;
     if (!mtmd_apply_visionzip_post_encode(
             out_embd, n_tokens_in, n_embd,
-            ratio, use_mrope, MTMD_POS_TYPE_NORMAL,
+            ratio, use_mrope,
+            use_mrope ? MTMD_POS_TYPE_MROPE : MTMD_POS_TYPE_NORMAL,
+            nx, ny, 1u, &rel_pos,
             reported_tokens, info, has_info)) {
         return false;
     }
 
     // Read every float within reported_tokens * n_embd to verify zero out-of-bounds access
     if (reported_tokens * n_embd != out_embd.size()) {
+        return false;
+    }
+    if (use_mrope && has_info && rel_pos.size() != reported_tokens) {
         return false;
     }
     volatile float sink = 0.0f;
@@ -7867,6 +8139,75 @@ bool mtmd_test_visionzip_e2e(
     }
     (void) sink;
 
+    if (out_reported_tokens) { *out_reported_tokens = reported_tokens; }
+    if (out_buffer_floats)   { *out_buffer_floats   = out_embd.size(); }
+    return true;
+}
+
+bool mtmd_test_visionzip_mrope_e2e(
+    uint32_t nx,
+    uint32_t ny,
+    size_t   n_embd,
+    float    ratio,
+    size_t * out_reported_tokens,
+    size_t * out_buffer_floats,
+    struct mtmd_decoder_pos * out_rel_pos,
+    size_t   out_rel_pos_cap) {
+    if (nx == 0 || ny == 0 || n_embd == 0) {
+        return false;
+    }
+    const size_t n_tokens_in = (size_t) nx * (size_t) ny;
+    std::vector<float> out_embd(n_tokens_in * n_embd);
+    for (size_t i = 0; i < out_embd.size(); ++i) {
+        out_embd[i] = std::sin((float) i * 0.017f) + 0.3f * std::cos((float) (i % n_embd) * 0.13f);
+    }
+
+    size_t reported_tokens = 0;
+    mtmd_visionzip_result info = {};
+    bool has_info = false;
+    std::vector<mtmd_decoder_pos> rel_pos;
+    if (!mtmd_apply_visionzip_post_encode(
+            out_embd, n_tokens_in, n_embd,
+            ratio, /*use_mrope=*/ true, MTMD_POS_TYPE_MROPE,
+            nx, ny, 1u, &rel_pos,
+            reported_tokens, info, has_info)) {
+        return false;
+    }
+    if (reported_tokens * n_embd != out_embd.size()) {
+        return false;
+    }
+    if (has_info && rel_pos.size() != reported_tokens) {
+        return false;
+    }
+
+    // Exercise mtmd_image_tokens_get_decoder_pos with VisionZip M-RoPE state attached
+    mtmd_image_tokens img;
+    img.nx = nx;
+    img.ny = ny;
+    img.pos = MTMD_POS_TYPE_MROPE;
+    img.visionzip_n_tokens = (uint32_t) reported_tokens;
+    img.visionzip_rel_pos  = rel_pos;
+
+    const llama_pos base_pos = 100;
+    for (size_t i = 0; i < reported_tokens; ++i) {
+        const mtmd_decoder_pos abs_p = mtmd_image_tokens_get_decoder_pos(&img, base_pos, i);
+        if (abs_p.t != (uint32_t) base_pos + rel_pos[i].t ||
+            abs_p.x != (uint32_t) base_pos + rel_pos[i].x ||
+            abs_p.y != (uint32_t) base_pos + rel_pos[i].y) {
+            return false;
+        }
+    }
+    // M-RoPE spatial span must remain max(nx, ny) so text tokens after the image never collide
+    if (mtmd_image_tokens_get_n_pos(&img) != (llama_pos) std::max(nx, ny)) {
+        return false;
+    }
+
+    if (out_rel_pos && out_rel_pos_cap > 0) {
+        const size_t n_copy = std::min(out_rel_pos_cap, rel_pos.size());
+        for (size_t i = 0; i < n_copy; ++i) {
+            out_rel_pos[i] = rel_pos[i];
+        }
+    }
     if (out_reported_tokens) { *out_reported_tokens = reported_tokens; }
     if (out_buffer_floats)   { *out_buffer_floats   = out_embd.size(); }
     return true;

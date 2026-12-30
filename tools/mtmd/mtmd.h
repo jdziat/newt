@@ -731,14 +731,33 @@ MTMD_API int32_t mtmd_visionzip_compress(
     int32_t     * out_indices,
     struct mtmd_visionzip_result * out_info);
 
+// 2D/3D M-RoPE-aware VisionZip compression (e.g. Qwen2-VL / Qwen2.5-VL / Qwen3-VL / Qwen4-VL).
+// Preserves exact relative (t, x, y, z) coordinates for kept anchor/dominant tokens and
+// computes cosine-weight centroid (t, avg_x, avg_y, 0) coordinates for merged contextual tokens.
+// `out_rel_pos` is optional [n_tokens_out] receiving relative M-RoPE coordinates.
+MTMD_API int32_t mtmd_visionzip_compress_mrope(
+    const float * embd_in,
+    size_t        n_tokens,
+    size_t        n_embd,
+    uint32_t      nx,
+    uint32_t      ny,
+    uint32_t      nz,
+    const float * attn_scores,
+    struct mtmd_visionzip_params params,
+    float       * embd_out,
+    int32_t     * out_indices,
+    struct mtmd_decoder_pos * out_rel_pos,
+    struct mtmd_visionzip_result * out_info);
+
 MTMD_API void  mtmd_context_set_visionzip_ratio(mtmd_context * ctx, float ratio);
 MTMD_API float mtmd_context_get_visionzip_ratio(const mtmd_context * ctx);
 MTMD_API bool  mtmd_context_get_last_visionzip_result(const mtmd_context * ctx,
                                                       struct mtmd_visionzip_result * out_info);
 
 // Synthetic E2E bounds-safety verification helper for test-visionzip:
-// exercises the exact post-encode VisionZip gate + M-RoPE skip + mtmd_get_output_n_tokens()
-// + mtmd_get_output_embd() bounds contract without requiring an external mmproj file.
+// exercises the exact post-encode VisionZip gate (1D normal & 2D M-RoPE) +
+// mtmd_get_output_n_tokens() + mtmd_get_output_embd() bounds contract without
+// requiring an external mmproj file.
 MTMD_API bool mtmd_test_visionzip_e2e(
     size_t   n_tokens_in,
     size_t   n_embd,
@@ -746,6 +765,19 @@ MTMD_API bool mtmd_test_visionzip_e2e(
     bool     use_mrope,
     size_t * out_reported_tokens,
     size_t * out_buffer_floats);
+
+// Synthetic E2E 2D M-RoPE VisionZip verification helper for test-visionzip:
+// runs post-encode M-RoPE VisionZip on an (nx x ny) grid, verifies exact (t, y, x)
+// coordinate preservation on kept tokens and valid in-grid centroids on merged tokens.
+MTMD_API bool mtmd_test_visionzip_mrope_e2e(
+    uint32_t nx,
+    uint32_t ny,
+    size_t   n_embd,
+    float    ratio,
+    size_t * out_reported_tokens,
+    size_t * out_buffer_floats,
+    struct mtmd_decoder_pos * out_rel_pos,
+    size_t   out_rel_pos_cap);
 
 #ifdef __cplusplus
 } // extern "C"
