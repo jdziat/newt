@@ -103,6 +103,7 @@ set(LLAMA_CORE_SOURCES
     llama-tp-train.cpp
     llama-tp-cmd.cpp
     llama-npu-coop.cpp
+    llama-rlvr-sdpo.cpp
 )
 
 add_library(llama
@@ -123,6 +124,7 @@ add_library(llama
             ../include/llama-tp-overlap.h
             ../include/llama-sinkstate.h
             ../include/llama-pearl-spec.h
+            ../include/llama-rlvr-sdpo.h
             ${LLAMA_CORE_SOURCES}
             unicode.h
             ${LLAMA_MODELS_SOURCES}
