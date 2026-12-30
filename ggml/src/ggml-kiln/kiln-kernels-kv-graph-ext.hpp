@@ -726,6 +726,7 @@ inline std::string get_kv_graph_ext_kernels_asm() {
   s_mov_b32     s73, s72
   s_branch      .Ld256_bit_ptrs
 .Ld256_bit_kvr:
+  s_waitcnt_depctr depctr_va_sdst(0)
   s_lshl_b32    s47, s72, 2
   s_lshr_b32    s49, s72, 30
   s_add_u32     s48, s6, s47
@@ -1724,13 +1725,15 @@ inline std::string get_kv_graph_ext_kernels_asm() {
   s_mul_hi_u32  s48, s4, s49
   s_add_u32     s18, s18, s47
   s_addc_u32    s19, s19, s48
+  s_mov_b32     s46, s18
+  s_mov_b32     s47, s19
   v_cmp_eq_u32_e32 vcc_lo, 0, v1
   s_waitcnt_depctr depctr_va_sdst(0)
   s_and_saveexec_b32 s48, vcc_lo
   v_mov_b32_e32 v4, 0
   v_mov_b32_e32 v6, s56
   v_mov_b32_e32 v7, s57
-  global_store_b64 v4, v[6:7], s[18:19]
+  global_store_b64 v4, v[6:7], s[46:47]
   s_mov_b32     exec_lo, s48
   s_add_u32     s18, s18, 16
   s_addc_u32    s19, s19, 0
@@ -1762,6 +1765,7 @@ inline std::string get_kv_graph_ext_kernels_asm() {
   v_mov_b32_e32 v9, s57
   v_fma_f32     v9, v9, v16, v8
   v_readfirstlane_b32 s57, v9
+  s_waitcnt_depctr depctr_va_sdst(0)
   s_branch      .Ld256_sink_dn
 .Ld256_sink_only:
   s_mov_b32     s57, 0x3f800000

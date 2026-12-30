@@ -977,52 +977,54 @@ static int test_gpu_sparse_attention_graph_no_custom3_and_parity() {
         }
     }
 
-    // 4. Verify structural-anchor dense preservation (steps 0..1 stay 100% dense,
-    //    middle/refinement steps >= 2 use sparse top-K) AND small-sequence (S <= 256)
-    //    dense bypass in ltx2_build_gated_attention_qk!
+    // 4. Verify high-noise structural-anchor dense preservation (sigma >= 0.95 -> steps 0..4
+    //    stay 100% dense on 8-step LinearQuadratic, steps 5..7 use sparse top-K default 0.65)
+    //    AND short-sequence (S < 512) dense bypass in ltx2_build_gated_attention_qk!
     {
         struct ltx2_scheduler_config sc = {};
         sc.sampler = LTX2_SIGMA_LINEAR_QUADRATIC;
         float sig8[9] = {};
         CHECK(ltx2_sigma_schedule(&sc, 8, sig8, 9) == 9, "8-step LQ sigmas");
-        CHECK(ltx2_sparse_attn_topk_for_sigma(sig8[0], LTX2_SIGMA_LINEAR_QUADRATIC, 0.50f) >= 0.999f,
-              "step 0 (sigma=1.0) must preserve 100% dense attention");
-        CHECK(ltx2_sparse_attn_topk_for_sigma(sig8[1], LTX2_SIGMA_LINEAR_QUADRATIC, 0.50f) >= 0.999f,
-              "step 1 (sigma=0.99375) must preserve 100% dense attention");
-        for (int s = 2; s < 8; ++s) {
-            const float r = ltx2_sparse_attn_topk_for_sigma(sig8[s], LTX2_SIGMA_LINEAR_QUADRATIC, 0.50f);
-            CHECK(std::fabs(r - 0.50f) < 1e-6f, "steps 2..7 must apply sparse top-K ratio");
+        for (int s = 0; s <= 4; ++s) {
+            CHECK(ltx2_sparse_attn_topk_for_sigma(sig8[s], LTX2_SIGMA_LINEAR_QUADRATIC, 0.65f) >= 0.999f,
+                  "high-noise steps 0..4 (sigma >= 0.95) must preserve 100% dense attention");
         }
-        CHECK(ltx2_sparse_attn_topk_for_sigma(1.000f, LTX2_SIGMA_UNIFORM, 0.50f) >= 0.999f,
+        for (int s = 5; s < 8; ++s) {
+            const float r = ltx2_sparse_attn_topk_for_sigma(sig8[s], LTX2_SIGMA_LINEAR_QUADRATIC, 0.65f);
+            CHECK(std::fabs(r - 0.65f) < 1e-6f, "refinement steps 5..7 (sigma < 0.95) must apply sparse top-K ratio");
+        }
+        CHECK(ltx2_sparse_attn_topk_for_sigma(1.000f, LTX2_SIGMA_UNIFORM, 0.65f) >= 0.999f,
               "uniform step 0 must preserve 100% dense attention");
-        CHECK(ltx2_sparse_attn_topk_for_sigma(0.875f, LTX2_SIGMA_UNIFORM, 0.50f) >= 0.999f,
+        CHECK(ltx2_sparse_attn_topk_for_sigma(0.875f, LTX2_SIGMA_UNIFORM, 0.65f) >= 0.999f,
               "uniform step 1 must preserve 100% dense attention");
-        CHECK(std::fabs(ltx2_sparse_attn_topk_for_sigma(0.750f, LTX2_SIGMA_UNIFORM, 0.50f) - 0.50f) < 1e-6f,
+        CHECK(std::fabs(ltx2_sparse_attn_topk_for_sigma(0.750f, LTX2_SIGMA_UNIFORM, 0.65f) - 0.65f) < 1e-6f,
               "uniform step 2 must apply sparse top-K ratio");
 
-        // Verify small S <= 256 bypasses TOP_K compaction even when LLAMA_LTX2_SPARSE_ATTN=1
+        // Verify short S < 512 bypasses TOP_K compaction even when LLAMA_LTX2_SPARSE_ATTN=1
         setenv("LLAMA_LTX2_SPARSE_ATTN", "1", 1);
-        struct ggml_init_params sgp = { 16 * 1024 * 1024, nullptr, /*no_alloc=*/ true };
-        struct ggml_context * sctx = ggml_init(sgp);
-        CHECK(sctx != nullptr, "small-seq bypass ctx");
-        struct ltx2_attn_weights aw = {};
-        const int64_t sm_dim = 128, sm_seq = 128;
-        aw.to_q   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
-        aw.to_k   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
-        aw.to_v   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
-        aw.to_out = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
-        struct ggml_tensor * sm_x = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_seq);
-        struct ggml_tensor * sm_y = ltx2_build_gated_attention_qk(
-            sctx, sm_x, sm_x, &aw, /*n_heads=*/ 2, /*head_dim=*/ 64, 1e-6f, true, nullptr, nullptr);
-        CHECK(sm_y != nullptr, "small-seq attention graph");
-        struct ggml_cgraph * sm_gf = ggml_new_graph_custom(sctx, 512, false);
-        ggml_build_forward_expand(sm_gf, sm_y);
-        int sm_topk = 0;
-        for (int i = 0; i < ggml_graph_n_nodes(sm_gf); ++i) {
-            if (ggml_graph_node(sm_gf, i)->op == GGML_OP_TOP_K) { sm_topk++; }
+        for (int64_t sm_seq : { (int64_t) 128, (int64_t) 384 }) {
+            struct ggml_init_params sgp = { 16 * 1024 * 1024, nullptr, /*no_alloc=*/ true };
+            struct ggml_context * sctx = ggml_init(sgp);
+            CHECK(sctx != nullptr, "small-seq bypass ctx");
+            struct ltx2_attn_weights aw = {};
+            const int64_t sm_dim = 128;
+            aw.to_q   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
+            aw.to_k   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
+            aw.to_v   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
+            aw.to_out = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
+            struct ggml_tensor * sm_x = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_seq);
+            struct ggml_tensor * sm_y = ltx2_build_gated_attention_qk(
+                sctx, sm_x, sm_x, &aw, /*n_heads=*/ 2, /*head_dim=*/ 64, 1e-6f, true, nullptr, nullptr);
+            CHECK(sm_y != nullptr, "small-seq attention graph");
+            struct ggml_cgraph * sm_gf = ggml_new_graph_custom(sctx, 512, false);
+            ggml_build_forward_expand(sm_gf, sm_y);
+            int sm_topk = 0;
+            for (int i = 0; i < ggml_graph_n_nodes(sm_gf); ++i) {
+                if (ggml_graph_node(sm_gf, i)->op == GGML_OP_TOP_K) { sm_topk++; }
+            }
+            CHECK(sm_topk == 0, "S < 512 must skip sparse TOP_K compaction and run dense FLASH_ATTN_EXT");
+            ggml_free(sctx);
         }
-        CHECK(sm_topk == 0, "S <= 256 must skip sparse TOP_K compaction and run dense FLASH_ATTN_EXT");
-        ggml_free(sctx);
         unsetenv("LLAMA_LTX2_SPARSE_ATTN");
     }
 
