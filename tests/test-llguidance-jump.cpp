@@ -1,11 +1,19 @@
 #include "sampling.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
+
+extern bool     common_llg_last_init_cache_hit();
+extern uint64_t common_llg_cache_hits();
+extern uint64_t common_llg_cache_misses();
+extern void     common_llg_cache_clear();
+extern bool     common_llg_can_compile(const llama_vocab * vocab, const char * grammar_kind,
+                                       const char * grammar_data, bool * out_cache_hit);
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -487,11 +495,250 @@ static void test_common_sampler_gbnf_rollback_ring_and_gating() {
     llama_model_free(model);
 }
 
+// 5. Strict nested JSON Schema with `"type": "array"` (exact fleet_status benchmark schema):
+//    verify Jump-Forward cuts decode steps by >= 35% (>= 1.5x speedup), handles optional whitespace,
+//    and preserves 100% schema validity across speculative array rollback!
+static void test_array_schema_jump_forward_speedup_and_rollback() {
+    std::printf("--- [5] Strict JSON schema with array: >= 35%% decode-step reduction, whitespace & array rollback ---\n");
+
+    const std::filesystem::path vocab_path =
+            std::filesystem::path(__FILE__).parent_path().parent_path() / "models" / "ggml-vocab-llama-bpe.gguf";
+    CHECK(std::filesystem::exists(vocab_path), "ggml-vocab-llama-bpe.gguf exists");
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(vocab_path.string().c_str(), mparams);
+    CHECK(model != nullptr, "vocab-only model loaded for array schema test");
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    CHECK(vocab != nullptr, "vocab retrieved");
+
+    // Exact benchmark schema from scripts/bench_overhaul_7track.py (with nested array of objects!)
+    const std::string fleet_schema = R"({
+        "type": "object",
+        "properties": {
+            "service_name": {"type": "string"},
+            "version": {"type": "string"},
+            "healthy": {"type": "boolean"},
+            "nodes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "hostname": {"type": "string"},
+                        "gpu_cus": {"type": "integer"},
+                        "memory_gb": {"type": "integer"}
+                    },
+                    "required": ["hostname", "gpu_cus", "memory_gb"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["service_name", "version", "healthy", "nodes"],
+        "additionalProperties": false
+    })";
+
+    const std::string target_json =
+            R"({"service_name":"llama","version":"1.2.0","healthy":true,"nodes":[{"hostname":"node-001","gpu_cus":40,"memory_gb":128},{"hostname":"node-002","gpu_cus":40,"memory_gb":128},{"hostname":"node-003","gpu_cus":40,"memory_gb":128}]})";
+
+    common_llg_cache_clear();
+    const std::string llg_lark = "%llguidance {}\nstart: %json " + fleet_schema;
+    bool was_cached = true;
+    CHECK(common_llg_can_compile(vocab, "lark", llg_lark.c_str(), &was_cached),
+          "array JSON schema compiles via llguidance");
+    CHECK(!was_cached, "first compile is a cache miss");
+
+    llama_sampler * smpl = llama_sampler_init_llg(vocab, "lark", llg_lark.c_str());
+    CHECK(smpl != nullptr, "llg sampler initialized for array JSON schema");
+    CHECK(common_llg_last_init_cache_hit(), "subsequent init hits compiled grammar cache");
+
+    // Simulate decode loop with Jump-Forward: whenever FF tokens match the target stream prefix,
+    // they are batch-injected in 0 additional decode steps!
+    std::string emitted;
+    int32_t decode_steps = 0;
+    int32_t total_tokens = 0;
+    int32_t ff_tokens    = 0;
+    int32_t ff_jumps     = 0;
+
+    while (emitted.size() < target_json.size()) {
+        // First try Jump-Forward forced tokens
+        const auto ff = llama_sampler_llg_compute_ff_tokens(smpl, 64);
+        if (!ff.empty()) {
+            std::string ff_str;
+            for (llama_token t : ff) {
+                ff_str += common_token_to_piece(vocab, t, false);
+            }
+            CHECK(target_json.compare(emitted.size(), ff_str.size(), ff_str) == 0,
+                  "every Jump-Forward span matches exact canonical target JSON");
+            for (llama_token t : ff) {
+                llama_sampler_accept(smpl, t);
+            }
+            emitted      += ff_str;
+            total_tokens += static_cast<int32_t>(ff.size());
+            ff_tokens    += static_cast<int32_t>(ff.size());
+            ++ff_jumps;
+            continue;
+        }
+
+        // Non-deterministic value byte/token: simulate model emitting 1 next token
+        const std::string rem = target_json.substr(emitted.size());
+        const auto rem_toks   = common_tokenize(vocab, rem, false, false);
+        CHECK(!rem_toks.empty(), "remaining JSON tokenizes non-empty");
+
+        llama_token chosen = LLAMA_TOKEN_NULL;
+        // Prefer canonical next token if accepted by grammar, else single-char piece
+        llama_token_data td0 = { rem_toks[0], 0.0f, 0.0f };
+        llama_token_data_array arr0 = { &td0, 1, -1, false };
+        llama_sampler_apply(smpl, &arr0);
+        if (std::isfinite(td0.logit) && td0.logit > -1e20f) {
+            chosen = rem_toks[0];
+        } else {
+            const auto ch_toks = common_tokenize(vocab, rem.substr(0, 1), false, false);
+            CHECK(!ch_toks.empty(), "single-char fallback tokenizes");
+            chosen = ch_toks[0];
+            llama_token_data tdc = { chosen, 0.0f, 0.0f };
+            llama_token_data_array arrc = { &tdc, 1, -1, false };
+            llama_sampler_apply(smpl, &arrc);
+            CHECK(std::isfinite(tdc.logit) && tdc.logit > -1e20f, "next JSON token allowed by grammar");
+        }
+
+        llama_sampler_accept(smpl, chosen);
+        emitted += common_token_to_piece(vocab, chosen, false);
+        ++total_tokens;
+        ++decode_steps;
+    }
+
+    // Verify EOS is allowed at completion
+    llama_token eos = llama_vocab_eot(vocab);
+    if (eos == LLAMA_TOKEN_NULL) {
+        eos = llama_vocab_eos(vocab);
+    }
+    llama_token_data td_eos = { eos, 0.0f, 0.0f };
+    llama_token_data_array arr_eos = { &td_eos, 1, -1, false };
+    llama_sampler_apply(smpl, &arr_eos);
+    CHECK(std::isfinite(td_eos.logit) && td_eos.logit > -1e20f, "EOS allowed after valid array JSON completion");
+
+    const double step_reduction = 1.0 - (static_cast<double>(decode_steps) / static_cast<double>(total_tokens));
+    const double speedup        = static_cast<double>(total_tokens) / static_cast<double>(std::max(1, decode_steps));
+    std::printf("  Fleet JSON: %d total tokens, %d decode steps, %d FF tokens in %d jumps "
+                "(%.1f%% step reduction, %.2fx speedup)\n",
+                total_tokens, decode_steps, ff_tokens, ff_jumps, step_reduction * 100.0, speedup);
+
+    CHECK(emitted == target_json, "emitted JSON matches target bit-for-bit");
+    CHECK(step_reduction >= 0.35, "Jump-Forward cuts decode steps by >= 35% (>= 1.5x speedup) on array schema");
+    CHECK(speedup >= 1.5, "Jump-Forward achieves >= 1.5x decode speedup on strict array JSON schema");
+    CHECK(ff_jumps >= 8, "Jump-Forward fires repeatedly across root and array object keys");
+
+    // Verify speculative rollback across array element boundary (e.g. `,{"hostname":"` -> rollback -> `]}`)
+    llama_sampler * smpl_rb = llama_sampler_init_llg(vocab, "lark", llg_lark.c_str());
+    const std::string prefix_before_arr_choice =
+            R"({"service_name":"llama","version":"1.2.0","healthy":true,"nodes":[{"hostname":"node-001","gpu_cus":40,"memory_gb":128})";
+    const auto p_toks = common_tokenize(vocab, prefix_before_arr_choice, false, false);
+    for (llama_token t : p_toks) {
+        llama_sampler_accept(smpl_rb, t);
+    }
+    // Speculatively take `,{"hostname":"bad"` then roll back cleanly and close `]}`!
+    const auto wrong_cont = common_tokenize(vocab, R"(,{"hostname":"bad")", false, false);
+    CHECK(wrong_cont.size() >= 3, "array continuation tokenized");
+    for (llama_token t : wrong_cont) {
+        llama_sampler_accept(smpl_rb, t);
+    }
+    CHECK(llama_sampler_llg_rollback(smpl_rb, wrong_cont.size()), "rollback across array loop succeeded");
+    const auto close_toks = common_tokenize(vocab, "]}", false, false);
+    for (llama_token t : close_toks) {
+        llama_token_data td = { t, 0.0f, 0.0f };
+        llama_token_data_array arr = { &td, 1, -1, false };
+        llama_sampler_apply(smpl_rb, &arr);
+        CHECK(std::isfinite(td.logit) && td.logit > -1e20f, "closing `]}` valid immediately after array rollback");
+        llama_sampler_accept(smpl_rb, t);
+    }
+    llama_token_data td_eos2 = { eos, 0.0f, 0.0f };
+    llama_token_data_array arr_eos2 = { &td_eos2, 1, -1, false };
+    llama_sampler_apply(smpl_rb, &arr_eos2);
+    CHECK(std::isfinite(td_eos2.logit) && td_eos2.logit > -1e20f, "EOS valid after array rollback & close");
+
+    // Verify optional pretty-printed whitespace does NOT break PDA Jump-Forward
+    llama_sampler * smpl_ws = llama_sampler_init_llg(vocab, "lark", llg_lark.c_str());
+    const auto ws_toks = common_tokenize(vocab, "{\n  \"service_name\": \"llama\"", false, false);
+    for (llama_token t : ws_toks) {
+        llama_sampler_accept(smpl_ws, t);
+    }
+    const auto ff_after_ws = llama_sampler_llg_compute_ff_tokens(smpl_ws, 32);
+    std::string ff_ws_str;
+    for (llama_token t : ff_after_ws) {
+        ff_ws_str += common_token_to_piece(vocab, t, false);
+    }
+    CHECK(ff_ws_str == ",\"version\":\"", "optional JSON whitespace tolerated and Jump-Forward still fires");
+
+    llama_sampler_free(smpl_ws);
+    llama_sampler_free(smpl_rb);
+    llama_sampler_free(smpl);
+    llama_model_free(model);
+}
+
+// 6. Grammar LRU cache eliminates repeated compile + vocab-index cost (< 1 ms per cached request)
+static void test_grammar_lru_cache_speedup() {
+    std::printf("--- [6] Grammar LRU cache hit eliminates repeated compile cost (< 1 ms) ---\n");
+
+    const std::filesystem::path vocab_path =
+            std::filesystem::path(__FILE__).parent_path().parent_path() / "models" / "ggml-vocab-llama-bpe.gguf";
+    CHECK(std::filesystem::exists(vocab_path), "ggml-vocab-llama-bpe.gguf exists");
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(vocab_path.string().c_str(), mparams);
+    CHECK(model != nullptr, "vocab-only model loaded for cache test");
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    const std::string schema = R"({
+        "type": "object",
+        "properties": {
+            "id": {"type": "integer"},
+            "status": {"enum": ["ok", "degraded", "down"]},
+            "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "note": {"type": ["string", "null"]}
+        },
+        "required": ["id", "status", "tags", "note"],
+        "additionalProperties": false
+    })";
+
+    common_llg_cache_clear();
+    const auto t0 = std::chrono::steady_clock::now();
+    llama_sampler * s0 = llama_sampler_init_llg(vocab, "json_schema", schema.c_str());
+    const auto t1 = std::chrono::steady_clock::now();
+    const double cold_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    CHECK(s0 != nullptr, "cold llg init succeeded");
+    CHECK(!common_llg_last_init_cache_hit(), "cold init recorded cache miss");
+    CHECK(common_llg_cache_misses() == 1, "cache_misses == 1 after cold init");
+    llama_sampler_free(s0);
+
+    constexpr int kWarmIters = 20;
+    const auto tw0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kWarmIters; ++i) {
+        llama_sampler * sw = llama_sampler_init_llg(vocab, "json_schema", schema.c_str());
+        CHECK(sw != nullptr, "cached llg init succeeded");
+        CHECK(common_llg_last_init_cache_hit(), "warm init hit grammar cache");
+        llama_sampler_free(sw);
+    }
+    const auto tw1 = std::chrono::steady_clock::now();
+    const double avg_warm_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count() / kWarmIters;
+    std::printf("  Grammar cache: cold=%.3f ms, warm_avg=%.4f ms (hits=%llu, misses=%llu)\n",
+                cold_ms, avg_warm_ms,
+                static_cast<unsigned long long>(common_llg_cache_hits()),
+                static_cast<unsigned long long>(common_llg_cache_misses()));
+
+    CHECK(common_llg_cache_hits() == kWarmIters, "all warm requests hit grammar LRU cache");
+    CHECK(avg_warm_ms < 1.0, "cached grammar setup overhead must be < 1.0 ms");
+
+    llama_model_free(model);
+}
+
 int main() {
     test_jump_forward_and_batch_equivalence();
     test_speculative_rollback_exact_mask();
     test_jump_forward_env_escape_hatch();
     test_common_sampler_gbnf_rollback_ring_and_gating();
+    test_array_schema_jump_forward_speedup_and_rollback();
+    test_grammar_lru_cache_speedup();
 
     std::printf("\n=== test-llguidance-jump: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

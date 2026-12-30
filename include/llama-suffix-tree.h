@@ -139,6 +139,13 @@ LLAMA_API struct llama_suffix_stats llama_suffix_tree_get_stats(
 LLAMA_API bool llama_suffix_tree_has_prediction(
     const struct llama_suffix_tree * tree);
 
+// Query current adaptive FastApply prediction draft window length and cursor offset (-1 if unset).
+LLAMA_API int32_t llama_suffix_tree_pred_window(
+    const struct llama_suffix_tree * tree);
+
+LLAMA_API int32_t llama_suffix_tree_pred_cursor(
+    const struct llama_suffix_tree * tree);
+
 // -----------------------------------------------------------------------------
 // Part 2: SP-MoE + Cascade Dynamic Draft-Length Controller & Expert Prefetch Hints
 // -----------------------------------------------------------------------------

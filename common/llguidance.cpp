@@ -5,12 +5,26 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+bool     common_llg_can_compile(const llama_vocab * vocab, const char * grammar_kind,
+                                const char * grammar_data, bool * out_cache_hit);
+void     common_llg_cache_clear();
+bool     common_llg_last_init_cache_hit();
+uint64_t common_llg_cache_hits();
+uint64_t common_llg_cache_misses();
 
 bool common_llg_jump_forward_enabled() {
     const char * env = std::getenv("LLAMA_LLG_JUMP_FORWARD");
@@ -25,42 +39,142 @@ bool common_llg_jump_forward_enabled() {
 }
 
 // =============================================================================
+// Cache telemetry (exported with external linkage for server-context & tests)
+// =============================================================================
+
+namespace {
+
+thread_local bool         g_tl_last_init_cache_hit = false;
+std::atomic<uint64_t>     g_llg_cache_hits{0};
+std::atomic<uint64_t>     g_llg_cache_misses{0};
+
+constexpr size_t kLlgGrammarCacheCapacity = 64;
+constexpr size_t kPdaMaxArrayDepth        = 8;
+
+inline bool is_json_ws(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+inline uint64_t fnv1a_hash_str(const std::string & a, const std::string & b) {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : a) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    h ^= 0xffu;
+    h *= 1099511628211ull;
+    for (unsigned char c : b) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+struct llg_cache_key {
+    const llama_vocab * vocab = nullptr;
+    std::string         kind;
+    std::string         data;
+    uint64_t            hash = 0;
+
+    bool operator==(const llg_cache_key & o) const {
+        return vocab == o.vocab && hash == o.hash && kind == o.kind && data == o.data;
+    }
+};
+
+struct llg_cache_key_hash {
+    size_t operator()(const llg_cache_key & k) const noexcept {
+        uint64_t h = k.hash ^ (reinterpret_cast<uintptr_t>(k.vocab) * 0x9e3779b97f4a7c15ull);
+        h ^= h >> 33;
+        return static_cast<size_t>(h);
+    }
+};
+
+// =============================================================================
 // Self-Contained Deterministic JSON-Schema / Structured-Output PDA Engine
 //
 // Provides deterministic Jump-Forward (`compute_ff_tokens`) and O(1) exact
 // speculative `rollback(n)` regardless of whether the external Rust `llguidance`
 // static library (`LLAMA_USE_LLGUIDANCE`) is linked.
+// Supports objects, nested objects, arrays (`items`, `minItems`, `maxItems`,
+// `prefixItems`), strings, integers, numbers, booleans, null, nullable types,
+// const, enum, local `$ref`/`$defs`/`definitions`, and optional JSON whitespace.
 // =============================================================================
-
-namespace {
 
 enum pda_op_kind {
     PDA_OP_LITERAL = 0,
     PDA_OP_STRING_BODY, // consumes JSON string contents up to and including closing '"'
     PDA_OP_INTEGER,     // -?(0|[1-9][0-9]*)
-    PDA_OP_NUMBER,      // -?(0|[1-9][0-9]*)(\.[0-9]+)?
+    PDA_OP_NUMBER,      // -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
     PDA_OP_BOOLEAN,     // true | false
     PDA_OP_ENUM,        // finite set of JSON-encoded alternatives (up to 64)
+    PDA_OP_ARRAY_START, // '[' then optional item loop up to end_op
+    PDA_OP_ARRAY_END,   // ',' loop back to start_op + 1, or ']' exit array
+    PDA_OP_NULLABLE,    // either "null" (jump to end_op) or fall through to inner op
     PDA_OP_DONE,        // accepting state (EOS/EOG)
 };
 
 struct pda_op {
-    pda_op_kind              kind = PDA_OP_DONE;
+    pda_op_kind              kind      = PDA_OP_DONE;
     std::string              lit;
     std::vector<std::string> choices;
+    int32_t                  jump_op   = -1; // matching ARRAY_END / ARRAY_START / NULLABLE end
+    uint32_t                 min_items = 0;
+    uint32_t                 max_items = 0;  // 0 = unbounded
+};
+
+struct pda_arr_frame {
+    int32_t  start_op   = 0;
+    uint32_t item_count = 0;
+
+    bool operator==(const pda_arr_frame & o) const {
+        return start_op == o.start_op && item_count == o.item_count;
+    }
 };
 
 struct pda_state {
     int32_t  op_idx      = 0;
     uint32_t sub_pos     = 0;
     uint64_t active_mask = ~UINT64_C(0);
+    uint8_t  arr_depth   = 0;
     bool     dead        = false;
+    std::array<pda_arr_frame, kPdaMaxArrayDepth> arr_stack{};
 
     bool operator==(const pda_state & o) const {
-        return op_idx == o.op_idx && sub_pos == o.sub_pos &&
-               active_mask == o.active_mask && dead == o.dead;
+        if (op_idx != o.op_idx || sub_pos != o.sub_pos ||
+            active_mask != o.active_mask || arr_depth != o.arr_depth || dead != o.dead) {
+            return false;
+        }
+        for (uint8_t i = 0; i < arr_depth; ++i) {
+            if (!(arr_stack[i] == o.arr_stack[i])) {
+                return false;
+            }
+        }
+        return true;
     }
 };
+
+// Check whether `lit[0..sub_pos)` is currently inside a JSON string literal (odd unescaped quotes).
+// When false, we are at a structural JSON boundary where RFC 8259 optional whitespace is valid.
+static bool literal_pos_inside_quotes(const std::string & lit, uint32_t sub_pos) {
+    bool in_q = false;
+    bool esc  = false;
+    const size_t lim = std::min<size_t>(sub_pos, lit.size());
+    for (size_t i = 0; i < lim; ++i) {
+        const char ch = lit[i];
+        if (esc) {
+            esc = false;
+            continue;
+        }
+        if (in_q && ch == '\\') {
+            esc = true;
+            continue;
+        }
+        if (ch == '"') {
+            in_q = !in_q;
+        }
+    }
+    return in_q;
+}
 
 static void append_literal_op(std::vector<pda_op> & ops, const std::string & s) {
     if (s.empty()) {
@@ -96,9 +210,54 @@ static std::string json_escape_str(const std::string & s) {
     return out;
 }
 
-static bool compile_json_schema_node(const nlohmann::ordered_json & schema, std::vector<pda_op> & ops) {
-    if (!schema.is_object()) {
+static const nlohmann::ordered_json * resolve_local_ref(
+        const nlohmann::ordered_json & root,
+        const std::string            & ref) {
+    if (ref.size() < 2 || ref[0] != '#' || ref[1] != '/') {
+        return nullptr;
+    }
+    const nlohmann::ordered_json * cur = &root;
+    size_t pos = 2;
+    while (pos <= ref.size()) {
+        size_t slash = ref.find('/', pos);
+        std::string seg = (slash == std::string::npos) ? ref.substr(pos) : ref.substr(pos, slash - pos);
+        // RFC 6901 unescape ~1 -> '/', ~0 -> '~'
+        for (size_t i = 0; i + 1 < seg.size(); ++i) {
+            if (seg[i] == '~') {
+                if (seg[i + 1] == '1') {
+                    seg.replace(i, 2, "/");
+                } else if (seg[i + 1] == '0') {
+                    seg.replace(i, 2, "~");
+                }
+            }
+        }
+        if (!cur->is_object() || !cur->contains(seg)) {
+            return nullptr;
+        }
+        cur = &cur->at(seg);
+        if (slash == std::string::npos) {
+            break;
+        }
+        pos = slash + 1;
+    }
+    return cur;
+}
+
+static bool compile_json_schema_node(
+        const nlohmann::ordered_json & root,
+        const nlohmann::ordered_json & schema,
+        std::vector<pda_op>          & ops,
+        int                            depth) {
+    if (!schema.is_object() || depth > 16) {
         return false;
+    }
+
+    if (schema.contains("$ref") && schema.at("$ref").is_string()) {
+        const auto * target = resolve_local_ref(root, schema.at("$ref").get<std::string>());
+        if (!target) {
+            return false;
+        }
+        return compile_json_schema_node(root, *target, ops, depth + 1);
     }
 
     if (schema.contains("const")) {
@@ -124,30 +283,151 @@ static bool compile_json_schema_node(const nlohmann::ordered_json & schema, std:
         }
     }
 
+    // Handle `anyOf` / `oneOf` for (a) nullable single branch `[T, {"type": "null"}]` or (b) all-const/enum literals.
+    for (const char * comb_key : { "anyOf", "oneOf" }) {
+        if (schema.contains(comb_key) && schema.at(comb_key).is_array() && !schema.at(comb_key).empty()) {
+            const auto & branches = schema.at(comb_key);
+            if (branches.size() == 2) {
+                int null_idx = -1;
+                for (size_t bi = 0; bi < 2; ++bi) {
+                    if (branches[bi].is_object() && branches[bi].value("type", std::string()) == "null") {
+                        null_idx = static_cast<int>(bi);
+                        break;
+                    }
+                }
+                if (null_idx >= 0) {
+                    const size_t other_idx = (null_idx == 0) ? 1u : 0u;
+                    const size_t null_op_idx = ops.size();
+                    pda_op nop;
+                    nop.kind = PDA_OP_NULLABLE;
+                    ops.push_back(std::move(nop));
+                    if (!compile_json_schema_node(root, branches[other_idx], ops, depth + 1)) {
+                        return false;
+                    }
+                    ops[null_op_idx].jump_op = static_cast<int32_t>(ops.size());
+                    return true;
+                }
+            }
+            std::vector<std::string> choices;
+            bool all_lit = true;
+            for (const auto & br : branches) {
+                if (!br.is_object()) {
+                    all_lit = false;
+                    break;
+                }
+                if (br.contains("const")) {
+                    choices.push_back(br.at("const").dump());
+                } else if (br.contains("enum") && br.at("enum").is_array()) {
+                    for (const auto & item : br.at("enum")) {
+                        choices.push_back(item.dump());
+                    }
+                } else {
+                    all_lit = false;
+                    break;
+                }
+            }
+            if (all_lit && !choices.empty() && choices.size() <= 64) {
+                if (choices.size() == 1) {
+                    append_literal_op(ops, choices[0]);
+                } else {
+                    pda_op op;
+                    op.kind    = PDA_OP_ENUM;
+                    op.choices = std::move(choices);
+                    ops.push_back(std::move(op));
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+
+    // Handle nullable type array e.g. `"type": ["string", "null"]`
+    if (schema.contains("type") && schema.at("type").is_array()) {
+        const auto & tarr = schema.at("type");
+        bool has_null = false;
+        std::vector<std::string> non_null;
+        for (const auto & t : tarr) {
+            if (!t.is_string()) {
+                return false;
+            }
+            const std::string ts = t.get<std::string>();
+            if (ts == "null") {
+                has_null = true;
+            } else {
+                non_null.push_back(ts);
+            }
+        }
+        if (has_null && non_null.size() == 1) {
+            nlohmann::ordered_json sub = schema;
+            sub["type"] = non_null[0];
+            const size_t null_op_idx = ops.size();
+            pda_op nop;
+            nop.kind = PDA_OP_NULLABLE;
+            ops.push_back(std::move(nop));
+            if (!compile_json_schema_node(root, sub, ops, depth + 1)) {
+                return false;
+            }
+            ops[null_op_idx].jump_op = static_cast<int32_t>(ops.size());
+            return true;
+        }
+        return false;
+    }
+
     const std::string type = schema.value("type", std::string());
 
     if (type == "object" || (type.empty() && schema.contains("properties"))) {
-        append_literal_op(ops, "{");
+        if (!schema.contains("properties") || !schema.at("properties").is_object()) {
+            // Free-form object (`{"type": "object"}` with no properties) is non-deterministic -> let GBNF handle it
+            if (!schema.contains("properties")) {
+                return false;
+            }
+        }
 
-        std::vector<std::string> keys;
-        if (schema.contains("required") && schema.at("required").is_array()) {
+        std::unordered_set<std::string> req_set;
+        std::vector<std::string> req_list;
+        const bool has_required = schema.contains("required") && schema.at("required").is_array();
+        if (has_required) {
             for (const auto & r : schema.at("required")) {
                 if (r.is_string()) {
-                    keys.push_back(r.get<std::string>());
-                }
-            }
-        }
-        if (schema.contains("properties") && schema.at("properties").is_object()) {
-            for (const auto & kv : schema.at("properties").items()) {
-                if (std::find(keys.begin(), keys.end(), kv.key()) == keys.end()) {
-                    keys.push_back(kv.key());
+                    const std::string rs = r.get<std::string>();
+                    if (req_set.insert(rs).second) {
+                        req_list.push_back(rs);
+                    }
                 }
             }
         }
 
-        const auto props = schema.contains("properties") && schema.at("properties").is_object()
-                ? schema.at("properties")
-                : nlohmann::ordered_json::object();
+        // Match `json_schema_to_grammar` property order: required properties in `properties` iteration order first.
+        std::vector<std::string> keys;
+        const auto & props = schema.at("properties");
+        size_t n_optional = 0;
+        for (const auto & kv : props.items()) {
+            if (!has_required || req_set.count(kv.key()) > 0) {
+                keys.push_back(kv.key());
+            } else {
+                ++n_optional;
+            }
+        }
+        for (const auto & r : req_list) {
+            if (std::find(keys.begin(), keys.end(), r) == keys.end()) {
+                keys.push_back(r);
+            }
+        }
+
+        // If the schema has optional properties or allows additionalProperties != false, defer to GBNF
+        // unless all properties are required (strict OpenAI schemas always require all properties).
+        if (n_optional > 0) {
+            return false;
+        }
+        if (schema.contains("additionalProperties") && schema.at("additionalProperties").is_boolean() &&
+            schema.at("additionalProperties").get<bool>()) {
+            return false;
+        }
+        if (schema.contains("additionalProperties") && schema.at("additionalProperties").is_object()) {
+            return false;
+        }
+
+        append_literal_op(ops, "{");
 
         for (size_t i = 0; i < keys.size(); ++i) {
             if (i > 0) {
@@ -155,7 +435,7 @@ static bool compile_json_schema_node(const nlohmann::ordered_json & schema, std:
             }
             append_literal_op(ops, json_escape_str(keys[i]) + ":");
             if (props.contains(keys[i]) && props.at(keys[i]).is_object()) {
-                if (!compile_json_schema_node(props.at(keys[i]), ops)) {
+                if (!compile_json_schema_node(root, props.at(keys[i]), ops, depth + 1)) {
                     return false;
                 }
             } else {
@@ -170,7 +450,65 @@ static bool compile_json_schema_node(const nlohmann::ordered_json & schema, std:
         return true;
     }
 
+    if (type == "array") {
+        // Fixed-tuple `prefixItems`
+        if (schema.contains("prefixItems") && schema.at("prefixItems").is_array()) {
+            const auto & pitems = schema.at("prefixItems");
+            append_literal_op(ops, "[");
+            for (size_t i = 0; i < pitems.size(); ++i) {
+                if (i > 0) {
+                    append_literal_op(ops, ",");
+                }
+                if (!compile_json_schema_node(root, pitems[i], ops, depth + 1)) {
+                    return false;
+                }
+            }
+            append_literal_op(ops, "]");
+            return true;
+        }
+
+        if (!schema.contains("items") || !schema.at("items").is_object()) {
+            return false;
+        }
+
+        const uint32_t min_items = schema.contains("minItems") && schema.at("minItems").is_number_unsigned()
+                ? schema.at("minItems").get<uint32_t>()
+                : 0u;
+        const uint32_t max_items = schema.contains("maxItems") && schema.at("maxItems").is_number_unsigned()
+                ? schema.at("maxItems").get<uint32_t>()
+                : 0u;
+        if (max_items > 0u && min_items > max_items) {
+            return false;
+        }
+
+        const size_t start_idx = ops.size();
+        pda_op start_op;
+        start_op.kind      = PDA_OP_ARRAY_START;
+        start_op.min_items = min_items;
+        start_op.max_items = max_items;
+        ops.push_back(std::move(start_op));
+
+        if (!compile_json_schema_node(root, schema.at("items"), ops, depth + 1)) {
+            return false;
+        }
+
+        const size_t end_idx = ops.size();
+        pda_op end_op;
+        end_op.kind      = PDA_OP_ARRAY_END;
+        end_op.jump_op   = static_cast<int32_t>(start_idx);
+        end_op.min_items = min_items;
+        end_op.max_items = max_items;
+        ops.push_back(std::move(end_op));
+
+        ops[start_idx].jump_op = static_cast<int32_t>(end_idx);
+        return true;
+    }
+
     if (type == "string") {
+        // String with regex `pattern` or exact format constraints should be handled by full llguidance/GBNF
+        if (schema.contains("pattern") || schema.contains("minLength") || schema.contains("maxLength")) {
+            return false;
+        }
         append_literal_op(ops, "\"");
         pda_op op;
         op.kind = PDA_OP_STRING_BODY;
@@ -246,7 +584,7 @@ struct pda_program {
         }
         try {
             const auto parsed = nlohmann::ordered_json::parse(payload);
-            if (!compile_json_schema_node(parsed, ops)) {
+            if (!compile_json_schema_node(parsed, parsed, ops, 0)) {
                 ops.clear();
                 return false;
             }
@@ -261,23 +599,11 @@ struct pda_program {
         }
     }
 
-    pda_state initial_state() const {
-        pda_state st{};
-        st.op_idx      = 0;
-        st.sub_pos     = 0;
-        st.active_mask = ~UINT64_C(0);
-        st.dead        = !valid;
-        if (valid && !ops.empty() && ops[0].kind == PDA_OP_ENUM) {
-            const size_t nc = ops[0].choices.size();
-            st.active_mask = (nc >= 64) ? ~UINT64_C(0) : ((UINT64_C(1) << nc) - 1u);
-        }
-        return st;
-    }
-
-    void advance_op(pda_state & st) const {
-        st.op_idx += 1;
+    void init_op_state(pda_state & st, int32_t next_idx) const {
+        st.op_idx  = next_idx;
         st.sub_pos = 0;
-        if (st.op_idx < static_cast<int32_t>(ops.size()) && ops[static_cast<size_t>(st.op_idx)].kind == PDA_OP_ENUM) {
+        if (st.op_idx >= 0 && st.op_idx < static_cast<int32_t>(ops.size()) &&
+            ops[static_cast<size_t>(st.op_idx)].kind == PDA_OP_ENUM) {
             const size_t nc = ops[static_cast<size_t>(st.op_idx)].choices.size();
             st.active_mask = (nc >= 64) ? ~UINT64_C(0) : ((UINT64_C(1) << nc) - 1u);
         } else {
@@ -285,8 +611,23 @@ struct pda_program {
         }
     }
 
+    pda_state initial_state() const {
+        pda_state st{};
+        st.arr_depth = 0;
+        st.dead      = !valid;
+        if (valid) {
+            init_op_state(st, 0);
+        }
+        return st;
+    }
+
+    void advance_op(pda_state & st) const {
+        init_op_state(st, st.op_idx + 1);
+    }
+
     bool is_accepting(const pda_state & st) const {
-        if (st.dead || !valid || st.op_idx < 0 || st.op_idx >= static_cast<int32_t>(ops.size())) {
+        if (st.dead || !valid || st.arr_depth != 0 ||
+            st.op_idx < 0 || st.op_idx >= static_cast<int32_t>(ops.size())) {
             return false;
         }
         const auto & op = ops[static_cast<size_t>(st.op_idx)];
@@ -295,7 +636,7 @@ struct pda_program {
         }
         // A terminal integer/number at the end of root can accept EOS directly
         if ((op.kind == PDA_OP_INTEGER && (st.sub_pos == 2 || st.sub_pos == 3)) ||
-            (op.kind == PDA_OP_NUMBER  && (st.sub_pos == 2 || st.sub_pos == 3 || st.sub_pos == 5))) {
+            (op.kind == PDA_OP_NUMBER  && (st.sub_pos == 2 || st.sub_pos == 3 || st.sub_pos == 5 || st.sub_pos == 8))) {
             return (st.op_idx + 1 < static_cast<int32_t>(ops.size()) &&
                     ops[static_cast<size_t>(st.op_idx + 1)].kind == PDA_OP_DONE);
         }
@@ -317,6 +658,18 @@ struct pda_program {
                         advance_op(st);
                     }
                     return true;
+                }
+                // Optional RFC 8259 whitespace outside quoted keys/constants and not splitting unquoted literals (e.g. true/false/null/numbers)
+                if (is_json_ws(c) && !literal_pos_inside_quotes(op.lit, st.sub_pos)) {
+                    const bool mid_unquoted_token =
+                        st.sub_pos > 0 && st.sub_pos < op.lit.size() &&
+                        (std::isalnum(static_cast<unsigned char>(op.lit[st.sub_pos - 1])) ||
+                         op.lit[st.sub_pos - 1] == '-' || op.lit[st.sub_pos - 1] == '.') &&
+                        (std::isalnum(static_cast<unsigned char>(op.lit[st.sub_pos])) ||
+                         op.lit[st.sub_pos] == '.');
+                    if (!mid_unquoted_token) {
+                        return true;
+                    }
                 }
                 st.dead = true;
                 return false;
@@ -350,6 +703,7 @@ struct pda_program {
 
             case PDA_OP_INTEGER: {
                 if (st.sub_pos == 0) {
+                    if (is_json_ws(c))          { return true; }
                     if (c == '-')               { st.sub_pos = 1; return true; }
                     if (c == '0')               { st.sub_pos = 3; return true; }
                     if (c >= '1' && c <= '9')   { st.sub_pos = 2; return true; }
@@ -365,7 +719,7 @@ struct pda_program {
                 if (st.sub_pos == 2 && c >= '0' && c <= '9') {
                     return true;
                 }
-                // Transition to next op (e.g. ',' or '}')
+                // Transition to next op (e.g. ',', '}', ']', or trailing whitespace)
                 pda_state nxt = st;
                 advance_op(nxt);
                 if (step_byte(nxt, c)) {
@@ -378,6 +732,7 @@ struct pda_program {
 
             case PDA_OP_NUMBER: {
                 if (st.sub_pos == 0) {
+                    if (is_json_ws(c))          { return true; }
                     if (c == '-')               { st.sub_pos = 1; return true; }
                     if (c == '0')               { st.sub_pos = 3; return true; }
                     if (c >= '1' && c <= '9')   { st.sub_pos = 2; return true; }
@@ -393,13 +748,27 @@ struct pda_program {
                 if (st.sub_pos == 2) {
                     if (c >= '0' && c <= '9')   { return true; }
                     if (c == '.')               { st.sub_pos = 4; return true; }
+                    if (c == 'e' || c == 'E')   { st.sub_pos = 6; return true; }
                 } else if (st.sub_pos == 3) {
                     if (c == '.')               { st.sub_pos = 4; return true; }
+                    if (c == 'e' || c == 'E')   { st.sub_pos = 6; return true; }
                 } else if (st.sub_pos == 4) {
                     if (c >= '0' && c <= '9')   { st.sub_pos = 5; return true; }
                     st.dead = true;
                     return false;
                 } else if (st.sub_pos == 5) {
+                    if (c >= '0' && c <= '9')   { return true; }
+                    if (c == 'e' || c == 'E')   { st.sub_pos = 6; return true; }
+                } else if (st.sub_pos == 6) {
+                    if (c == '+' || c == '-')   { st.sub_pos = 7; return true; }
+                    if (c >= '0' && c <= '9')   { st.sub_pos = 8; return true; }
+                    st.dead = true;
+                    return false;
+                } else if (st.sub_pos == 7) {
+                    if (c >= '0' && c <= '9')   { st.sub_pos = 8; return true; }
+                    st.dead = true;
+                    return false;
+                } else if (st.sub_pos == 8) {
                     if (c >= '0' && c <= '9')   { return true; }
                 }
                 pda_state nxt = st;
@@ -416,6 +785,7 @@ struct pda_program {
                 static constexpr const char * kTrue  = "true";
                 static constexpr const char * kFalse = "false";
                 if (st.sub_pos == 0) {
+                    if (is_json_ws(c)) { return true; }
                     if (c == 't') { st.sub_pos = 1;  return true; }
                     if (c == 'f') { st.sub_pos = 11; return true; }
                     st.dead = true;
@@ -449,6 +819,9 @@ struct pda_program {
             }
 
             case PDA_OP_ENUM: {
+                if (st.sub_pos == 0 && is_json_ws(c)) {
+                    return true;
+                }
                 uint64_t next_mask = 0;
                 int32_t  exact_done = -1;
                 const size_t nc = op.choices.size();
@@ -467,14 +840,12 @@ struct pda_program {
                 if (next_mask != 0) {
                     st.active_mask = next_mask;
                     st.sub_pos++;
-                    // If the unique remaining match completed, advance to next op
                     if ((next_mask & (next_mask - 1u)) == 0 && exact_done >= 0 &&
                         st.sub_pos == op.choices[static_cast<size_t>(exact_done)].size()) {
                         advance_op(st);
                     }
                     return true;
                 }
-                // Check if an already-complete choice can transition to next op
                 bool any_done = false;
                 for (size_t i = 0; i < nc; ++i) {
                     if (((st.active_mask >> i) & 1u) != 0 && st.sub_pos == op.choices[i].size()) {
@@ -494,7 +865,117 @@ struct pda_program {
                 return false;
             }
 
+            case PDA_OP_ARRAY_START: {
+                if (st.sub_pos == 0) {
+                    if (is_json_ws(c)) {
+                        return true;
+                    }
+                    if (c == '[') {
+                        st.sub_pos = 1;
+                        return true;
+                    }
+                    st.dead = true;
+                    return false;
+                }
+                // sub_pos == 1: after '['
+                if (is_json_ws(c)) {
+                    return true;
+                }
+                if (c == ']') {
+                    if (op.min_items == 0u) {
+                        init_op_state(st, op.jump_op + 1);
+                        return true;
+                    }
+                    st.dead = true;
+                    return false;
+                }
+                if (st.arr_depth >= kPdaMaxArrayDepth) {
+                    st.dead = true;
+                    return false;
+                }
+                // Enter item 1
+                pda_state nxt = st;
+                nxt.arr_stack[nxt.arr_depth++] = { st.op_idx, 1u };
+                init_op_state(nxt, st.op_idx + 1);
+                if (step_byte(nxt, c)) {
+                    st = nxt;
+                    return true;
+                }
+                st.dead = true;
+                return false;
+            }
+
+            case PDA_OP_ARRAY_END: {
+                if (st.arr_depth == 0) {
+                    st.dead = true;
+                    return false;
+                }
+                if (is_json_ws(c)) {
+                    return true;
+                }
+                auto & frame = st.arr_stack[st.arr_depth - 1];
+                if (c == ',') {
+                    if (op.max_items == 0u || frame.item_count < op.max_items) {
+                        frame.item_count += 1u;
+                        init_op_state(st, op.jump_op + 1);
+                        return true;
+                    }
+                    st.dead = true;
+                    return false;
+                }
+                if (c == ']') {
+                    if (frame.item_count >= op.min_items) {
+                        st.arr_depth -= 1;
+                        advance_op(st);
+                        return true;
+                    }
+                    st.dead = true;
+                    return false;
+                }
+                st.dead = true;
+                return false;
+            }
+
+            case PDA_OP_NULLABLE: {
+                static constexpr const char * kNull = "null";
+                if (st.sub_pos == 0) {
+                    if (is_json_ws(c)) {
+                        return true;
+                    }
+                    if (c == 'n') {
+                        st.sub_pos = 1;
+                        return true;
+                    }
+                    // Otherwise try the non-null inner op
+                    pda_state nxt = st;
+                    advance_op(nxt);
+                    if (step_byte(nxt, c)) {
+                        st = nxt;
+                        return true;
+                    }
+                    st.dead = true;
+                    return false;
+                }
+                if (st.sub_pos >= 1 && st.sub_pos < 4) {
+                    if (c == static_cast<unsigned char>(kNull[st.sub_pos])) {
+                        st.sub_pos++;
+                        if (st.sub_pos == 4) {
+                            init_op_state(st, op.jump_op);
+                        }
+                        return true;
+                    }
+                }
+                st.dead = true;
+                return false;
+            }
+
             case PDA_OP_DONE:
+                if (is_json_ws(c)) {
+                    return true;
+                }
+                st.dead = true;
+                return false;
+
             default:
                 st.dead = true;
                 return false;
@@ -518,6 +999,47 @@ struct pda_program {
                 } else {
                     break;
                 }
+            } else if (op.kind == PDA_OP_ARRAY_START) {
+                if (st.sub_pos == 0) {
+                    out.push_back('[');
+                    st.sub_pos = 1;
+                }
+                if (op.min_items >= 1u && st.arr_depth < kPdaMaxArrayDepth) {
+                    st.arr_stack[st.arr_depth++] = { st.op_idx, 1u };
+                    init_op_state(st, st.op_idx + 1);
+                    continue;
+                }
+                break;
+            } else if (op.kind == PDA_OP_ARRAY_END) {
+                if (st.arr_depth == 0) {
+                    break;
+                }
+                auto & frame = st.arr_stack[st.arr_depth - 1];
+                if (frame.item_count < op.min_items) {
+                    out.push_back(',');
+                    frame.item_count += 1u;
+                    init_op_state(st, op.jump_op + 1);
+                    continue;
+                }
+                if (op.max_items > 0u && frame.item_count >= op.max_items) {
+                    out.push_back(']');
+                    st.arr_depth -= 1;
+                    advance_op(st);
+                    continue;
+                }
+                break;
+            } else if (op.kind == PDA_OP_NULLABLE) {
+                if (st.sub_pos >= 1 && st.sub_pos < 4) {
+                    static constexpr const char * kNull = "null";
+                    while (st.sub_pos < 4 && out.size() < max_bytes) {
+                        out.push_back(kNull[st.sub_pos++]);
+                    }
+                    if (st.sub_pos == 4) {
+                        init_op_state(st, op.jump_op);
+                        continue;
+                    }
+                }
+                break;
             } else if (op.kind == PDA_OP_BOOLEAN) {
                 if (st.sub_pos >= 1 && st.sub_pos < 4) {
                     static constexpr const char * kTrue = "true";
@@ -544,7 +1066,6 @@ struct pda_program {
                     break;
                 }
             } else if (op.kind == PDA_OP_ENUM) {
-                // Find longest common prefix across all active enum choices
                 const size_t nc = op.choices.size();
                 int first_i = -1;
                 int count   = 0;
@@ -596,38 +1117,17 @@ struct pda_program {
     }
 };
 
-struct llama_sampler_llg_pda {
-    const llama_vocab *      vocab = nullptr;
-    std::vector<std::string> vocab_pieces;
-    llama_token              eos_token = LLAMA_TOKEN_NULL;
-    std::string              grammar_kind;
-    std::string              grammar_data;
-
-    pda_program              prog;
-    pda_state                cur_state;
-    std::vector<pda_state>   history; // O(1) rollback stack (previous states before each accepted token)
-
-    // Fast first-byte bucket index for greedy longest-token matching in compute_ff_tokens
+// Shared immutable vocab piece index (built ONCE per llama_vocab and reused in O(1) across requests).
+struct pda_vocab_index {
+    const llama_vocab *                      vocab = nullptr;
+    int32_t                                  n_vocab = 0;
+    llama_token                              eos_token = LLAMA_TOKEN_NULL;
+    std::vector<std::string>                 vocab_pieces;
     std::array<std::vector<llama_token>, 256> by_first_byte;
 
-    void build_vocab_index() {
+    void finalize_buckets() {
         for (auto & bucket : by_first_byte) {
             bucket.clear();
-        }
-        if (vocab != nullptr) {
-            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-            vocab_pieces.resize(static_cast<size_t>(n_vocab));
-            eos_token = llama_vocab_eot(vocab);
-            if (eos_token == LLAMA_TOKEN_NULL) {
-                eos_token = llama_vocab_eos(vocab);
-            }
-            for (llama_token tid = 0; tid < n_vocab; ++tid) {
-                if (llama_vocab_is_eog(vocab, tid)) {
-                    vocab_pieces[static_cast<size_t>(tid)].clear();
-                    continue;
-                }
-                vocab_pieces[static_cast<size_t>(tid)] = common_token_to_piece(vocab, tid, /*special=*/ false);
-            }
         }
         for (size_t tid = 0; tid < vocab_pieces.size(); ++tid) {
             const auto & p = vocab_pieces[tid];
@@ -646,20 +1146,146 @@ struct llama_sampler_llg_pda {
             });
         }
     }
+};
+
+// Thread-safe caches for built-in PDA vocab indices and compiled PDA programs.
+struct pda_cache_store {
+    std::mutex mu;
+
+    // Vocab index cache keyed by llama_vocab pointer (validated with n_vocab & eos)
+    struct vocab_entry {
+        const llama_vocab *              vocab = nullptr;
+        int32_t                          n_vocab = 0;
+        llama_token                      eos = LLAMA_TOKEN_NULL;
+        std::shared_ptr<pda_vocab_index> index;
+    };
+    std::vector<vocab_entry> vocab_entries;
+
+    // 64-entry LRU cache of compiled pda_program keyed by (nullptr, kind, data)
+    using lru_list_t = std::list<std::pair<llg_cache_key, std::shared_ptr<const pda_program>>>;
+    lru_list_t lru_list;
+    std::unordered_map<llg_cache_key, lru_list_t::iterator, llg_cache_key_hash> lru_map;
+
+    std::shared_ptr<const pda_vocab_index> get_or_build_vocab(const llama_vocab * vocab) {
+        if (!vocab) {
+            return nullptr;
+        }
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        llama_token eos = llama_vocab_eot(vocab);
+        if (eos == LLAMA_TOKEN_NULL) {
+            eos = llama_vocab_eos(vocab);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto & e : vocab_entries) {
+                if (e.vocab == vocab && e.n_vocab == n_vocab && e.eos == eos) {
+                    return e.index;
+                }
+            }
+        }
+
+        // Build outside mutex so concurrent requests aren't stalled
+        auto idx = std::make_shared<pda_vocab_index>();
+        idx->vocab     = vocab;
+        idx->n_vocab   = n_vocab;
+        idx->eos_token = eos;
+        idx->vocab_pieces.resize(static_cast<size_t>(n_vocab));
+        for (llama_token tid = 0; tid < n_vocab; ++tid) {
+            if (llama_vocab_is_eog(vocab, tid)) {
+                continue;
+            }
+            idx->vocab_pieces[static_cast<size_t>(tid)] = common_token_to_piece(vocab, tid, /*special=*/ false);
+        }
+        idx->finalize_buckets();
+
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto & e : vocab_entries) {
+            if (e.vocab == vocab && e.n_vocab == n_vocab && e.eos == eos) {
+                return e.index;
+            }
+        }
+        if (vocab_entries.size() >= 8) {
+            vocab_entries.erase(vocab_entries.begin());
+        }
+        vocab_entries.push_back({ vocab, n_vocab, eos, idx });
+        return idx;
+    }
+
+    std::shared_ptr<const pda_program> get_or_compile_program(
+            const std::string & kind,
+            const std::string & data,
+            bool              & out_hit) {
+        llg_cache_key key{ nullptr, kind, data, fnv1a_hash_str(kind, data) };
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = lru_map.find(key);
+            if (it != lru_map.end()) {
+                lru_list.splice(lru_list.begin(), lru_list, it->second);
+                out_hit = true;
+                g_llg_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                return it->second->second;
+            }
+        }
+
+        out_hit = false;
+        g_llg_cache_misses.fetch_add(1, std::memory_order_relaxed);
+
+        auto prog = std::make_shared<pda_program>();
+        prog->compile(kind, data);
+
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = lru_map.find(key);
+        if (it != lru_map.end()) {
+            lru_list.splice(lru_list.begin(), lru_list, it->second);
+            return it->second->second;
+        }
+        if (lru_list.size() >= kLlgGrammarCacheCapacity) {
+            lru_map.erase(lru_list.back().first);
+            lru_list.pop_back();
+        }
+        lru_list.emplace_front(std::move(key), prog);
+        lru_map[lru_list.front().first] = lru_list.begin();
+        return prog;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu);
+        lru_map.clear();
+        lru_list.clear();
+        vocab_entries.clear();
+    }
+};
+
+static pda_cache_store & get_pda_cache() {
+    static pda_cache_store store;
+    return store;
+}
+
+struct llama_sampler_llg_pda {
+    std::shared_ptr<const pda_vocab_index> vidx;
+    std::shared_ptr<const pda_program>     prog;
+    std::string                            grammar_kind;
+    std::string                            grammar_data;
+
+    pda_state                              cur_state;
+    std::vector<pda_state>                 history; // O(1) rollback stack
 
     bool is_eog_token(llama_token tok) const {
-        if (vocab != nullptr) {
-            return llama_vocab_is_eog(vocab, tok);
+        if (!vidx) {
+            return false;
         }
-        return tok == eos_token;
+        if (vidx->vocab != nullptr) {
+            return llama_vocab_is_eog(vidx->vocab, tok);
+        }
+        return tok == vidx->eos_token;
     }
 
     bool token_allowed(const pda_state & st, llama_token tok, pda_state * out_next = nullptr) const {
-        if (st.dead || !prog.valid) {
+        if (st.dead || !prog || !prog->valid || !vidx) {
             return false;
         }
         if (is_eog_token(tok)) {
-            if (prog.is_accepting(st)) {
+            if (prog->is_accepting(st)) {
                 if (out_next) {
                     *out_next = st;
                 }
@@ -667,16 +1293,16 @@ struct llama_sampler_llg_pda {
             }
             return false;
         }
-        if (tok < 0 || static_cast<size_t>(tok) >= vocab_pieces.size()) {
+        if (tok < 0 || static_cast<size_t>(tok) >= vidx->vocab_pieces.size()) {
             return false;
         }
-        const std::string & piece = vocab_pieces[static_cast<size_t>(tok)];
+        const std::string & piece = vidx->vocab_pieces[static_cast<size_t>(tok)];
         if (piece.empty()) {
             return false;
         }
         pda_state tmp = st;
         for (unsigned char c : piece) {
-            if (!prog.step_byte(tmp, c)) {
+            if (!prog->step_byte(tmp, c)) {
                 return false;
             }
         }
@@ -688,18 +1314,18 @@ struct llama_sampler_llg_pda {
 
     std::vector<llama_token> compute_ff(size_t max_tokens) const {
         std::vector<llama_token> result;
-        if (!prog.valid || cur_state.dead || max_tokens == 0) {
+        if (!prog || !prog->valid || !vidx || cur_state.dead || max_tokens == 0) {
             return result;
         }
-        const std::string forced = prog.forced_bytes_from(cur_state, 512);
+        const std::string forced = prog->forced_bytes_from(cur_state, 512);
         if (forced.empty()) {
             return result;
         }
 
         // First try vocab's canonical tokenizer when real llama_vocab is available;
         // verify every token stays strictly within `forced` bytes and advances `tmp`.
-        if (vocab != nullptr) {
-            std::vector<llama_token> cand = common_tokenize(vocab, forced, /*add_special=*/ false, /*parse_special=*/ false);
+        if (vidx->vocab != nullptr) {
+            std::vector<llama_token> cand = common_tokenize(vidx->vocab, forced, /*add_special=*/ false, /*parse_special=*/ false);
             if (!cand.empty()) {
                 pda_state tmp = cur_state;
                 size_t consumed = 0;
@@ -708,11 +1334,11 @@ struct llama_sampler_llg_pda {
                     if (result.size() >= max_tokens) {
                         break;
                     }
-                    if (tok < 0 || static_cast<size_t>(tok) >= vocab_pieces.size()) {
+                    if (tok < 0 || static_cast<size_t>(tok) >= vidx->vocab_pieces.size()) {
                         all_ok = false;
                         break;
                     }
-                    const std::string & piece = vocab_pieces[static_cast<size_t>(tok)];
+                    const std::string & piece = vidx->vocab_pieces[static_cast<size_t>(tok)];
                     if (piece.empty() || consumed + piece.size() > forced.size() ||
                         forced.compare(consumed, piece.size(), piece) != 0) {
                         all_ok = false;
@@ -738,13 +1364,13 @@ struct llama_sampler_llg_pda {
         pda_state tmp = cur_state;
         size_t pos = 0;
         while (pos < forced.size() && result.size() < max_tokens) {
-            const auto & bucket = by_first_byte[static_cast<unsigned char>(forced[pos])];
+            const auto & bucket = vidx->by_first_byte[static_cast<unsigned char>(forced[pos])];
             llama_token best_tok = LLAMA_TOKEN_NULL;
             pda_state   best_nxt{};
             size_t      best_len = 0;
 
             for (llama_token tok : bucket) {
-                const std::string & piece = vocab_pieces[static_cast<size_t>(tok)];
+                const std::string & piece = vidx->vocab_pieces[static_cast<size_t>(tok)];
                 if (piece.size() <= forced.size() - pos &&
                     forced.compare(pos, piece.size(), piece) == 0) {
                     pda_state nxt;
@@ -787,7 +1413,7 @@ static const char * llama_sampler_llg_pda_name(const llama_sampler * /*smpl*/) {
 
 static void llama_sampler_llg_pda_accept(llama_sampler * smpl, llama_token token) {
     auto * ctx = static_cast<llama_sampler_llg_pda *>(smpl->ctx);
-    if (!ctx || !ctx->prog.valid) {
+    if (!ctx || !ctx->prog || !ctx->prog->valid) {
         return;
     }
     ctx->history.push_back(ctx->cur_state);
@@ -801,7 +1427,7 @@ static void llama_sampler_llg_pda_accept(llama_sampler * smpl, llama_token token
 
 static void llama_sampler_llg_pda_apply(llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = static_cast<llama_sampler_llg_pda *>(smpl->ctx);
-    if (!ctx || !ctx->prog.valid || !cur_p) {
+    if (!ctx || !ctx->prog || !ctx->prog->valid || !cur_p) {
         return;
     }
     for (size_t i = 0; i < cur_p->size; ++i) {
@@ -814,10 +1440,10 @@ static void llama_sampler_llg_pda_apply(llama_sampler * smpl, llama_token_data_a
 
 static void llama_sampler_llg_pda_reset(llama_sampler * smpl) {
     auto * ctx = static_cast<llama_sampler_llg_pda *>(smpl->ctx);
-    if (!ctx) {
+    if (!ctx || !ctx->prog) {
         return;
     }
-    ctx->cur_state = ctx->prog.initial_state();
+    ctx->cur_state = ctx->prog->initial_state();
     ctx->history.clear();
 }
 
@@ -862,19 +1488,29 @@ llama_sampler * llama_sampler_init_llg_from_pieces(
         llama_token                      eos_token,
         const char                     * grammar_kind,
         const char                     * grammar_data) {
-    auto * ctx = new llama_sampler_llg_pda();
-    ctx->vocab        = nullptr;
-    ctx->vocab_pieces = vocab_pieces;
-    ctx->eos_token    = eos_token;
-    ctx->grammar_kind = grammar_kind ? grammar_kind : "";
-    ctx->grammar_data = grammar_data ? grammar_data : "";
+    const std::string kind = grammar_kind ? grammar_kind : "";
+    const std::string data = grammar_data ? grammar_data : "";
 
-    if (!ctx->prog.compile(ctx->grammar_kind, ctx->grammar_data)) {
-        delete ctx;
+    bool hit = false;
+    auto prog = get_pda_cache().get_or_compile_program(kind, data, hit);
+    g_tl_last_init_cache_hit = hit;
+    if (!prog || !prog->valid) {
         return nullptr;
     }
-    ctx->cur_state = ctx->prog.initial_state();
-    ctx->build_vocab_index();
+
+    auto vidx = std::make_shared<pda_vocab_index>();
+    vidx->vocab        = nullptr;
+    vidx->n_vocab      = static_cast<int32_t>(vocab_pieces.size());
+    vidx->eos_token    = eos_token;
+    vidx->vocab_pieces = vocab_pieces;
+    vidx->finalize_buckets();
+
+    auto * ctx = new llama_sampler_llg_pda();
+    ctx->vidx         = std::move(vidx);
+    ctx->prog         = std::move(prog);
+    ctx->grammar_kind = kind;
+    ctx->grammar_data = data;
+    ctx->cur_state    = ctx->prog->initial_state();
     return llama_sampler_init(&llama_sampler_llg_pda_i, ctx);
 }
 
@@ -1035,12 +1671,15 @@ static size_t llama_sampler_llg_tokenize_fn(const void * user_data, const uint8_
 }
 
 static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab) {
-    // TODO store the tokenizer in the vocab somehow
-    static const llama_vocab * vocab_cache;
-    static LlgTokenizer *      tokenizer_cache;
+    static std::mutex          tok_mu;
+    static const llama_vocab * vocab_cache     = nullptr;
+    static LlgTokenizer *      tokenizer_cache = nullptr;
 
-    if (vocab_cache == vocab) {
-        return llg_clone_tokenizer(tokenizer_cache);
+    {
+        std::lock_guard<std::mutex> lk(tok_mu);
+        if (vocab_cache == vocab && tokenizer_cache != nullptr) {
+            return llg_clone_tokenizer(tokenizer_cache);
+        }
     }
 
     auto tok_eos = llama_vocab_eot(vocab);
@@ -1051,7 +1690,6 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
     size_t vocab_size = llama_vocab_n_tokens(vocab);
 
     auto token_lens       = new uint32_t[vocab_size];
-    // we typically have ~7 bytes per token; let's go on the safe side here
     auto token_bytes_size = vocab_size * 16 + 1024 * 1024;
     auto token_bytes      = new uint8_t[token_bytes_size];
 
@@ -1107,6 +1745,7 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
         return tokenizer;
     }
 
+    std::lock_guard<std::mutex> lk(tok_mu);
     if (tokenizer_cache) {
         llg_free_tokenizer(tokenizer_cache);
     }
@@ -1116,24 +1755,131 @@ static LlgTokenizer * llama_sampler_llg_new_tokenizer(const llama_vocab * vocab)
     return llg_clone_tokenizer(tokenizer_cache);
 }
 
+// Thread-safe 64-entry LRU cache of compiled Rust `LlgMatcher` prototypes.
+// Cloning a compiled `LlgMatcher` via `llg_clone_matcher()` takes < 0.1 ms instead of 120-600 ms.
+struct rust_llg_matcher_cache {
+    struct entry {
+        LlgTokenizer * tokenizer = nullptr;
+        LlgMatcher *   matcher   = nullptr;
+    };
+
+    std::mutex mu;
+    using list_t = std::list<std::pair<llg_cache_key, entry>>;
+    list_t lru_list;
+    std::unordered_map<llg_cache_key, list_t::iterator, llg_cache_key_hash> lru_map;
+
+    ~rust_llg_matcher_cache() {
+        clear();
+    }
+
+    bool get_or_compile(
+            const llama_vocab * vocab,
+            const std::string & kind,
+            const std::string & data,
+            LlgTokenizer     ** out_tok,
+            LlgMatcher       ** out_matcher,
+            bool              & out_hit) {
+        llg_cache_key key{ vocab, kind, data, fnv1a_hash_str(kind, data) };
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = lru_map.find(key);
+            if (it != lru_map.end()) {
+                lru_list.splice(lru_list.begin(), lru_list, it->second);
+                out_hit = true;
+                g_llg_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                if (it->second->second.matcher != nullptr) {
+                    *out_tok     = llg_clone_tokenizer(it->second->second.tokenizer);
+                    *out_matcher = llg_clone_matcher(it->second->second.matcher);
+                    return true;
+                }
+                *out_tok     = nullptr;
+                *out_matcher = nullptr;
+                return false;
+            }
+        }
+
+        out_hit = false;
+        g_llg_cache_misses.fetch_add(1, std::memory_order_relaxed);
+
+        LlgTokenizer * tok = llama_sampler_llg_new_tokenizer(vocab);
+        LlgMatcher   * mat = tok ? llama_sampler_llg_new(tok, kind.c_str(), data.c_str()) : nullptr;
+        if (!mat) {
+            if (tok) {
+                llg_free_tokenizer(tok);
+            }
+            *out_tok     = nullptr;
+            *out_matcher = nullptr;
+            return false;
+        }
+
+        LlgTokenizer * ret_tok = llg_clone_tokenizer(tok);
+        LlgMatcher   * ret_mat = llg_clone_matcher(mat);
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = lru_map.find(key);
+            if (it != lru_map.end()) {
+                llg_free_matcher(mat);
+                llg_free_tokenizer(tok);
+                lru_list.splice(lru_list.begin(), lru_list, it->second);
+            } else {
+                if (lru_list.size() >= kLlgGrammarCacheCapacity) {
+                    auto & ev = lru_list.back().second;
+                    if (ev.matcher)   llg_free_matcher(ev.matcher);
+                    if (ev.tokenizer) llg_free_tokenizer(ev.tokenizer);
+                    lru_map.erase(lru_list.back().first);
+                    lru_list.pop_back();
+                }
+                lru_list.emplace_front(std::move(key), entry{ tok, mat });
+                lru_map[lru_list.front().first] = lru_list.begin();
+            }
+        }
+
+        *out_tok     = ret_tok;
+        *out_matcher = ret_mat;
+        return true;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto & kv : lru_list) {
+            if (kv.second.matcher)   llg_free_matcher(kv.second.matcher);
+            if (kv.second.tokenizer) llg_free_tokenizer(kv.second.tokenizer);
+        }
+        lru_map.clear();
+        lru_list.clear();
+    }
+};
+
+static rust_llg_matcher_cache & get_rust_llg_cache() {
+    static rust_llg_matcher_cache cache;
+    return cache;
+}
+
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * grammar_kind,
                                        const char * grammar_data) {
     auto * ctx = new llama_sampler_llg;
 
     if (grammar_kind != nullptr && grammar_kind[0] != '\0') {
-        auto tokenizer = llama_sampler_llg_new_tokenizer(vocab);
-        *ctx           = {
+        LlgTokenizer * tokenizer = nullptr;
+        LlgMatcher   * grammar   = nullptr;
+        bool           hit       = false;
+        get_rust_llg_cache().get_or_compile(vocab, grammar_kind, grammar_data ? grammar_data : "",
+                                            &tokenizer, &grammar, hit);
+        g_tl_last_init_cache_hit = hit;
+        *ctx = {
             /* .vocab        = */ vocab,
             /* .grammar_kind = */ grammar_kind,
-            /* .grammar_data = */ grammar_data,
+            /* .grammar_data = */ grammar_data ? grammar_data : "",
             /* .tokenizer    = */ tokenizer,
-            /* .grammar      = */ llama_sampler_llg_new(tokenizer, grammar_kind, grammar_data),
+            /* .grammar      = */ grammar,
         };
         if (ctx->grammar) {
             GGML_ASSERT(((size_t) llama_vocab_n_tokens(vocab) + 31) / 32 * 4 ==
                         llg_matcher_get_mask_byte_size(ctx->grammar));
         }
     } else {
+        g_tl_last_init_cache_hit = false;
         *ctx = {
             /* .vocab        = */ vocab,
             /* .grammar_kind = */ {},
@@ -1199,24 +1945,61 @@ bool llama_sampler_llg_rollback(llama_sampler * smpl, size_t num_tokens) {
     return false;
 }
 
+bool common_llg_can_compile(const llama_vocab * vocab, const char * grammar_kind,
+                            const char * grammar_data, bool * out_cache_hit) {
+    if (!vocab || !grammar_kind || !grammar_data || grammar_data[0] == '\0') {
+        if (out_cache_hit) *out_cache_hit = false;
+        return false;
+    }
+    LlgTokenizer * tok = nullptr;
+    LlgMatcher   * mat = nullptr;
+    bool           hit = false;
+    const bool ok = get_rust_llg_cache().get_or_compile(vocab, grammar_kind, grammar_data, &tok, &mat, hit);
+    g_tl_last_init_cache_hit = hit;
+    if (out_cache_hit) *out_cache_hit = hit;
+    if (mat) llg_free_matcher(mat);
+    if (tok) llg_free_tokenizer(tok);
+    return ok;
+}
+
+void common_llg_cache_clear() {
+    get_pda_cache().clear();
+    get_rust_llg_cache().clear();
+    g_llg_cache_hits.store(0, std::memory_order_relaxed);
+    g_llg_cache_misses.store(0, std::memory_order_relaxed);
+    g_tl_last_init_cache_hit = false;
+}
+
 #else
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab, const char * grammar_kind,
                                        const char * grammar_data) {
     if (!vocab || !grammar_data || grammar_data[0] == '\0') {
+        g_tl_last_init_cache_hit = false;
         return nullptr;
     }
-    auto * ctx = new llama_sampler_llg_pda();
-    ctx->vocab        = vocab;
-    ctx->grammar_kind = grammar_kind ? grammar_kind : "json_schema";
-    ctx->grammar_data = grammar_data;
-    if (!ctx->prog.compile(ctx->grammar_kind, ctx->grammar_data)) {
-        delete ctx;
+    const std::string kind = grammar_kind ? grammar_kind : "json_schema";
+    const std::string data = grammar_data;
+
+    bool hit = false;
+    auto prog = get_pda_cache().get_or_compile_program(kind, data, hit);
+    g_tl_last_init_cache_hit = hit;
+    if (!prog || !prog->valid) {
         LOG_WRN("llguidance (cmake -DLLAMA_LLGUIDANCE=ON) is not enabled and fallback PDA could not compile grammar\n");
         return nullptr;
     }
-    ctx->cur_state = ctx->prog.initial_state();
-    ctx->build_vocab_index();
+
+    auto vidx = get_pda_cache().get_or_build_vocab(vocab);
+    if (!vidx) {
+        return nullptr;
+    }
+
+    auto * ctx = new llama_sampler_llg_pda();
+    ctx->vidx         = std::move(vidx);
+    ctx->prog         = std::move(prog);
+    ctx->grammar_kind = kind;
+    ctx->grammar_data = data;
+    ctx->cur_state    = ctx->prog->initial_state();
     return llama_sampler_init(&llama_sampler_llg_pda_i, ctx);
 }
 
@@ -1238,4 +2021,38 @@ bool llama_sampler_llg_rollback(llama_sampler * smpl, size_t num_tokens) {
     return static_cast<llama_sampler_llg_pda *>(smpl->ctx)->rollback(num_tokens);
 }
 
+bool common_llg_can_compile(const llama_vocab * vocab, const char * grammar_kind,
+                            const char * grammar_data, bool * out_cache_hit) {
+    if (!vocab || !grammar_data || grammar_data[0] == '\0') {
+        if (out_cache_hit) *out_cache_hit = false;
+        return false;
+    }
+    const std::string kind = grammar_kind ? grammar_kind : "json_schema";
+    const std::string data = grammar_data;
+    bool hit = false;
+    auto prog = get_pda_cache().get_or_compile_program(kind, data, hit);
+    g_tl_last_init_cache_hit = hit;
+    if (out_cache_hit) *out_cache_hit = hit;
+    return prog != nullptr && prog->valid;
+}
+
+void common_llg_cache_clear() {
+    get_pda_cache().clear();
+    g_llg_cache_hits.store(0, std::memory_order_relaxed);
+    g_llg_cache_misses.store(0, std::memory_order_relaxed);
+    g_tl_last_init_cache_hit = false;
+}
+
 #endif  // LLAMA_USE_LLGUIDANCE
+
+bool common_llg_last_init_cache_hit() {
+    return g_tl_last_init_cache_hit;
+}
+
+uint64_t common_llg_cache_hits() {
+    return g_llg_cache_hits.load(std::memory_order_relaxed);
+}
+
+uint64_t common_llg_cache_misses() {
+    return g_llg_cache_misses.load(std::memory_order_relaxed);
+}

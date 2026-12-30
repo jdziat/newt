@@ -81,6 +81,28 @@ std::string task_params::cap_prediction_for_tokenize(const std::string & content
     return content.substr(0, tok_len);
 }
 
+int32_t task_params::clamp_prediction_draft_len(
+        int32_t n_draft_max,
+        int32_t n_ubatch,
+        int32_t n_outputs_max,
+        int32_t n_outputs_max_per_seq,
+        int32_t outputs_budget_rem) {
+    int32_t cap = std::max<int32_t>(0, n_draft_max);
+    if (n_ubatch > 0) {
+        cap = std::min<int32_t>(cap, std::max<int32_t>(0, n_ubatch - 1));
+    }
+    if (n_outputs_max > 0) {
+        cap = std::min<int32_t>(cap, std::max<int32_t>(0, n_outputs_max - 1));
+    }
+    if (n_outputs_max_per_seq > 0) {
+        cap = std::min<int32_t>(cap, std::max<int32_t>(0, n_outputs_max_per_seq - 1));
+    }
+    if (outputs_budget_rem >= 0) {
+        cap = std::min<int32_t>(cap, std::max<int32_t>(0, outputs_budget_rem));
+    }
+    return std::max<int32_t>(0, cap);
+}
+
 json task_params::format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const {
     json data = json::array();
     for (const auto & lb : logit_bias) {
@@ -377,6 +399,12 @@ static inline void attach_deepconf_telemetry(json & target, const server_task_re
             }
         }
         target["confidence"] = std::move(cj);
+    }
+    if (target.contains("timings") && target["timings"].is_object() &&
+        (r.llg_jump_forward_active || r.llg_ff_tokens_injected > 0 || r.llg_ff_jumps > 0 || r.llg_grammar_cache_hit)) {
+        target["timings"]["llg_ff_tokens_injected"] = r.llg_ff_tokens_injected;
+        target["timings"]["llg_ff_jumps"]           = r.llg_ff_jumps;
+        target["timings"]["llg_grammar_cache_hit"]  = r.llg_grammar_cache_hit;
     }
     if (r.deepconf_brake_enabled || r.deepconf_tokens_saved > 0) {
         target["deepconf_tokens_saved"] = r.deepconf_tokens_saved;
