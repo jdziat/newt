@@ -238,6 +238,10 @@ bool llama_rlvr_v2_mode_from_str(const char * s, llama_rlvr_v2_mode & out) {
         out = LLAMA_RLVR_V2_SDPO_GSPO;
         return true;
     }
+    if (v == "sdpo-cispo" || v == "sdpo_cispo") {
+        out = LLAMA_RLVR_V2_SDPO_CISPO;
+        return true;
+    }
     if (v == "ttrl") {
         out = LLAMA_RLVR_V2_TTRL;
         return true;
@@ -247,14 +251,21 @@ bool llama_rlvr_v2_mode_from_str(const char * s, llama_rlvr_v2_mode & out) {
 
 const char * llama_rlvr_v2_mode_name(llama_rlvr_v2_mode mode) {
     switch (mode) {
-        case LLAMA_RLVR_V2_DAPO:      return "dapo";
-        case LLAMA_RLVR_V2_SDPO:      return "sdpo";
-        case LLAMA_RLVR_V2_GSPO:      return "gspo";
-        case LLAMA_RLVR_V2_CISPO:     return "cispo";
-        case LLAMA_RLVR_V2_SDPO_GSPO: return "sdpo-gspo";
-        case LLAMA_RLVR_V2_TTRL:      return "ttrl";
+        case LLAMA_RLVR_V2_DAPO:       return "dapo";
+        case LLAMA_RLVR_V2_SDPO:       return "sdpo";
+        case LLAMA_RLVR_V2_GSPO:       return "gspo";
+        case LLAMA_RLVR_V2_CISPO:      return "cispo";
+        case LLAMA_RLVR_V2_SDPO_GSPO:  return "sdpo-gspo";
+        case LLAMA_RLVR_V2_TTRL:       return "ttrl";
+        case LLAMA_RLVR_V2_SDPO_CISPO: return "sdpo-cispo";
     }
     return "dapo";
+}
+
+bool llama_rlvr_mode_uses_sdpo(llama_rlvr_v2_mode mode) {
+    return mode == LLAMA_RLVR_V2_SDPO ||
+           mode == LLAMA_RLVR_V2_SDPO_GSPO ||
+           mode == LLAMA_RLVR_V2_SDPO_CISPO;
 }
 
 bool llama_sdpo_kl_mode_from_str(const char * s, llama_sdpo_kl_mode & out) {
@@ -738,9 +749,9 @@ llama_rlvr_step_weights llama_rlvr_compute_step_weights(
     const double adv_lim = (std::isfinite(cfg.adv_clip) && cfg.adv_clip > 0.0f)
         ? static_cast<double>(cfg.adv_clip) : 0.0;
 
-    const bool use_sdpo = (cfg.mode == LLAMA_RLVR_V2_SDPO || cfg.mode == LLAMA_RLVR_V2_SDPO_GSPO);
-    const bool use_gspo = (cfg.mode == LLAMA_RLVR_V2_GSPO || cfg.mode == LLAMA_RLVR_V2_SDPO_GSPO);
-    const bool use_cispo = (cfg.mode == LLAMA_RLVR_V2_CISPO);
+    const bool use_sdpo  = llama_rlvr_mode_uses_sdpo(cfg.mode);
+    const bool use_gspo  = (cfg.mode == LLAMA_RLVR_V2_GSPO || cfg.mode == LLAMA_RLVR_V2_SDPO_GSPO);
+    const bool use_cispo = (cfg.mode == LLAMA_RLVR_V2_CISPO || cfg.mode == LLAMA_RLVR_V2_SDPO_CISPO);
 
     double seq_ratio_sum  = 0.0;
     size_t active_seqs    = 0;
@@ -882,6 +893,90 @@ llama_rlvr_step_weights llama_rlvr_compute_step_weights(
         ? static_cast<float>(std::sqrt(grad_sq_sum) / static_cast<double>(active_tokens)) : 0.0f;
 
     return out;
+}
+
+llama_rlvr_group_filter_result llama_rlvr_filter_group(
+        const std::vector<llama_rlvr_group_item> & items,
+        const llama_rlvr_group_filter_cfg        & cfg) {
+    llama_rlvr_group_filter_result res;
+    const size_t G = items.size();
+    res.keep.assign(G, false);
+    res.sdpo_only.assign(G, false);
+    res.advantage.assign(G, 0.0f);
+    if (G == 0) {
+        return res;
+    }
+
+    const bool   use_sdpo = llama_rlvr_mode_uses_sdpo(cfg.mode);
+    const double adv_lim  = (std::isfinite(cfg.adv_clip) && cfg.adv_clip > 0.0f)
+        ? static_cast<double>(cfg.adv_clip) : 2.5;
+    const float  all_pass_adv = std::isfinite(cfg.keep_all_pass_adv) ? cfg.keep_all_pass_adv : 0.0f;
+
+    bool group_has_feedback = false;
+    for (size_t g = 0; g < G; ++g) {
+        if (items[g].passed) {
+            ++res.n_pass;
+        }
+        if (!items[g].passed && items[g].has_feedback) {
+            group_has_feedback = true;
+        }
+        const double r = std::isfinite(items[g].reward) ? static_cast<double>(items[g].reward) : 0.0;
+        res.mean_reward += r;
+    }
+    res.mean_reward /= static_cast<double>(G);
+
+    double var_r = 0.0;
+    for (size_t g = 0; g < G; ++g) {
+        const double r = std::isfinite(items[g].reward) ? static_cast<double>(items[g].reward) : 0.0;
+        const double d = r - res.mean_reward;
+        var_r += d * d;
+    }
+    res.std_reward = std::sqrt(var_r / static_cast<double>(G));
+
+    for (size_t g = 0; g < G; ++g) {
+        const auto & it = items[g];
+        const bool is_overlong = cfg.mask_overlong && it.truncated;
+        const bool can_sdpo    = use_sdpo && !it.passed && it.has_feedback;
+
+        if (res.n_pass == G) {
+            if (!is_overlong && all_pass_adv > 0.0f) {
+                res.keep[g]      = true;
+                res.advantage[g] = all_pass_adv;
+            }
+        } else if (res.n_pass == 0 && res.std_reward < 1e-4) {
+            // 0%-pass zero-variance group:
+            // Pure DAPO/GSPO/CISPO skips it (0 advantage variance), whereas SDPO modes keep
+            // every failing rollout carrying verifier feedback with scalar advantage = 0.0f
+            // so dense per-token teacher-student KL distillation updates weights cleanly.
+            if (use_sdpo && group_has_feedback && it.has_feedback) {
+                res.keep[g]      = true;
+                res.sdpo_only[g] = true;
+                res.advantage[g] = 0.0f;
+            }
+        } else if (is_overlong) {
+            // Mask overlong rollouts from scalar PG noise, but in SDPO modes still learn dense
+            // per-token teacher KL from real verifier feedback on failing rollouts.
+            if (can_sdpo) {
+                res.keep[g]      = true;
+                res.sdpo_only[g] = true;
+                res.advantage[g] = 0.0f;
+            }
+        } else {
+            const double r = std::isfinite(it.reward) ? static_cast<double>(it.reward) : 0.0;
+            const double a = (r - res.mean_reward) / std::max(res.std_reward, 1e-4);
+            res.advantage[g] = static_cast<float>(std::max(-adv_lim, std::min(adv_lim, a)));
+            res.keep[g]      = true;
+        }
+
+        if (res.keep[g]) {
+            ++res.n_kept;
+            if (can_sdpo) {
+                ++res.n_sdpo_kept;
+            }
+        }
+    }
+
+    return res;
 }
 
 // ----------------------------------------------------------------------------

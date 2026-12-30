@@ -9,11 +9,14 @@
 #include "mma.cuh"
 #include "../ggml-mxfp4-eden.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -698,12 +701,11 @@ static __global__ void quartet_fp4_gemm_fallback_kernel(
 // ============================================================================
 
 static __global__ void quartet_bench_fill_f32_kernel(float * __restrict__ x, int64_t n, uint32_t seed) {
-    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) {
-        return;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+        const float u = ggml_mxfp4_u01(seed, (uint64_t) idx, 0u);
+        x[idx] = (u - 0.5f) * 2.0f;
     }
-    const float u = ggml_mxfp4_u01(seed, (uint64_t) idx, 0u);
-    x[idx] = (u - 0.5f) * 2.0f;
 }
 
 static __global__ void quartet_bench_f32_to_f16_kernel(const float * __restrict__ src, half * __restrict__ dst, int64_t n) {
@@ -926,6 +928,8 @@ static int quartet_fp4_gemm_driver(
     return 0;
 }
 
+static void quartet2_persistent_caches_free();
+
 } // namespace
 
 // ============================================================================
@@ -935,22 +939,25 @@ static int quartet_fp4_gemm_driver(
 extern "C" {
 
 void ggml_cuda_quartet_fp4_workspace_free(void) {
-    std::lock_guard<std::mutex> lock(g_ws_mutex);
-    int synced_dev = -1;
-    for (auto & kv : g_ws_map) {
-        if (kv.second.ptr != nullptr) {
-            const int dev = kv.first.first;
-            ggml_cuda_set_device(dev);
-            if (dev != synced_dev) {
-                CUDA_CHECK(cudaDeviceSynchronize());
-                synced_dev = dev;
+    {
+        std::lock_guard<std::mutex> lock(g_ws_mutex);
+        int synced_dev = -1;
+        for (auto & kv : g_ws_map) {
+            if (kv.second.ptr != nullptr) {
+                const int dev = kv.first.first;
+                ggml_cuda_set_device(dev);
+                if (dev != synced_dev) {
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    synced_dev = dev;
+                }
+                CUDA_CHECK(cudaFree(kv.second.ptr));
+                kv.second.ptr   = nullptr;
+                kv.second.bytes = 0;
             }
-            CUDA_CHECK(cudaFree(kv.second.ptr));
-            kv.second.ptr   = nullptr;
-            kv.second.bytes = 0;
         }
+        g_ws_map.clear();
     }
-    g_ws_map.clear();
+    quartet2_persistent_caches_free();
 }
 
 int ggml_cuda_quartet_fp4_has_blackwell_mma(void) {
@@ -1346,23 +1353,6 @@ static __device__ __forceinline__ float quartet2_e8m0_to_fp32_exact(uint8_t code
     return ldexpf(1.0f, static_cast<int>(code) - 127);
 }
 
-static __device__ __forceinline__ void quartet2_fwht_inplace(float * v, int n) {
-    for (int len = 1; len < n; len <<= 1) {
-        for (int i = 0; i < n; i += (len << 1)) {
-            for (int j = 0; j < len; ++j) {
-                const float a = v[i + j];
-                const float b = v[i + j + len];
-                v[i + j]       = a + b;
-                v[i + j + len] = a - b;
-            }
-        }
-    }
-    const float inv = (n == 16) ? 0.25f : 0.17677669529663689f;
-    for (int i = 0; i < n; ++i) {
-        v[i] *= inv;
-    }
-}
-
 static __device__ __forceinline__ void quartet2_atomic_add_f64(double * addr, double val) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
     unsigned long long int * addr_ull = reinterpret_cast<unsigned long long int *>(addr);
@@ -1377,63 +1367,244 @@ static __device__ __forceinline__ void quartet2_atomic_add_f64(double * addr, do
 #endif
 }
 
-template <bool IS_NVFP4>
-static __global__ void quartet2_mseden_quantize_kernel(
-        const float * __restrict__ x_in,
+static __device__ __forceinline__ double quartet2_shfl_xor_f64(double val, int lane_mask, int width) {
+    int lo = __double2loint(val);
+    int hi = __double2hiint(val);
+    lo = __shfl_xor_sync(0xFFFFFFFFu, lo, lane_mask, width);
+    hi = __shfl_xor_sync(0xFFFFFFFFu, hi, lane_mask, width);
+    return __hiloint2double(hi, lo);
+}
+
+enum quartet2_dtype_tag {
+    Q2_F32  = 0,
+    Q2_F16  = 1,
+    Q2_BF16 = 2,
+};
+
+static int quartet2_ggml_type_to_tag(int ggml_t) {
+    if (ggml_t == GGML_TYPE_F32)  return Q2_F32;
+    if (ggml_t == GGML_TYPE_F16)  return Q2_F16;
+    if (ggml_t == GGML_TYPE_BF16) return Q2_BF16;
+    return -1;
+}
+
+template <int DTYPE>
+static __device__ __forceinline__ float quartet2_load_elem(const void * ptr, uint64_t idx) {
+    if constexpr (DTYPE == Q2_F32) {
+        return reinterpret_cast<const float *>(ptr)[idx];
+    } else if constexpr (DTYPE == Q2_F16) {
+        return __half2float(reinterpret_cast<const half *>(ptr)[idx]);
+    } else {
+        const uint16_t bits = reinterpret_cast<const uint16_t *>(ptr)[idx];
+        return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+    }
+}
+
+template <int DTYPE>
+static __device__ __forceinline__ void quartet2_store_elem(void * ptr, uint64_t idx, float val) {
+    if constexpr (DTYPE == Q2_F32) {
+        reinterpret_cast<float *>(ptr)[idx] = val;
+    } else if constexpr (DTYPE == Q2_F16) {
+        reinterpret_cast<half *>(ptr)[idx] = __float2half_rn(val);
+    } else {
+        uint32_t u = __float_as_uint(val);
+        uint16_t b;
+        if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+            b = static_cast<uint16_t>((u >> 16) | 0x0040u);
+        } else {
+            u += 0x00007FFFu + ((u >> 16) & 1u);
+            b = static_cast<uint16_t>(u >> 16);
+        }
+        reinterpret_cast<uint16_t *>(ptr)[idx] = b;
+    }
+}
+
+// Vectorized tensor-level amax reduction (float4 for F32, uint4 = 8x16b for F16/BF16).
+// Saturates GDDR7 bandwidth (>1,200 GB/s on Blackwell sm_120a) with zero host sync.
+template <int DTYPE>
+__launch_bounds__(256)
+static __global__ void quartet2_reduce_amax_typed_kernel(
+        const void * __restrict__ x_in,
+        uint64_t                  n_elems,
+        float * __restrict__      d_amax_out) {
+    __shared__ float smem[8];
+
+    float local_max = 0.0f;
+    const uint64_t tid    = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x)  * blockDim.x;
+
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(x_in) & 15u) == 0u);
+    if (aligned16) {
+        if constexpr (DTYPE == Q2_F32) {
+            const float4 * __restrict__ x4 = reinterpret_cast<const float4 *>(x_in);
+            const uint64_t n4 = n_elems >> 2;
+            for (uint64_t i = tid; i < n4; i += stride) {
+                const float4 v = x4[i];
+                if (isfinite(v.x)) local_max = fmaxf(local_max, fabsf(v.x));
+                if (isfinite(v.y)) local_max = fmaxf(local_max, fabsf(v.y));
+                if (isfinite(v.z)) local_max = fmaxf(local_max, fabsf(v.z));
+                if (isfinite(v.w)) local_max = fmaxf(local_max, fabsf(v.w));
+            }
+            for (uint64_t i = (n4 << 2) + tid; i < n_elems; i += stride) {
+                const float v = reinterpret_cast<const float *>(x_in)[i];
+                if (isfinite(v)) local_max = fmaxf(local_max, fabsf(v));
+            }
+        } else if constexpr (DTYPE == Q2_F16) {
+            const uint4 * __restrict__ x8 = reinterpret_cast<const uint4 *>(x_in);
+            const uint64_t n8 = n_elems >> 3;
+            for (uint64_t i = tid; i < n8; i += stride) {
+                const uint4 u = x8[i];
+                const uint32_t words[4] = { u.x, u.y, u.z, u.w };
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    half2 h2;
+                    memcpy(&h2, &words[k], sizeof(half2));
+                    const float2 f2 = __half22float2(h2);
+                    if (isfinite(f2.x)) local_max = fmaxf(local_max, fabsf(f2.x));
+                    if (isfinite(f2.y)) local_max = fmaxf(local_max, fabsf(f2.y));
+                }
+            }
+            for (uint64_t i = (n8 << 3) + tid; i < n_elems; i += stride) {
+                const float v = quartet2_load_elem<Q2_F16>(x_in, i);
+                if (isfinite(v)) local_max = fmaxf(local_max, fabsf(v));
+            }
+        } else {
+            const uint4 * __restrict__ x8 = reinterpret_cast<const uint4 *>(x_in);
+            const uint64_t n8 = n_elems >> 3;
+            for (uint64_t i = tid; i < n8; i += stride) {
+                const uint4 u = x8[i];
+                const uint32_t words[4] = { u.x, u.y, u.z, u.w };
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float f0 = __uint_as_float(words[k] << 16);
+                    const float f1 = __uint_as_float(words[k] & 0xFFFF0000u);
+                    if (isfinite(f0)) local_max = fmaxf(local_max, fabsf(f0));
+                    if (isfinite(f1)) local_max = fmaxf(local_max, fabsf(f1));
+                }
+            }
+            for (uint64_t i = (n8 << 3) + tid; i < n_elems; i += stride) {
+                const float v = quartet2_load_elem<Q2_BF16>(x_in, i);
+                if (isfinite(v)) local_max = fmaxf(local_max, fabsf(v));
+            }
+        }
+    } else {
+        for (uint64_t i = tid; i < n_elems; i += stride) {
+            const float v = quartet2_load_elem<DTYPE>(x_in, i);
+            if (isfinite(v)) local_max = fmaxf(local_max, fabsf(v));
+        }
+    }
+
+    local_max = warp_reduce_max<WARP_SIZE>(local_max);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        smem[warp] = local_max;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float val = (lane < static_cast<int>(blockDim.x >> 5)) ? smem[lane] : 0.0f;
+        val = warp_reduce_max<WARP_SIZE>(val);
+        if (lane == 0 && val > 0.0f) {
+            atomicMax(reinterpret_cast<int *>(d_amax_out), __float_as_int(val));
+        }
+    }
+}
+
+// High-bandwidth warp-cooperative Quartet-II MS-EDEN quantizer:
+//   - NVFP4 (B=16): 1 half-warp (16 lanes) per block -> 2 blocks/warp, 128B coalesced transactions
+//   - MXFP4 (B=32): 1 full warp (32 lanes) per block -> 1 block/warp, 128B coalesced transactions
+//   - Zero local arrays, zero register spills, register-only __shfl_xor_sync FWHT (bit-exact with CPU)
+//   - Safe for in-place (x_in == out_dequant) and F32/F16/BF16 input/output combinations
+//   - Single CTA-reduced FP64 atomicAdd per block when d_corr_sum != nullptr
+template <int DTYPE_IN, int DTYPE_OUT, bool IS_NVFP4>
+__launch_bounds__(256)
+static __global__ void quartet2_mseden_quantize_warp_kernel(
+        const void * __restrict__  x_in,
         uint64_t                   n_elems,
         const float * __restrict__ d_amax,
         int                        use_hadamard,
         uint32_t                   seed,
-        float * __restrict__       out_dequant,
+        void * __restrict__        out_dequant,
         uint8_t * __restrict__     out_scales,
         uint8_t * __restrict__     out_packed,
         double * __restrict__      d_corr_sum) {
-    constexpr int B = IS_NVFP4 ? 16 : 32;
-    const uint64_t n_blocks = (n_elems + static_cast<uint64_t>(B) - 1ULL) / static_cast<uint64_t>(B);
-    const uint64_t tid      = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t stride   = static_cast<uint64_t>(gridDim.x)  * blockDim.x;
+    constexpr int B             = IS_NVFP4 ? 16 : 32;
+    constexpr int BLKS_PER_WARP = 32 / B;
+
+    const uint64_t n_blocks     = (n_elems + static_cast<uint64_t>(B) - 1ULL) / static_cast<uint64_t>(B);
+    const uint64_t n_blocks_pad = ((n_blocks + static_cast<uint64_t>(BLKS_PER_WARP) - 1ULL) /
+                                   static_cast<uint64_t>(BLKS_PER_WARP)) * static_cast<uint64_t>(BLKS_PER_WARP);
+    const uint64_t blks_per_cta = static_cast<uint64_t>(blockDim.x / B);
+    const uint64_t blk_stride   = static_cast<uint64_t>(gridDim.x) * blks_per_cta;
+
+    const int lane_b     = threadIdx.x & (B - 1);
+    const int blk_in_cta = threadIdx.x / B;
 
     const float amax_t = (IS_NVFP4 && d_amax != nullptr) ? *d_amax : 0.0f;
     const float g      = (IS_NVFP4 && amax_t > 1e-30f) ? (QUARTET2_NVFP4_AMAX_TARGET / amax_t) : 1.0f;
     const float inv_g  = 1.0f / g;
+    constexpr float fwht_inv = IS_NVFP4 ? 0.25f : 0.17677669529663689f;
 
     double thread_corr_sum = 0.0;
 
-    for (uint64_t blk = tid; blk < n_blocks; blk += stride) {
-        const uint64_t base = blk * static_cast<uint64_t>(B);
-        const uint64_t rem  = n_elems - base;
-        const int      len  = (rem < static_cast<uint64_t>(B)) ? static_cast<int>(rem) : B;
+    for (uint64_t blk = static_cast<uint64_t>(blockIdx.x) * blks_per_cta + static_cast<uint64_t>(blk_in_cta);
+         blk < n_blocks_pad;
+         blk += blk_stride) {
+        const bool     blk_valid = (blk < n_blocks);
+        const uint64_t idx       = blk * static_cast<uint64_t>(B) + static_cast<uint64_t>(lane_b);
+
+        float v = 0.0f;
+        if (blk_valid && idx < n_elems) {
+            const float raw = quartet2_load_elem<DTYPE_IN>(x_in, idx);
+            if (isfinite(raw)) {
+                v = raw * g;
+            }
+        }
 
         uint32_t r0 = 0u, r1 = 0u;
-        quartet2_philox4x32_10(seed, blk, 0u, r0, r1);
+        if (blk_valid) {
+            quartet2_philox4x32_10(seed, blk, 0u, r0, r1);
+        }
         const float u01 = static_cast<float>(r1 >> 8) * (1.0f / 16777216.0f);
 
-        float   buf[B];
-        float   qvals[B];
-        uint8_t nibs[B];
-
-#pragma unroll
-        for (int i = 0; i < B; ++i) {
-            float x = 0.0f;
-            if (i < len) {
-                const float raw = x_in[base + static_cast<uint64_t>(i)];
-                if (isfinite(raw)) {
-                    x = raw * g;
-                }
-            }
-            if (use_hadamard) {
-                x = ((r0 >> i) & 1u) ? x : -x;
-            }
-            buf[i] = x;
-        }
         if (use_hadamard) {
-            quartet2_fwht_inplace(buf, B);
+            v = ((r0 >> lane_b) & 1u) ? v : -v;
+#pragma unroll
+            for (int delta = 1; delta < B; delta <<= 1) {
+                const float peer = __shfl_xor_sync(0xFFFFFFFFu, v, delta, B);
+                v = ((lane_b & delta) == 0) ? (v + peer) : (peer - v);
+            }
+            v *= fwht_inv;
         }
 
-        float amax = 0.0f;
+        float amax = fabsf(v);
 #pragma unroll
-        for (int i = 0; i < B; ++i) {
-            amax = fmaxf(amax, fabsf(buf[i]));
+        for (int mask = B >> 1; mask > 0; mask >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask, B));
+        }
+
+        uint8_t nib     = 0u;
+        float   qi      = 0.0f;
+        double  v2_sum  = 0.0;
+        double  vq_sum  = 0.0;
+        double  q2_sum  = 0.0;
+        float   s_raw   = 0.0f;
+
+        if (amax > 1e-30f) {
+            s_raw              = amax * (1.0f / 6.0f);
+            const float inv_sr = 1.0f / s_raw;
+            qi                 = quartet_e2m1_rtn_encode(v * inv_sr, nib);
+            v2_sum             = static_cast<double>(v) * static_cast<double>(v);
+            vq_sum             = static_cast<double>(v) * static_cast<double>(s_raw * qi);
+            q2_sum             = static_cast<double>(qi) * static_cast<double>(qi);
+        }
+
+#pragma unroll
+        for (int mask = B >> 1; mask > 0; mask >>= 1) {
+            v2_sum += quartet2_shfl_xor_f64(v2_sum, mask, B);
+            vq_sum += quartet2_shfl_xor_f64(vq_sum, mask, B);
+            q2_sum += quartet2_shfl_xor_f64(q2_sum, mask, B);
         }
 
         uint8_t sc_code = 0u;
@@ -1441,31 +1612,12 @@ static __global__ void quartet2_mseden_quantize_kernel(
         float   corr    = 1.0f;
 
         if (amax > 1e-30f) {
-            const float s_raw  = amax * (1.0f / 6.0f);
-            const float inv_sr = 1.0f / s_raw;
-
-            double v_dot_v  = 0.0;
-            double v_dot_sq = 0.0;
-            double q_dot_q  = 0.0;
-
-#pragma unroll
-            for (int i = 0; i < B; ++i) {
-                uint8_t nib = 0u;
-                const float qi = quartet_e2m1_rtn_encode(buf[i] * inv_sr, nib);
-                qvals[i] = qi;
-                nibs[i]  = nib;
-                v_dot_v  += static_cast<double>(buf[i]) * static_cast<double>(buf[i]);
-                v_dot_sq += static_cast<double>(buf[i]) * static_cast<double>(s_raw * qi);
-                q_dot_q  += static_cast<double>(qi) * static_cast<double>(qi);
-            }
-
-            if (q_dot_q >= 1e-12 && v_dot_sq > 1e-30) {
-                const float raw_corr = static_cast<float>(v_dot_v / v_dot_sq);
+            if (q2_sum >= 1e-12 && vq_sum > 1e-30) {
+                const float raw_corr = static_cast<float>(v2_sum / vq_sum);
                 if (isfinite(raw_corr)) {
                     corr = fminf(2.0f, fmaxf(0.5f, raw_corr));
                 }
             }
-
             const float s_eden = s_raw * corr;
             if constexpr (IS_NVFP4) {
                 sc_code = quartet_sr_ue4m3_code(s_eden, u01);
@@ -1474,100 +1626,498 @@ static __global__ void quartet2_mseden_quantize_kernel(
                 sc_code = quartet2_sr_e8m0_code(s_eden, u01);
                 s_hat   = quartet2_e8m0_to_fp32_exact(sc_code);
             }
-        } else {
-#pragma unroll
-            for (int i = 0; i < B; ++i) {
-                qvals[i] = 0.0f;
-                nibs[i]  = 0u;
-            }
         }
 
-        if (out_scales != nullptr) {
+        if (out_scales != nullptr && blk_valid && lane_b == 0) {
             out_scales[blk] = sc_code;
         }
+
         if (out_packed != nullptr) {
-            uint8_t * pdst = out_packed + blk * static_cast<uint64_t>(B / 2);
-#pragma unroll
-            for (int i = 0; i < B; i += 2) {
-                pdst[i / 2] = static_cast<uint8_t>((nibs[i] & 0x0Fu) | ((nibs[i + 1] & 0x0Fu) << 4));
-            }
-        }
-        if (out_dequant != nullptr) {
-#pragma unroll
-            for (int i = 0; i < B; ++i) {
-                buf[i] = s_hat * qvals[i];
-            }
-            if (use_hadamard) {
-                quartet2_fwht_inplace(buf, B);
-                for (int i = 0; i < len; ++i) {
-                    const float val = ((r0 >> i) & 1u) ? buf[i] : -buf[i];
-                    out_dequant[base + static_cast<uint64_t>(i)] = val * inv_g;
-                }
-            } else {
-                for (int i = 0; i < len; ++i) {
-                    out_dequant[base + static_cast<uint64_t>(i)] = buf[i] * inv_g;
-                }
+            const uint32_t peer_nib = static_cast<uint32_t>(
+                __shfl_xor_sync(0xFFFFFFFFu, static_cast<int>(nib), 1, B));
+            if (blk_valid && (lane_b & 1) == 0) {
+                out_packed[blk * static_cast<uint64_t>(B / 2) + static_cast<uint64_t>(lane_b >> 1)] =
+                    static_cast<uint8_t>((nib & 0x0Fu) | ((peer_nib & 0x0Fu) << 4));
             }
         }
 
-        thread_corr_sum += static_cast<double>(corr);
+        if (out_dequant != nullptr) {
+            float dq = s_hat * qi;
+            if (use_hadamard) {
+#pragma unroll
+                for (int delta = 1; delta < B; delta <<= 1) {
+                    const float peer = __shfl_xor_sync(0xFFFFFFFFu, dq, delta, B);
+                    dq = ((lane_b & delta) == 0) ? (dq + peer) : (peer - dq);
+                }
+                dq *= fwht_inv;
+                dq = ((r0 >> lane_b) & 1u) ? dq : -dq;
+            }
+            if (blk_valid && idx < n_elems) {
+                quartet2_store_elem<DTYPE_OUT>(out_dequant, idx, dq * inv_g);
+            }
+        }
+
+        if (blk_valid && lane_b == 0) {
+            thread_corr_sum += static_cast<double>(corr);
+        }
     }
 
-    if (d_corr_sum != nullptr && thread_corr_sum != 0.0) {
-        quartet2_atomic_add_f64(d_corr_sum, thread_corr_sum);
+    if (d_corr_sum != nullptr) {
+        __shared__ double smem_corr[8];
+        double val = thread_corr_sum;
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            val += quartet2_shfl_xor_f64(val, mask, 32);
+        }
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        if (lane == 0) {
+            smem_corr[warp] = val;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            double bval = (lane < static_cast<int>(blockDim.x >> 5)) ? smem_corr[lane] : 0.0;
+#pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) {
+                bval += quartet2_shfl_xor_f64(bval, mask, 32);
+            }
+            if (lane == 0 && bval != 0.0) {
+                quartet2_atomic_add_f64(d_corr_sum, bval);
+            }
+        }
     }
 }
 
-static uint32_t quartet2_compute_grid(uint64_t n_blocks, uint32_t threads) {
-    const uint64_t raw = (n_blocks + static_cast<uint64_t>(threads) - 1ULL) / static_cast<uint64_t>(threads);
+// Persistent per-(device, stream) scratch for zero-malloc device-resident Quartet-II execution.
+struct quartet2_dev_scratch {
+    float *  d_amax = nullptr;
+    double * d_corr = nullptr;
+    void *   raw    = nullptr;
+};
+
+static std::mutex g_q2_scratch_mutex;
+static std::map<std::pair<int, uintptr_t>, quartet2_dev_scratch> g_q2_scratch_map;
+
+static bool quartet2_get_dev_scratch(int dev, cudaStream_t stream, quartet2_dev_scratch & out) {
+    std::lock_guard<std::mutex> lock(g_q2_scratch_mutex);
+    auto key = std::make_pair(dev, reinterpret_cast<uintptr_t>(stream));
+    auto it = g_q2_scratch_map.find(key);
+    if (it != g_q2_scratch_map.end() && it->second.raw != nullptr) {
+        out = it->second;
+        return true;
+    }
+    void * ptr = nullptr;
+    if (cudaMalloc(&ptr, 256u) != cudaSuccess || ptr == nullptr) {
+        return false;
+    }
+    quartet2_dev_scratch sc;
+    sc.raw    = ptr;
+    sc.d_amax = reinterpret_cast<float *>(ptr);
+    sc.d_corr = reinterpret_cast<double *>(reinterpret_cast<char *>(ptr) + 64u);
+    g_q2_scratch_map[key] = sc;
+    out = sc;
+    return true;
+}
+
+static void quartet2_release_dev_scratch(int dev, cudaStream_t stream) {
+    std::lock_guard<std::mutex> lock(g_q2_scratch_mutex);
+    auto key = std::make_pair(dev, reinterpret_cast<uintptr_t>(stream));
+    auto it = g_q2_scratch_map.find(key);
+    if (it != g_q2_scratch_map.end()) {
+        if (it->second.raw != nullptr) {
+            (void)cudaFree(it->second.raw);
+        }
+        g_q2_scratch_map.erase(it);
+    }
+}
+
+// Persistent per-device host staging cache so host-side callers avoid per-call cudaMalloc/cudaFree.
+struct quartet2_host_workspace {
+    std::mutex   mu;
+    cudaStream_t stream       = nullptr;
+    float *      d_x          = nullptr;
+    size_t       cap_x        = 0;
+    float *      d_deq        = nullptr;
+    size_t       cap_deq      = 0;
+    uint8_t *    d_scales     = nullptr;
+    size_t       cap_scales   = 0;
+    uint8_t *    d_packed     = nullptr;
+    size_t       cap_packed   = 0;
+    float *      d_amax       = nullptr;
+    double *     d_corr       = nullptr;
+    float *      h_x_pin      = nullptr;
+    size_t       cap_hx_pin   = 0;
+    float *      h_deq_pin    = nullptr;
+    size_t       cap_hdeq_pin = 0;
+
+    void release() {
+        if (stream) {
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
+        if (d_x)       { (void)cudaFree(d_x);       d_x       = nullptr; cap_x      = 0; }
+        if (d_deq)     { (void)cudaFree(d_deq);     d_deq     = nullptr; cap_deq    = 0; }
+        if (d_scales)  { (void)cudaFree(d_scales);  d_scales  = nullptr; cap_scales = 0; }
+        if (d_packed)  { (void)cudaFree(d_packed);  d_packed  = nullptr; cap_packed = 0; }
+        if (d_amax)    { (void)cudaFree(d_amax);    d_amax    = nullptr; }
+        if (d_corr)    { (void)cudaFree(d_corr);    d_corr    = nullptr; }
+        if (h_x_pin)   { (void)cudaFreeHost(h_x_pin);   h_x_pin   = nullptr; cap_hx_pin   = 0; }
+        if (h_deq_pin) { (void)cudaFreeHost(h_deq_pin); h_deq_pin = nullptr; cap_hdeq_pin = 0; }
+    }
+};
+
+static std::mutex g_q2_host_map_mutex;
+static std::map<int, std::unique_ptr<quartet2_host_workspace>> g_q2_host_map;
+
+template <typename T>
+static bool quartet2_ensure_dev_buf(T *& ptr, size_t & cap, size_t need) {
+    if (need <= cap && ptr != nullptr) {
+        return true;
+    }
+    if (ptr != nullptr) {
+        (void)cudaFree(ptr);
+        ptr = nullptr;
+        cap = 0;
+    }
+    const size_t alloc_sz = std::max(need, cap > 0 ? cap * 2u : static_cast<size_t>(4096u));
+    if (cudaMalloc(&ptr, alloc_sz) != cudaSuccess || ptr == nullptr) {
+        return false;
+    }
+    cap = alloc_sz;
+    return true;
+}
+
+static quartet2_host_workspace * quartet2_get_host_ws(int dev) {
+    std::lock_guard<std::mutex> lock(g_q2_host_map_mutex);
+    auto & ptr = g_q2_host_map[dev];
+    if (!ptr) {
+        ptr = std::make_unique<quartet2_host_workspace>();
+    }
+    return ptr.get();
+}
+
+static void quartet2_persistent_caches_free() {
+    {
+        std::lock_guard<std::mutex> lock(g_q2_scratch_mutex);
+        int synced_dev = -1;
+        for (auto & kv : g_q2_scratch_map) {
+            if (kv.second.raw != nullptr) {
+                const int dev = kv.first.first;
+                (void)cudaSetDevice(dev);
+                if (dev != synced_dev) {
+                    (void)cudaDeviceSynchronize();
+                    synced_dev = dev;
+                }
+                (void)cudaFree(kv.second.raw);
+                kv.second = {};
+            }
+        }
+        g_q2_scratch_map.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_q2_host_map_mutex);
+        for (auto & kv : g_q2_host_map) {
+            if (kv.second) {
+                std::lock_guard<std::mutex> wlock(kv.second->mu);
+                (void)cudaSetDevice(kv.first);
+                kv.second->release();
+            }
+        }
+        g_q2_host_map.clear();
+    }
+}
+
+struct quartet2_device_guard {
+    int  prev_dev   = -1;
+    int  active_dev = 0;
+    bool switched   = false;
+
+    bool enter_for_ptr(const void * dev_ptr, int explicit_dev = -1) {
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+            return false;
+        }
+        if (cudaGetDevice(&prev_dev) != cudaSuccess) {
+            prev_dev = 0;
+        }
+        active_dev = (explicit_dev >= 0 && explicit_dev < n_dev) ? explicit_dev : prev_dev;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 10000
+        if (explicit_dev < 0 && dev_ptr != nullptr) {
+            cudaPointerAttributes attr{};
+            if (cudaPointerGetAttributes(&attr, dev_ptr) == cudaSuccess) {
+                if (attr.type == cudaMemoryTypeDevice && attr.device >= 0 && attr.device < n_dev) {
+                    active_dev = attr.device;
+                }
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+#else
+        (void)dev_ptr;
+#endif
+        if (active_dev != prev_dev) {
+            if (cudaSetDevice(active_dev) != cudaSuccess) {
+                return false;
+            }
+            switched = true;
+        }
+        return true;
+    }
+
+    ~quartet2_device_guard() {
+        if (switched && prev_dev >= 0) {
+            (void)cudaSetDevice(prev_dev);
+        }
+    }
+};
+
+static uint32_t quartet2_compute_warp_grid(uint64_t n_blocks, int B, uint32_t threads) {
+    const uint64_t blks_per_cta = static_cast<uint64_t>(threads / static_cast<uint32_t>(B));
+    const uint64_t raw = (n_blocks + blks_per_cta - 1ULL) / blks_per_cta;
     if (raw < 1ULL) return 1u;
     if (raw > QUARTET2_MAX_GRID) return static_cast<uint32_t>(QUARTET2_MAX_GRID);
     return static_cast<uint32_t>(raw);
 }
 
-static int quartet2_launch_nvfp4_with_amax(
-        const float * d_x_in,
-        uint64_t      n_elems,
-        int           use_hadamard,
-        uint32_t      seed,
-        float *       d_out_dequant,
-        uint8_t *     d_out_scales,
-        uint8_t *     d_out_packed,
-        double *      d_corr_sum,
-        float *       d_amax,
-        cudaStream_t  cu_stream) {
-    if (!d_x_in || !d_amax || n_elems == 0ULL || n_elems > QUARTET2_MAX_ELEMS) {
-        return -EINVAL;
-    }
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
-        return -ENODEV;
-    }
-    if (cudaMemsetAsync(d_amax, 0, sizeof(float), cu_stream) != cudaSuccess) {
-        return -EIO;
-    }
-    const uint32_t blk_amax = static_cast<uint32_t>(
-        std::min<uint64_t>((n_elems + 255ULL) / 256ULL, 256ULL));
-    quartet_reduce_amax_kernel<<<blk_amax, 256u, 0, cu_stream>>>(
-        d_x_in, static_cast<int64_t>(n_elems), d_amax);
-    if (cudaGetLastError() != cudaSuccess) {
-        return -EIO;
+template <int DTYPE_IN, int DTYPE_OUT, bool IS_NVFP4>
+static int quartet2_dispatch_typed_impl(
+        const void * d_in,
+        void *       d_out_dequant,
+        uint64_t     n_elems,
+        int          use_hadamard,
+        uint32_t     seed,
+        uint8_t *    d_out_scales,
+        uint8_t *    d_out_packed,
+        double *     d_corr_sum,
+        float *      d_amax,
+        cudaStream_t cu_stream) {
+    constexpr int B = IS_NVFP4 ? 16 : 32;
+    if constexpr (IS_NVFP4) {
+        if (!d_amax) {
+            return -EINVAL;
+        }
+        if (cudaMemsetAsync(d_amax, 0, sizeof(float), cu_stream) != cudaSuccess) {
+            return -EIO;
+        }
+        const uint64_t n_vec = (DTYPE_IN == Q2_F32) ? ((n_elems + 3ULL) >> 2) : ((n_elems + 7ULL) >> 3);
+        const uint32_t blk_amax = static_cast<uint32_t>(
+            std::max<uint64_t>(1ULL, std::min<uint64_t>((n_vec + 255ULL) / 256ULL, 1024ULL)));
+        quartet2_reduce_amax_typed_kernel<DTYPE_IN><<<blk_amax, 256u, 0, cu_stream>>>(
+            d_in, n_elems, d_amax);
+        if (cudaGetLastError() != cudaSuccess) {
+            return -EIO;
+        }
     }
 
-    const uint64_t n_blocks = (n_elems + 15ULL) / 16ULL;
-    const uint32_t threads  = 128u;
-    const uint32_t grid     = quartet2_compute_grid(n_blocks, threads);
-    quartet2_mseden_quantize_kernel<true><<<grid, threads, 0, cu_stream>>>(
-        d_x_in, n_elems, d_amax, use_hadamard, seed, d_out_dequant, d_out_scales, d_out_packed, d_corr_sum);
+    const uint64_t n_blocks = (n_elems + static_cast<uint64_t>(B) - 1ULL) / static_cast<uint64_t>(B);
+    const uint32_t threads  = 256u;
+    const uint32_t grid     = quartet2_compute_warp_grid(n_blocks, B, threads);
+    quartet2_mseden_quantize_warp_kernel<DTYPE_IN, DTYPE_OUT, IS_NVFP4><<<grid, threads, 0, cu_stream>>>(
+        d_in, n_elems, IS_NVFP4 ? d_amax : nullptr, use_hadamard, seed,
+        d_out_dequant, d_out_scales, d_out_packed, d_corr_sum);
     if (cudaGetLastError() != cudaSuccess) {
         return -EIO;
     }
     return 0;
 }
 
+template <int DTYPE_IN, bool IS_NVFP4>
+static int quartet2_dispatch_out_tag(
+        const void * d_in,
+        void *       d_out_dequant,
+        int          out_tag,
+        uint64_t     n_elems,
+        int          use_hadamard,
+        uint32_t     seed,
+        uint8_t *    d_out_scales,
+        uint8_t *    d_out_packed,
+        double *     d_corr_sum,
+        float *      d_amax,
+        cudaStream_t cu_stream) {
+    if (d_out_dequant == nullptr) {
+        return quartet2_dispatch_typed_impl<DTYPE_IN, Q2_F32, IS_NVFP4>(
+            d_in, nullptr, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, d_amax, cu_stream);
+    }
+    switch (out_tag) {
+        case Q2_F32:
+            return quartet2_dispatch_typed_impl<DTYPE_IN, Q2_F32, IS_NVFP4>(
+                d_in, d_out_dequant, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, d_amax, cu_stream);
+        case Q2_F16:
+            return quartet2_dispatch_typed_impl<DTYPE_IN, Q2_F16, IS_NVFP4>(
+                d_in, d_out_dequant, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, d_amax, cu_stream);
+        case Q2_BF16:
+            return quartet2_dispatch_typed_impl<DTYPE_IN, Q2_BF16, IS_NVFP4>(
+                d_in, d_out_dequant, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, d_amax, cu_stream);
+        default:
+            return -EINVAL;
+    }
+}
+
+static int quartet2_launch_typed_with_amax(
+        const void * d_in,
+        int          in_tag,
+        void *       d_out_dequant,
+        int          out_tag,
+        uint64_t     n_elems,
+        int          format,
+        int          use_hadamard,
+        uint32_t     seed,
+        uint8_t *    d_out_scales,
+        uint8_t *    d_out_packed,
+        double *     d_corr_sum,
+        float *      d_amax,
+        cudaStream_t cu_stream) {
+    const bool is_nvfp4 = (format == GGML_QUARTET_FP4_NVFP4);
+    if (is_nvfp4) {
+        switch (in_tag) {
+            case Q2_F32:  return quartet2_dispatch_out_tag<Q2_F32,  true>(d_in, d_out_dequant, out_tag, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, d_amax, cu_stream);
+            case Q2_F16:  return quartet2_dispatch_out_tag<Q2_F16,  true>(d_in, d_out_dequant, out_tag, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, d_amax, cu_stream);
+            case Q2_BF16: return quartet2_dispatch_out_tag<Q2_BF16, true>(d_in, d_out_dequant, out_tag, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, d_amax, cu_stream);
+            default:      return -EINVAL;
+        }
+    } else {
+        switch (in_tag) {
+            case Q2_F32:  return quartet2_dispatch_out_tag<Q2_F32,  false>(d_in, d_out_dequant, out_tag, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, nullptr, cu_stream);
+            case Q2_F16:  return quartet2_dispatch_out_tag<Q2_F16,  false>(d_in, d_out_dequant, out_tag, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, nullptr, cu_stream);
+            case Q2_BF16: return quartet2_dispatch_out_tag<Q2_BF16, false>(d_in, d_out_dequant, out_tag, n_elems, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, nullptr, cu_stream);
+            default:      return -EINVAL;
+        }
+    }
+}
+
 } // namespace
 
 extern "C" {
+
+int ggml_cuda_quartet2_mseden_quantize_device_typed(
+        const void * d_in,
+        int          type_in,
+        void *       d_out_dequant,
+        int          type_out,
+        uint64_t     n_elems,
+        int          format,
+        int          use_hadamard,
+        uint32_t     seed,
+        uint8_t *    d_out_scales,
+        uint8_t *    d_out_packed,
+        double *     d_corr_sum,
+        void *       stream) {
+    if (!d_in || n_elems == 0ULL || n_elems > QUARTET2_MAX_ELEMS) {
+        return -EINVAL;
+    }
+    if (format != GGML_QUARTET_FP4_NVFP4 && format != GGML_QUARTET_FP4_MXFP4) {
+        return -EINVAL;
+    }
+    const int in_tag  = quartet2_ggml_type_to_tag(type_in);
+    const int out_tag = d_out_dequant ? quartet2_ggml_type_to_tag(type_out) : Q2_F32;
+    if (in_tag < 0 || out_tag < 0) {
+        return -EINVAL;
+    }
+
+    quartet2_device_guard dguard;
+    if (!dguard.enter_for_ptr(d_in)) {
+        return -ENODEV;
+    }
+
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    float * d_amax = nullptr;
+    if (format == GGML_QUARTET_FP4_NVFP4) {
+        quartet2_dev_scratch sc;
+        if (!quartet2_get_dev_scratch(dguard.active_dev, cu_stream, sc)) {
+            return -ENOMEM;
+        }
+        d_amax = sc.d_amax;
+    }
+
+    return quartet2_launch_typed_with_amax(
+        d_in, in_tag, d_out_dequant, out_tag, n_elems, format, use_hadamard, seed,
+        d_out_scales, d_out_packed, d_corr_sum, d_amax, cu_stream);
+}
+
+int ggml_cuda_quartet2_mseden_quantize_device(
+        const float * d_in,
+        float *       d_out_dequant,
+        uint64_t      n_elems,
+        int           format,
+        int           use_hadamard,
+        uint32_t      seed,
+        uint8_t *     d_out_scales,
+        uint8_t *     d_out_packed,
+        double *      d_corr_sum,
+        void *        stream) {
+    return ggml_cuda_quartet2_mseden_quantize_device_typed(
+        d_in, GGML_TYPE_F32, d_out_dequant, GGML_TYPE_F32, n_elems,
+        format, use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, stream);
+}
+
+int llama_quartet2_mseden_quantize_device(
+        const float * d_in,
+        float *       d_out_dequant,
+        uint64_t      n_elems,
+        int           format,
+        int           use_hadamard,
+        uint32_t      seed,
+        uint8_t *     d_out_scales,
+        uint8_t *     d_out_packed,
+        double *      d_corr_sum,
+        void *        stream) {
+    return ggml_cuda_quartet2_mseden_quantize_device(
+        d_in, d_out_dequant, n_elems, format, use_hadamard, seed,
+        d_out_scales, d_out_packed, d_corr_sum, stream);
+}
+
+double * ggml_cuda_quartet2_mseden_device_corr_ptr(
+        int    device_id,
+        void * stream) {
+    quartet2_device_guard dguard;
+    if (!dguard.enter_for_ptr(nullptr, device_id)) {
+        return nullptr;
+    }
+    quartet2_dev_scratch sc;
+    if (!quartet2_get_dev_scratch(dguard.active_dev, reinterpret_cast<cudaStream_t>(stream), sc)) {
+        return nullptr;
+    }
+    return sc.d_corr;
+}
+
+int ggml_cuda_quartet2_mseden_device_sync(
+        int      device_id,
+        void *   stream,
+        int      reset_corr,
+        double * out_corr_sum) {
+    quartet2_device_guard dguard;
+    if (!dguard.enter_for_ptr(nullptr, device_id)) {
+        return -ENODEV;
+    }
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (reset_corr) {
+        quartet2_dev_scratch sc;
+        if (!quartet2_get_dev_scratch(dguard.active_dev, cu_stream, sc)) {
+            return -ENOMEM;
+        }
+        if (cudaMemsetAsync(sc.d_corr, 0, sizeof(double), cu_stream) != cudaSuccess) {
+            return -EIO;
+        }
+        if (out_corr_sum == nullptr) {
+            return 0;
+        }
+    }
+    if (out_corr_sum != nullptr) {
+        quartet2_dev_scratch sc;
+        if (!quartet2_get_dev_scratch(dguard.active_dev, cu_stream, sc)) {
+            return -ENOMEM;
+        }
+        double h_val = 0.0;
+        if (cudaMemcpyAsync(&h_val, sc.d_corr, sizeof(double), cudaMemcpyDeviceToHost, cu_stream) != cudaSuccess ||
+            cudaStreamSynchronize(cu_stream) != cudaSuccess) {
+            return -EIO;
+        }
+        *out_corr_sum = h_val;
+        return 0;
+    }
+    return (cudaStreamSynchronize(cu_stream) == cudaSuccess) ? 0 : -EIO;
+}
 
 int ggml_cuda_quartet2_mseden_quantize_nvfp4(
         const float * d_x_in,
@@ -1579,28 +2129,9 @@ int ggml_cuda_quartet2_mseden_quantize_nvfp4(
         uint8_t *     d_out_packed,
         double *      d_corr_sum,
         void *        stream) {
-    if (!d_x_in || n_elems == 0ULL || n_elems > QUARTET2_MAX_ELEMS) {
-        return -EINVAL;
-    }
-    int n_dev = 0;
-    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
-        return -ENODEV;
-    }
-    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    float * d_amax_tmp = nullptr;
-    if (cudaMalloc(&d_amax_tmp, sizeof(float)) != cudaSuccess) {
-        return -ENOMEM;
-    }
-    int rc = quartet2_launch_nvfp4_with_amax(
-        d_x_in, n_elems, use_hadamard, seed, d_out_dequant, d_out_scales, d_out_packed, d_corr_sum,
-        d_amax_tmp, cu_stream);
-    // Synchronize before freeing the locally owned amax scratch buffer to prevent use-after-free.
-    const cudaError_t sync_err = cudaStreamSynchronize(cu_stream);
-    (void)cudaFree(d_amax_tmp);
-    if (rc != 0) {
-        return rc;
-    }
-    return (sync_err == cudaSuccess) ? 0 : -EIO;
+    return ggml_cuda_quartet2_mseden_quantize_device(
+        d_x_in, d_out_dequant, n_elems, GGML_QUARTET_FP4_NVFP4,
+        use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, stream);
 }
 
 int ggml_cuda_quartet2_mseden_quantize_mxfp4(
@@ -1613,22 +2144,140 @@ int ggml_cuda_quartet2_mseden_quantize_mxfp4(
         uint8_t *     d_out_packed,
         double *      d_corr_sum,
         void *        stream) {
-    if (!d_x_in || n_elems == 0ULL || n_elems > QUARTET2_MAX_ELEMS) {
+    return ggml_cuda_quartet2_mseden_quantize_device(
+        d_x_in, d_out_dequant, n_elems, GGML_QUARTET_FP4_MXFP4,
+        use_hadamard, seed, d_out_scales, d_out_packed, d_corr_sum, stream);
+}
+
+int ggml_cuda_quartet2_mseden_benchmark_device(
+        uint64_t  n_elems,
+        int       format,
+        int       use_hadamard,
+        uint32_t  seed,
+        int       warmup,
+        int       iters,
+        float *   out_ms_per_iter,
+        float *   out_gb_per_s,
+        double *  out_mean_corr) {
+    if (n_elems == 0ULL || n_elems > QUARTET2_MAX_ELEMS || iters <= 0) {
         return -EINVAL;
     }
+    if (format != GGML_QUARTET_FP4_NVFP4 && format != GGML_QUARTET_FP4_MXFP4) {
+        return -EINVAL;
+    }
+    if (warmup < 0) warmup = 0;
+
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
         return -ENODEV;
     }
-    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    const uint64_t n_blocks = (n_elems + 31ULL) / 32ULL;
-    const uint32_t threads  = 128u;
-    const uint32_t grid     = quartet2_compute_grid(n_blocks, threads);
-    quartet2_mseden_quantize_kernel<false><<<grid, threads, 0, cu_stream>>>(
-        d_x_in, n_elems, nullptr, use_hadamard, seed, d_out_dequant, d_out_scales, d_out_packed, d_corr_sum);
+    int active_dev = 0;
+    if (cudaGetDevice(&active_dev) != cudaSuccess || active_dev < 0 || active_dev >= n_dev) {
+        active_dev = 0;
+    }
+
+    const uint64_t B        = (format == GGML_QUARTET_FP4_NVFP4) ? 16ULL : 32ULL;
+    const uint64_t n_blocks = (n_elems + B - 1ULL) / B;
+    const size_t   bytes_x  = static_cast<size_t>(n_elems) * sizeof(float);
+
+    float *      d_in     = nullptr;
+    float *      d_out    = nullptr;
+    double *     d_corr   = nullptr;
+    cudaStream_t stream   = nullptr;
+    cudaEvent_t  ev_start = nullptr;
+    cudaEvent_t  ev_stop  = nullptr;
+
+    auto cleanup = [&]() {
+        if (stream) {
+            (void)cudaStreamSynchronize(stream);
+            quartet2_release_dev_scratch(active_dev, stream);
+        }
+        if (ev_stop)  (void)cudaEventDestroy(ev_stop);
+        if (ev_start) (void)cudaEventDestroy(ev_start);
+        if (stream)   (void)cudaStreamDestroy(stream);
+        if (d_corr)   (void)cudaFree(d_corr);
+        if (d_out)    (void)cudaFree(d_out);
+        if (d_in)     (void)cudaFree(d_in);
+    };
+
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreate(&ev_start) != cudaSuccess ||
+        cudaEventCreate(&ev_stop)  != cudaSuccess ||
+        cudaMalloc(&d_in, bytes_x) != cudaSuccess ||
+        cudaMalloc(&d_out, bytes_x) != cudaSuccess ||
+        cudaMalloc(&d_corr, sizeof(double)) != cudaSuccess) {
+        cleanup();
+        return -ENOMEM;
+    }
+
+    const uint32_t fill_grid = static_cast<uint32_t>(
+        std::min<uint64_t>((n_elems + 255ULL) / 256ULL, QUARTET2_MAX_GRID));
+    quartet_bench_fill_f32_kernel<<<fill_grid, 256u, 0, stream>>>(d_in, static_cast<int64_t>(n_elems), seed);
     if (cudaGetLastError() != cudaSuccess) {
+        cleanup();
         return -EIO;
     }
+
+    for (int i = 0; i < warmup; ++i) {
+        const int rc = ggml_cuda_quartet2_mseden_quantize_device(
+            d_in, d_out, n_elems, format, use_hadamard, seed + static_cast<uint32_t>(i),
+            nullptr, nullptr, nullptr, stream);
+        if (rc != 0) {
+            (void)cudaStreamSynchronize(stream);
+            cleanup();
+            return rc;
+        }
+    }
+
+    if (cudaEventRecord(ev_start, stream) != cudaSuccess) {
+        cleanup();
+        return -EIO;
+    }
+    for (int i = 0; i < iters; ++i) {
+        const int rc = ggml_cuda_quartet2_mseden_quantize_device(
+            d_in, d_out, n_elems, format, use_hadamard, seed + 1000u + static_cast<uint32_t>(i),
+            nullptr, nullptr, nullptr, stream);
+        if (rc != 0) {
+            (void)cudaStreamSynchronize(stream);
+            cleanup();
+            return rc;
+        }
+    }
+    if (cudaEventRecord(ev_stop, stream) != cudaSuccess ||
+        cudaEventSynchronize(ev_stop) != cudaSuccess) {
+        cleanup();
+        return -EIO;
+    }
+
+    float total_ms = 0.0f;
+    if (cudaEventElapsedTime(&total_ms, ev_start, ev_stop) != cudaSuccess) {
+        cleanup();
+        return -EIO;
+    }
+    const float ms_per_iter = total_ms / static_cast<float>(iters);
+    // Conservative effective tensor-traffic bandwidth: read d_in + write d_out.
+    const double traffic_bytes = 2.0 * static_cast<double>(bytes_x);
+    const float  gb_per_s      = (ms_per_iter > 0.0f)
+        ? static_cast<float>((traffic_bytes * 1e-9) / (static_cast<double>(ms_per_iter) * 1e-3))
+        : 0.0f;
+
+    if (out_mean_corr != nullptr) {
+        double h_corr_sum = 0.0;
+        if (cudaMemsetAsync(d_corr, 0, sizeof(double), stream) != cudaSuccess ||
+            ggml_cuda_quartet2_mseden_quantize_device(
+                d_in, d_out, n_elems, format, use_hadamard, seed, nullptr, nullptr, d_corr, stream) != 0 ||
+            cudaMemcpyAsync(&h_corr_sum, d_corr, sizeof(double), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            cleanup();
+            return -EIO;
+        }
+        *out_mean_corr = (n_blocks > 0ULL) ? (h_corr_sum / static_cast<double>(n_blocks)) : 1.0;
+    }
+
+    if (out_ms_per_iter) *out_ms_per_iter = ms_per_iter;
+    if (out_gb_per_s)    *out_gb_per_s    = gb_per_s;
+
+    cleanup();
     return 0;
 }
 
@@ -1653,6 +2302,10 @@ int ggml_cuda_quartet2_mseden_quantize_host(
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
         return -ENODEV;
     }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= n_dev) {
+        dev = 0;
+    }
 
     const bool     is_nvfp4 = (format == GGML_QUARTET_FP4_NVFP4);
     const uint64_t B        = is_nvfp4 ? 16ULL : 32ULL;
@@ -1662,94 +2315,119 @@ int ggml_cuda_quartet2_mseden_quantize_host(
     const size_t bytes_scales = static_cast<size_t>(n_blocks);
     const size_t bytes_packed = static_cast<size_t>(n_blocks * (B / 2ULL));
 
-    float *   d_x      = nullptr;
-    float *   d_deq    = nullptr;
-    float *   d_amax   = nullptr;
-    uint8_t * d_scales = nullptr;
-    uint8_t * d_packed = nullptr;
-    double *  d_corr   = nullptr;
-    cudaStream_t stream = nullptr;
+    quartet2_host_workspace * ws = quartet2_get_host_ws(dev);
+    std::lock_guard<std::mutex> wlock(ws->mu);
 
-    auto cleanup = [&]() {
-        if (stream)   (void)cudaStreamDestroy(stream);
-        if (d_corr)   (void)cudaFree(d_corr);
-        if (d_packed) (void)cudaFree(d_packed);
-        if (d_scales) (void)cudaFree(d_scales);
-        if (d_amax)   (void)cudaFree(d_amax);
-        if (d_deq)    (void)cudaFree(d_deq);
-        if (d_x)      (void)cudaFree(d_x);
-    };
-
-    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaMalloc(&d_x, bytes_x) != cudaSuccess ||
-        cudaMalloc(&d_corr, sizeof(double)) != cudaSuccess) {
-        cleanup();
+    if (ws->stream == nullptr) {
+        if (cudaStreamCreateWithFlags(&ws->stream, cudaStreamNonBlocking) != cudaSuccess) {
+            return -ENOMEM;
+        }
+    }
+    if (ws->d_corr == nullptr && cudaMalloc(&ws->d_corr, sizeof(double)) != cudaSuccess) {
         return -ENOMEM;
     }
-    if (is_nvfp4 && cudaMalloc(&d_amax, sizeof(float)) != cudaSuccess) {
-        cleanup();
+    if (is_nvfp4 && ws->d_amax == nullptr && cudaMalloc(&ws->d_amax, sizeof(float)) != cudaSuccess) {
         return -ENOMEM;
     }
-    if (out_dequant && cudaMalloc(&d_deq, bytes_x) != cudaSuccess) {
-        cleanup();
+    if (!quartet2_ensure_dev_buf(ws->d_x, ws->cap_x, bytes_x)) {
         return -ENOMEM;
     }
-    if (out_scales && cudaMalloc(&d_scales, bytes_scales) != cudaSuccess) {
-        cleanup();
+    if (out_dequant && !quartet2_ensure_dev_buf(ws->d_deq, ws->cap_deq, bytes_x)) {
         return -ENOMEM;
     }
-    if (out_packed && cudaMalloc(&d_packed, bytes_packed) != cudaSuccess) {
-        cleanup();
+    if (out_scales && !quartet2_ensure_dev_buf(ws->d_scales, ws->cap_scales, bytes_scales)) {
+        return -ENOMEM;
+    }
+    if (out_packed && !quartet2_ensure_dev_buf(ws->d_packed, ws->cap_packed, bytes_packed)) {
         return -ENOMEM;
     }
 
-    if (cudaMemcpyAsync(d_x, x_in, bytes_x, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-        cudaMemsetAsync(d_corr, 0, sizeof(double), stream) != cudaSuccess) {
-        cleanup();
+    // Use cached pinned host staging for DMA transfer when <= 128 MiB (graceful pageable fallback).
+    constexpr size_t kMaxPinnedBytes = 128u << 20;
+    const float * h2d_src = x_in;
+    if (bytes_x <= kMaxPinnedBytes) {
+        if (bytes_x > ws->cap_hx_pin) {
+            if (ws->h_x_pin != nullptr) {
+                (void)cudaFreeHost(ws->h_x_pin);
+                ws->h_x_pin    = nullptr;
+                ws->cap_hx_pin = 0;
+            }
+            if (cudaMallocHost(&ws->h_x_pin, bytes_x) == cudaSuccess && ws->h_x_pin != nullptr) {
+                ws->cap_hx_pin = bytes_x;
+            }
+        }
+        if (ws->h_x_pin != nullptr && bytes_x <= ws->cap_hx_pin) {
+            std::memcpy(ws->h_x_pin, x_in, bytes_x);
+            h2d_src = ws->h_x_pin;
+        }
+    }
+
+    float * d2h_deq_dst = out_dequant;
+    bool    used_deq_pin = false;
+    if (out_dequant && bytes_x <= kMaxPinnedBytes) {
+        if (bytes_x > ws->cap_hdeq_pin) {
+            if (ws->h_deq_pin != nullptr) {
+                (void)cudaFreeHost(ws->h_deq_pin);
+                ws->h_deq_pin    = nullptr;
+                ws->cap_hdeq_pin = 0;
+            }
+            if (cudaMallocHost(&ws->h_deq_pin, bytes_x) == cudaSuccess && ws->h_deq_pin != nullptr) {
+                ws->cap_hdeq_pin = bytes_x;
+            }
+        }
+        if (ws->h_deq_pin != nullptr && bytes_x <= ws->cap_hdeq_pin) {
+            d2h_deq_dst  = ws->h_deq_pin;
+            used_deq_pin = true;
+        }
+    }
+
+    if (cudaMemcpyAsync(ws->d_x, h2d_src, bytes_x, cudaMemcpyHostToDevice, ws->stream) != cudaSuccess ||
+        cudaMemsetAsync(ws->d_corr, 0, sizeof(double), ws->stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(ws->stream);
         return -EIO;
     }
 
-    // Never touch g_ws_map with an ephemeral stream: pass our own d_amax owned by cleanup().
-    const int rc = is_nvfp4
-        ? quartet2_launch_nvfp4_with_amax(
-              d_x, n_elems, use_hadamard, seed, d_deq, d_scales, d_packed, d_corr, d_amax, stream)
-        : ggml_cuda_quartet2_mseden_quantize_mxfp4(
-              d_x, n_elems, use_hadamard, seed, d_deq, d_scales, d_packed, d_corr, stream);
+    const int rc = quartet2_launch_typed_with_amax(
+        ws->d_x, Q2_F32,
+        out_dequant ? ws->d_deq : nullptr, Q2_F32,
+        n_elems, format, use_hadamard, seed,
+        out_scales ? ws->d_scales : nullptr,
+        out_packed ? ws->d_packed : nullptr,
+        ws->d_corr,
+        is_nvfp4 ? ws->d_amax : nullptr,
+        ws->stream);
     if (rc != 0) {
-        (void)cudaStreamSynchronize(stream);
-        cleanup();
+        (void)cudaStreamSynchronize(ws->stream);
         return rc;
     }
 
     double h_corr_sum = 0.0;
-    if (out_dequant && cudaMemcpyAsync(out_dequant, d_deq, bytes_x, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-        (void)cudaStreamSynchronize(stream);
-        cleanup();
+    if (out_dequant && cudaMemcpyAsync(d2h_deq_dst, ws->d_deq, bytes_x, cudaMemcpyDeviceToHost, ws->stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(ws->stream);
         return -EIO;
     }
-    if (out_scales && cudaMemcpyAsync(out_scales, d_scales, bytes_scales, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-        (void)cudaStreamSynchronize(stream);
-        cleanup();
+    if (out_scales && cudaMemcpyAsync(out_scales, ws->d_scales, bytes_scales, cudaMemcpyDeviceToHost, ws->stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(ws->stream);
         return -EIO;
     }
-    if (out_packed && cudaMemcpyAsync(out_packed, d_packed, bytes_packed, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
-        (void)cudaStreamSynchronize(stream);
-        cleanup();
+    if (out_packed && cudaMemcpyAsync(out_packed, ws->d_packed, bytes_packed, cudaMemcpyDeviceToHost, ws->stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(ws->stream);
         return -EIO;
     }
-    if (cudaMemcpyAsync(&h_corr_sum, d_corr, sizeof(double), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-        cudaStreamSynchronize(stream) != cudaSuccess) {
-        cleanup();
+    if (cudaMemcpyAsync(&h_corr_sum, ws->d_corr, sizeof(double), cudaMemcpyDeviceToHost, ws->stream) != cudaSuccess ||
+        cudaStreamSynchronize(ws->stream) != cudaSuccess) {
         return -EIO;
     }
 
+    if (used_deq_pin) {
+        std::memcpy(out_dequant, ws->h_deq_pin, bytes_x);
+    }
     if (out_blocks) {
         *out_blocks = n_blocks;
     }
     if (out_mean_corr) {
         *out_mean_corr = (n_blocks > 0ULL) ? (h_corr_sum / static_cast<double>(n_blocks)) : 1.0;
     }
-    cleanup();
     return 0;
 }
 

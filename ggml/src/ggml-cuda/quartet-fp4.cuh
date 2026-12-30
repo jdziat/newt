@@ -145,7 +145,7 @@ GGML_BACKEND_API int ggml_cuda_quartet2_mseden_quantize_mxfp4(
         void *        stream);
 
 // Host-pointer Quartet-II MS-EDEN quantizer (invocable via ggml_backend_reg_get_proc_address).
-// Leak-free (owns and frees all temporary device buffers cleanly); never aborts.
+// Uses persistent per-device cached buffers (freed by ggml_cuda_quartet_fp4_workspace_free); never aborts.
 // Returns 0 on success, negative errno on error.
 GGML_BACKEND_API int ggml_cuda_quartet2_mseden_quantize_host(
         const float * x_in,
@@ -158,6 +158,85 @@ GGML_BACKEND_API int ggml_cuda_quartet2_mseden_quantize_host(
         uint8_t *     out_packed,
         uint64_t *    out_blocks,
         double *      out_mean_corr);
+
+// Device-resident Quartet-II MS-EDEN FP32 quantizer operating directly on GPU device pointers
+// with persistent per-(device, stream) scratch workspace (zero per-call cudaMalloc/cudaFree,
+// zero host syncs). Safe for both out-of-place and in-place (d_in == d_out_dequant) calls.
+// Returns 0 on success, negative errno on error.
+GGML_BACKEND_API int ggml_cuda_quartet2_mseden_quantize_device(
+        const float * d_in,
+        float *       d_out_dequant,
+        uint64_t      n_elems,
+        int           format,
+        int           use_hadamard,
+        uint32_t      seed,
+        uint8_t *     d_out_scales,
+        uint8_t *     d_out_packed,
+        double *      d_corr_sum,
+        void *        stream);
+
+// Alias matching Llama device-resident naming convention.
+GGML_BACKEND_API int llama_quartet2_mseden_quantize_device(
+        const float * d_in,
+        float *       d_out_dequant,
+        uint64_t      n_elems,
+        int           format,
+        int           use_hadamard,
+        uint32_t      seed,
+        uint8_t *     d_out_scales,
+        uint8_t *     d_out_packed,
+        double *      d_corr_sum,
+        void *        stream);
+
+// Typed device-resident Quartet-II MS-EDEN quantizer operating directly on F32, F16, or BF16
+// GPU device pointers (e.g. GGML_OPT_MASTER_FP32 master -> BF16/F16 weight, or in-place BF16/F16).
+//   type_in, type_out : ggml_type enum values (GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16)
+// Zero H2D/D2H transfers, zero per-call cudaMalloc/cudaFree, zero host syncs.
+// Returns 0 on success, negative errno on error.
+GGML_BACKEND_API int ggml_cuda_quartet2_mseden_quantize_device_typed(
+        const void * d_in,
+        int          type_in,
+        void *       d_out_dequant,
+        int          type_out,
+        uint64_t     n_elems,
+        int          format,
+        int          use_hadamard,
+        uint32_t     seed,
+        uint8_t *    d_out_scales,
+        uint8_t *    d_out_packed,
+        double *     d_corr_sum,
+        void *       stream);
+
+// Returns the persistent per-(device, stream) device double accumulator pointer for EDEN correction telemetry.
+// Pass device_id < 0 to use the current CUDA device. Returns NULL on error.
+GGML_BACKEND_API double * ggml_cuda_quartet2_mseden_device_corr_ptr(
+        int    device_id,
+        void * stream);
+
+// Synchronize the device-resident Quartet-II stream and optionally reset or read back the
+// per-(device, stream) persistent EDEN correction accumulator.
+//   reset_corr   : if non-zero, asynchronously zeroes the persistent accumulator (no host sync when out_corr_sum == NULL)
+//   out_corr_sum : if non-NULL, synchronizes stream and copies the accumulated double into *out_corr_sum
+//   If both reset_corr == 0 and out_corr_sum == NULL, synchronizes `stream` on `device_id`.
+GGML_BACKEND_API int ggml_cuda_quartet2_mseden_device_sync(
+        int      device_id,
+        void *   stream,
+        int      reset_corr,
+        double * out_corr_sum);
+
+// Pure GPU device-to-device bandwidth & latency benchmark for Quartet-II MS-EDEN.
+// Allocates device input/output buffers once, runs warmup + timed iterations with zero H2D/D2H,
+// and reports mean ms/iter, effective read+write GB/s, and optional mean EDEN correction factor.
+GGML_BACKEND_API int ggml_cuda_quartet2_mseden_benchmark_device(
+        uint64_t  n_elems,
+        int       format,
+        int       use_hadamard,
+        uint32_t  seed,
+        int       warmup,
+        int       iters,
+        float *   out_ms_per_iter,
+        float *   out_gb_per_s,
+        double *  out_mean_corr);
 
 #ifdef __cplusplus
 }

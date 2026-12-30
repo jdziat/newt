@@ -783,7 +783,15 @@ static void test_edge_cases_and_guards() {
     {
         llama_rlvr_v2_mode m = LLAMA_RLVR_V2_DAPO;
         RLVR_CHECK(llama_rlvr_v2_mode_from_str("sdpo-gspo", m) && m == LLAMA_RLVR_V2_SDPO_GSPO, "parse sdpo-gspo");
+        RLVR_CHECK(llama_rlvr_v2_mode_from_str("sdpo-cispo", m) && m == LLAMA_RLVR_V2_SDPO_CISPO, "parse sdpo-cispo");
         RLVR_CHECK(llama_rlvr_v2_mode_from_str("TTRL", m) && m == LLAMA_RLVR_V2_TTRL, "parse TTRL");
+        RLVR_CHECK(llama_rlvr_mode_uses_sdpo(LLAMA_RLVR_V2_SDPO), "uses_sdpo(sdpo)");
+        RLVR_CHECK(llama_rlvr_mode_uses_sdpo(LLAMA_RLVR_V2_SDPO_GSPO), "uses_sdpo(sdpo-gspo)");
+        RLVR_CHECK(llama_rlvr_mode_uses_sdpo(LLAMA_RLVR_V2_SDPO_CISPO), "uses_sdpo(sdpo-cispo)");
+        RLVR_CHECK(!llama_rlvr_mode_uses_sdpo(LLAMA_RLVR_V2_DAPO), "!uses_sdpo(dapo)");
+        RLVR_CHECK(!llama_rlvr_mode_uses_sdpo(LLAMA_RLVR_V2_GSPO), "!uses_sdpo(gspo)");
+        RLVR_CHECK(!llama_rlvr_mode_uses_sdpo(LLAMA_RLVR_V2_CISPO), "!uses_sdpo(cispo)");
+        RLVR_CHECK(!llama_rlvr_mode_uses_sdpo(LLAMA_RLVR_V2_TTRL), "!uses_sdpo(ttrl)");
         RLVR_CHECK(!llama_rlvr_v2_mode_from_str("bogus", m), "reject bogus rlvr mode");
         RLVR_CHECK(!llama_rlvr_v2_mode_from_str(nullptr, m), "reject null rlvr mode");
 
@@ -799,6 +807,125 @@ static void test_edge_cases_and_guards() {
     std::printf("  [PASS] all negative & edge-case guards passed\n");
 }
 
+// ----------------------------------------------------------------------------
+// Test 8: P0-5 Regression -- 0%-Pass Zero-Variance Group Under SDPO vs DAPO
+// Proves that a 0%-pass (pass_rate=0.0, identical -0.25 rewards, including
+// mask_overlong=true truncated rollouts) group with real Python traceback
+// feedback keeps traces with scalar advantage=0.0f and produces strictly
+// positive mean_sdpo_kl and effective_grad_norm under sdpo / sdpo-gspo /
+// sdpo-cispo, while pure dapo / gspo / cispo still filter it cleanly (kept=0).
+// ----------------------------------------------------------------------------
+static void test_sdpo_zero_variance_zero_pass_group() {
+    std::printf("[TEST 8] P0-5 regression: 0%%-pass zero-variance group (SDPO active vs DAPO skip) ...\n");
+
+    // 8A. Realistic Python AssertionError traceback sanitized for SDPO feedback conditioning.
+    const std::string raw_feedback =
+        "Traceback (most recent call last):\n"
+        "  File \"test_fib.py\", line 4, in <module>\n"
+        "    assert fib(10) == 55, 'wrong_fib_10_expected_55'\n"
+        "AssertionError: wrong_fib_10_expected_55\n";
+    const std::string feedback_text = llama_sdpo_sanitize_feedback(raw_feedback, 1024);
+    RLVR_CHECK(!feedback_text.empty() && feedback_text.find("AssertionError") != std::string::npos,
+               "Python AssertionError traceback preserved after sanitization");
+
+    // Build G=4 identical 0%-pass rollouts (both truncated and non-truncated cases).
+    const size_t G = 4;
+    for (int trunc_case = 0; trunc_case < 2; ++trunc_case) {
+        const bool is_trunc = (trunc_case == 1);
+        std::vector<llama_rlvr_group_item> items(G);
+        for (size_t g = 0; g < G; ++g) {
+            items[g].passed       = false;
+            items[g].reward       = -0.25f;
+            items[g].truncated    = is_trunc;
+            items[g].has_feedback = !feedback_text.empty();
+        }
+
+        // Pure non-SDPO modes MUST still skip 0%-pass zero-variance group cleanly.
+        const llama_rlvr_v2_mode non_sdpo_modes[3] = {
+            LLAMA_RLVR_V2_DAPO,
+            LLAMA_RLVR_V2_GSPO,
+            LLAMA_RLVR_V2_CISPO,
+        };
+        for (llama_rlvr_v2_mode m : non_sdpo_modes) {
+            llama_rlvr_group_filter_cfg fcfg;
+            fcfg.mode          = m;
+            fcfg.mask_overlong = true;
+            const auto gf = llama_rlvr_filter_group(items, fcfg);
+            RLVR_CHECK(gf.n_pass == 0, "0%-pass group has n_pass == 0");
+            RLVR_CHECK(gf.std_reward < 1e-6, "identical rewards have 0 variance");
+            RLVR_CHECK(gf.n_kept == 0 && gf.n_sdpo_kept == 0,
+                       "pure DAPO/GSPO/CISPO skips 0%-pass zero-variance group");
+        }
+
+        // SDPO modes MUST NOT skip 0%-pass zero-variance group when verifier feedback exists!
+        const llama_rlvr_v2_mode sdpo_modes[3] = {
+            LLAMA_RLVR_V2_SDPO,
+            LLAMA_RLVR_V2_SDPO_GSPO,
+            LLAMA_RLVR_V2_SDPO_CISPO,
+        };
+        for (llama_rlvr_v2_mode m : sdpo_modes) {
+            llama_rlvr_group_filter_cfg fcfg;
+            fcfg.mode          = m;
+            fcfg.mask_overlong = true;
+            const auto gf = llama_rlvr_filter_group(items, fcfg);
+            RLVR_CHECK(gf.n_kept == G && gf.n_sdpo_kept == G,
+                       "SDPO mode keeps all feedback-bearing 0%-pass rollouts");
+
+            for (size_t g = 0; g < G; ++g) {
+                RLVR_CHECK(gf.keep[g], "trace kept under SDPO");
+                RLVR_CHECK(gf.sdpo_only[g], "trace flagged sdpo_only");
+                RLVR_CHECK(gf.advantage[g] == 0.0f, "scalar PG advantage is 0.0f under zero variance");
+            }
+
+            // Execute unified step-weight calculation with scalar_adv = 0.0f and real teacher logprobs
+            // from the feedback-conditioned prompt; verify mean_sdpo_kl > 0 and effective_grad_norm > 0!
+            const std::vector<float>  cur_lp     = { -1.8f, -2.4f, -0.9f, -1.5f };
+            const std::vector<float>  old_lp     = { -1.85f, -2.35f, -0.95f, -1.45f };
+            const std::vector<float>  teacher_lp = { -0.4f, -0.7f, -1.6f, -0.5f };
+            const std::vector<float>  mask       = {  1.0f,  1.0f,  1.0f,  1.0f };
+            const std::vector<float>  seq_adv    = { gf.advantage[0] }; // 0.0f
+            const std::vector<size_t> offs       = { 0u, cur_lp.size() };
+
+            llama_rlvr_step_cfg scfg;
+            scfg.mode                = m;
+            scfg.sdpo_cfg.sdpo_alpha = 0.5f;
+            scfg.sdpo_cfg.sdpo_temp  = 1.0f;
+
+            const auto sw = llama_rlvr_compute_step_weights(
+                cur_lp, old_lp, seq_adv, mask, offs, &teacher_lp, scfg);
+
+            RLVR_CHECK(sw.telemetry.mean_sdpo_kl > 0.05f,
+                       "0%-pass SDPO step produces strictly positive mean_sdpo_kl");
+            RLVR_CHECK(sw.telemetry.effective_grad_norm > 0.05f,
+                       "0%-pass SDPO step produces strictly positive effective_grad_norm");
+            bool any_nonzero_eff = false;
+            for (float ea : sw.effective_adv) {
+                if (std::fabs(ea) > 1e-3f) any_nonzero_eff = true;
+            }
+            RLVR_CHECK(any_nonzero_eff, "0%-pass SDPO step produces non-zero effective per-token gradient");
+        }
+    }
+
+    // 8B. SDPO mode with EMPTY verifier feedback on a 0%-pass zero-variance group still skips cleanly.
+    {
+        std::vector<llama_rlvr_group_item> no_fb(G);
+        for (size_t g = 0; g < G; ++g) {
+            no_fb[g].passed       = false;
+            no_fb[g].reward       = -0.25f;
+            no_fb[g].truncated    = false;
+            no_fb[g].has_feedback = false;
+        }
+        llama_rlvr_group_filter_cfg fcfg;
+        fcfg.mode          = LLAMA_RLVR_V2_SDPO_GSPO;
+        fcfg.mask_overlong = true;
+        const auto gf = llama_rlvr_filter_group(no_fb, fcfg);
+        RLVR_CHECK(gf.n_kept == 0 && gf.n_sdpo_kept == 0,
+                   "SDPO skips 0%-pass zero-variance group when feedback_text is empty");
+    }
+
+    std::printf("  [PASS] 0%%-pass SDPO/SDPO-GSPO/SDPO-CISPO keep feedback traces (mean_sdpo_kl>0, grad>0) while DAPO/GSPO/CISPO skip cleanly\n");
+}
+
 int main() {
     test_sdpo_feedback_and_prompt();
     test_sdpo_kl_grad_and_convergence();
@@ -806,6 +933,7 @@ int main() {
     test_cispo_clipped_gradients_and_step_weights();
     test_ttrl_majority_vote();
     test_edge_cases_and_guards();
+    test_sdpo_zero_variance_zero_pass_group();
     std::printf("\nALL FRONTIER RLVR v2 (SDPO + GSPO + CISPO + TTRL) TESTS PASSED.\n");
     return 0;
 }

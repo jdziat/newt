@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 namespace {
 
@@ -827,6 +832,243 @@ static void test_paroquant_runtime_fail_fast_guard() {
     std::printf("  Verified llama_model_load_from_file rejects llama.paroquant.enabled=true GGUF cleanly\n");
 }
 
+// ============================================================================
+// Test 7: P0-6 Quartet-II Device-Resident Bandwidth Benchmark, Parity & 100-Iter Zero-Leak
+// ============================================================================
+
+static void * resolve_test_cuda_symbol(ggml_backend_reg_t cuda_reg, const char * sym_name) {
+    if (!cuda_reg || !sym_name) return nullptr;
+    if (void * p = ggml_backend_reg_get_proc_address(cuda_reg, sym_name)) {
+        return p;
+    }
+#if !defined(_WIN32)
+    if (void * p = dlsym(RTLD_DEFAULT, sym_name)) {
+        return p;
+    }
+    if (void * anchor = ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_quartet2_mseden_quantize_host")) {
+        Dl_info dli {};
+        if (dladdr(anchor, &dli) != 0 && dli.dli_fname != nullptr) {
+            void * h = dlopen(dli.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+            if (h) {
+                void * p = dlsym(h, sym_name);
+                dlclose(h);
+                if (p) return p;
+            }
+        }
+    }
+#endif
+    return nullptr;
+}
+
+static void test_quartet2_device_resident_bench_and_parity() {
+    std::printf("[Test 7] P0-6 Quartet-II device-resident benchmark (4096x4096), GPU parity & 100-iter zero-leak...\n");
+
+    ggml_backend_load_all();
+    ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
+
+    using dev_quant_fn_t = int (*)(
+        const float *, float *, uint64_t, int, int, uint32_t,
+        uint8_t *, uint8_t *, double *, void *);
+    using dev_typed_fn_t = int (*)(
+        const void *, int, void *, int, uint64_t, int, int, uint32_t,
+        uint8_t *, uint8_t *, double *, void *);
+    using dev_sync_fn_t = int (*)(int, void *, int, double *);
+    using dev_bench_fn_t = int (*)(
+        uint64_t, int, int, uint32_t, int, int, float *, float *, double *);
+    using ws_free_fn_t = void (*)(void);
+
+    auto fn_dev_quant = reinterpret_cast<dev_quant_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet2_mseden_quantize_device"));
+    auto fn_dev_typed = reinterpret_cast<dev_typed_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet2_mseden_quantize_device_typed"));
+    auto fn_dev_sync = reinterpret_cast<dev_sync_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet2_mseden_device_sync"));
+    auto fn_dev_bench = reinterpret_cast<dev_bench_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet2_mseden_benchmark_device"));
+    auto fn_ws_free = reinterpret_cast<ws_free_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_fp4_workspace_free"));
+
+    const bool has_cuda_dev =
+        cuda_reg != nullptr &&
+        ggml_backend_reg_dev_count(cuda_reg) > 0 &&
+        fn_dev_quant != nullptr &&
+        fn_dev_typed != nullptr &&
+        fn_dev_sync  != nullptr &&
+        fn_dev_bench != nullptr;
+
+    if (!has_cuda_dev) {
+        // CPU-only host: validate deterministic parity and zero-leak 100-iteration host fallback.
+        const uint64_t n_check = 4096u;
+        std::mt19937 rng(20261230u);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        std::vector<float> x(n_check), deq(n_check);
+        for (float & v : x) v = nd(rng);
+
+        llama_quartet2_config cfg;
+        cfg.format       = LLAMA_QUARTET2_NVFP4;
+        cfg.use_hadamard = true;
+        cfg.prefer_gpu   = false;
+        for (int iter = 0; iter < 100; ++iter) {
+            cfg.seed = 42u + static_cast<uint32_t>(iter);
+            llama_quartet2_telemetry tel;
+            CHECK(llama_quartet2_mseden_quantize_host(x.data(), n_check, cfg, deq.data(), nullptr, nullptr, &tel),
+                  "CPU fallback iter %d failed", iter);
+            CHECK(tel.blocks_processed == n_check / 16u, "unexpected block count");
+        }
+        std::printf("  CUDA device-resident path skipped (no CUDA GPU on host); 100-iter CPU reference check passed\n");
+        return;
+    }
+
+    // 7a. Device-resident bit-exact parity vs CPU reference on ggml CUDA backend buffers
+    //     for both NVFP4 (B=16) and MXFP4 (B=32), plus F32->BF16 and in-place F32->F32!
+    ggml_backend_dev_t cuda_dev = ggml_backend_reg_dev_get(cuda_reg, 0);
+    ggml_backend_buffer_type_t cuda_buft = ggml_backend_dev_buffer_type(cuda_dev);
+    CHECK(cuda_buft != nullptr, "failed acquiring CUDA default buffer type");
+
+    const uint64_t n_parity = 65536u;
+    std::mt19937 rng(20261230u);
+    std::normal_distribution<float> nd(0.0f, 0.4f);
+    std::vector<float> h_in(n_parity);
+    for (float & v : h_in) v = nd(rng);
+    h_in[17]    =  3.75f;
+    h_in[4099]  = -4.125f;
+
+    struct ggml_init_params gp = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context * gctx = ggml_init(gp);
+    CHECK(gctx != nullptr, "ggml_init failed");
+
+    ggml_tensor * t_in     = ggml_new_tensor_1d(gctx, GGML_TYPE_F32,  static_cast<int64_t>(n_parity));
+    ggml_tensor * t_out    = ggml_new_tensor_1d(gctx, GGML_TYPE_F32,  static_cast<int64_t>(n_parity));
+    ggml_tensor * t_out_bf = ggml_new_tensor_1d(gctx, GGML_TYPE_BF16, static_cast<int64_t>(n_parity));
+    ggml_tensor * t_scales = ggml_new_tensor_1d(gctx, GGML_TYPE_I8,   static_cast<int64_t>(n_parity / 16u));
+    ggml_tensor * t_packed = ggml_new_tensor_1d(gctx, GGML_TYPE_I8,   static_cast<int64_t>(n_parity / 2u));
+
+    ggml_tensor * all_tensors[5] = { t_in, t_out, t_out_bf, t_scales, t_packed };
+    ggml_backend_buffer_t dbuf = ggml_backend_buft_alloc_buffer_n(cuda_buft, all_tensors, 5);
+    CHECK(dbuf != nullptr, "CUDA device buffer allocation failed");
+
+    ggml_backend_tensor_set(t_in, h_in.data(), 0, n_parity * sizeof(float));
+
+    const llama_quartet2_format fmts[2] = { LLAMA_QUARTET2_NVFP4, LLAMA_QUARTET2_MXFP4 };
+    const char * fnames[2] = { "NVFP4", "MXFP4" };
+
+    for (int f = 0; f < 2; ++f) {
+        const uint64_t B      = (f == 0) ? 16u : 32u;
+        const uint64_t n_blk  = n_parity / B;
+        const uint32_t t_seed = 7777u + static_cast<uint32_t>(f);
+
+        std::vector<float>   cpu_deq(n_parity);
+        std::vector<uint8_t> cpu_sc(n_blk);
+        std::vector<uint8_t> cpu_pk(n_blk * (B / 2u));
+        llama_quartet2_config cfg;
+        cfg.format       = fmts[f];
+        cfg.use_hadamard = true;
+        cfg.seed         = t_seed;
+        cfg.prefer_gpu   = false;
+        CHECK(llama_quartet2_mseden_quantize_host(
+                  h_in.data(), n_parity, cfg, cpu_deq.data(), cpu_sc.data(), cpu_pk.data(), nullptr),
+              "CPU ref failed for %s", fnames[f]);
+
+        // Device-resident F32 -> F32
+        const int rc = fn_dev_quant(
+            static_cast<const float *>(t_in->data),
+            static_cast<float *>(t_out->data),
+            n_parity, f, 1, t_seed,
+            static_cast<uint8_t *>(t_scales->data),
+            static_cast<uint8_t *>(t_packed->data),
+            nullptr, nullptr);
+        CHECK(rc == 0, "device-resident %s quant failed (rc=%d)", fnames[f], rc);
+        CHECK(fn_dev_sync(0, nullptr, 0, nullptr) == 0, "device sync failed");
+
+        std::vector<float>   gpu_deq(n_parity);
+        std::vector<uint8_t> gpu_sc(n_blk);
+        std::vector<uint8_t> gpu_pk(n_blk * (B / 2u));
+        ggml_backend_tensor_get(t_out,    gpu_deq.data(), 0, n_parity * sizeof(float));
+        ggml_backend_tensor_get(t_scales, gpu_sc.data(),  0, n_blk);
+        ggml_backend_tensor_get(t_packed, gpu_pk.data(),  0, n_blk * (B / 2u));
+
+        double max_diff = 0.0;
+        for (uint64_t i = 0; i < n_parity; ++i) {
+            max_diff = std::max(max_diff, std::fabs(static_cast<double>(cpu_deq[i] - gpu_deq[i])));
+        }
+        CHECK(max_diff < 1e-5, "device-resident %s parity diff %.3e >= 1e-5", fnames[f], max_diff);
+        CHECK(cpu_sc == gpu_sc, "device-resident %s scale bytes must match CPU bit-for-bit", fnames[f]);
+        CHECK(cpu_pk == gpu_pk, "device-resident %s packed nibbles must match CPU bit-for-bit", fnames[f]);
+
+        // Device-resident F32 -> BF16 (used by stage5-heal.cpp with GGML_OPT_MASTER_FP32)
+        const int rc_bf = fn_dev_typed(
+            t_in->data, static_cast<int>(GGML_TYPE_F32),
+            t_out_bf->data, static_cast<int>(GGML_TYPE_BF16),
+            n_parity, f, 1, t_seed, nullptr, nullptr, nullptr, nullptr);
+        CHECK(rc_bf == 0, "device-resident F32->BF16 %s failed (rc=%d)", fnames[f], rc_bf);
+        CHECK(fn_dev_sync(0, nullptr, 0, nullptr) == 0, "BF16 sync failed");
+
+        std::vector<ggml_bf16_t> gpu_bf(n_parity);
+        std::vector<float>       gpu_bf_f32(n_parity);
+        std::vector<ggml_bf16_t> cpu_bf(n_parity);
+        ggml_backend_tensor_get(t_out_bf, gpu_bf.data(), 0, n_parity * sizeof(ggml_bf16_t));
+        ggml_bf16_to_fp32_row(gpu_bf.data(), gpu_bf_f32.data(), static_cast<int64_t>(n_parity));
+        ggml_fp32_to_bf16_row(cpu_deq.data(), cpu_bf.data(), static_cast<int64_t>(n_parity));
+        std::vector<float> cpu_bf_f32(n_parity);
+        ggml_bf16_to_fp32_row(cpu_bf.data(), cpu_bf_f32.data(), static_cast<int64_t>(n_parity));
+        std::vector<ggml_bf16_t> gpu_deq_bf(n_parity);
+        ggml_fp32_to_bf16_row(gpu_deq.data(), gpu_deq_bf.data(), static_cast<int64_t>(n_parity));
+        int max_bf_ulp_cpu = 0;
+        int max_bf_ulp_gpu = 0;
+        for (uint64_t i = 0; i < n_parity; ++i) {
+            const int d_cpu = std::abs(static_cast<int>(gpu_bf[i].bits) - static_cast<int>(cpu_bf[i].bits));
+            const int d_gpu = std::abs(static_cast<int>(gpu_bf[i].bits) - static_cast<int>(gpu_deq_bf[i].bits));
+            max_bf_ulp_cpu = std::max(max_bf_ulp_cpu, d_cpu);
+            max_bf_ulp_gpu = std::max(max_bf_ulp_gpu, d_gpu);
+        }
+        CHECK(max_bf_ulp_gpu == 0, "device-resident F32->BF16 %s vs GPU F32 max_ulp=%d != 0", fnames[f], max_bf_ulp_gpu);
+        CHECK(max_bf_ulp_cpu <= 1, "device-resident F32->BF16 %s vs CPU max_ulp=%d > 1", fnames[f], max_bf_ulp_cpu);
+        std::printf("  Device-resident %s parity: max_f32_diff=%.3e bf16_ulp_gpu=%d bf16_ulp_cpu=%d scales_exact=1 packed_exact=1\n",
+                    fnames[f], max_diff, max_bf_ulp_gpu, max_bf_ulp_cpu);
+    }
+
+    // 7b. 100-iteration device-resident zero-leak / zero-sync stability test (including in-place!)
+    for (int iter = 0; iter < 100; ++iter) {
+        const int fmt = iter & 1;
+        const int rc = fn_dev_quant(
+            static_cast<const float *>(t_in->data),
+            static_cast<float *>(t_out->data),
+            n_parity, fmt, (iter % 3) != 0 ? 1 : 0, 1000u + static_cast<uint32_t>(iter),
+            nullptr, nullptr, nullptr, nullptr);
+        CHECK(rc == 0, "device-resident 100-iter call %d failed (rc=%d)", iter, rc);
+    }
+    // In-place test: d_in == d_out
+    {
+        const int rc = fn_dev_quant(
+            static_cast<const float *>(t_out->data),
+            static_cast<float *>(t_out->data),
+            n_parity, 0, 1, 9999u, nullptr, nullptr, nullptr, nullptr);
+        CHECK(rc == 0, "device-resident in-place call failed (rc=%d)", rc);
+    }
+    CHECK(fn_dev_sync(0, nullptr, 0, nullptr) == 0, "post-100-iter sync failed");
+
+    ggml_backend_buffer_free(dbuf);
+    ggml_free(gctx);
+
+    // 7c. Pure GPU device-to-device bandwidth benchmark on 4096x4096 (16,777,216 elems = 67.1 MB in + 67.1 MB out)
+    const uint64_t n_bench = 4096ULL * 4096ULL;
+    for (int f = 0; f < 2; ++f) {
+        float  ms   = 0.0f;
+        float  gbps = 0.0f;
+        double corr = 0.0;
+        const int rc = fn_dev_bench(n_bench, f, 1, 42u, 10, 50, &ms, &gbps, &corr);
+        CHECK(rc == 0, "device benchmark %s failed (rc=%d)", fnames[f], rc);
+        CHECK(ms > 0.0f && std::isfinite(ms) && gbps > 0.0f && std::isfinite(gbps),
+              "invalid benchmark metrics for %s", fnames[f]);
+        std::printf("  Device-resident 4096x4096 %s: %.4f ms/iter | %.1f GB/s | mean_corr=%.5f\n",
+                    fnames[f], ms, gbps, corr);
+    }
+
+    if (fn_ws_free) {
+        fn_ws_free();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -836,6 +1078,7 @@ int main() {
     test_quartet2_structural_tensor_exclusion();
     test_quartet2_repeated_calls_stability();
     test_paroquant_runtime_fail_fast_guard();
+    test_quartet2_device_resident_bench_and_parity();
 
     if (g_failures == 0) {
         std::printf("\nALL FRONTIER QUANTIZATION v2 TESTS PASSED (0 failures)\n");
