@@ -335,11 +335,15 @@ struct test_gated_delta_net_replay : public test_case {
     const bool    keep;
 
     const ggml_type type_qkv; // type of q, k and v, the other inputs are F32
+    const int64_t   n_rep_override; // >= 0 forces exact replay length for every sequence
 
     std::string vars() override {
         std::string s = VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, n_pend, keep);
         if (type_qkv != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_qkv);
+        }
+        if (n_rep_override >= 0) {
+            s += "," + VAR_TO_STR(n_rep_override);
         }
         return s;
     }
@@ -352,9 +356,10 @@ struct test_gated_delta_net_replay : public test_case {
     }
 
     test_gated_delta_net_replay(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
-            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, bool keep = true, ggml_type type_qkv = GGML_TYPE_F32)
+            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, bool keep = true, ggml_type type_qkv = GGML_TYPE_F32,
+            int64_t n_rep_override = -1)
         : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          v_repeat(v_repeat), kda(kda), n_pend(n_pend), keep(keep), type_qkv(type_qkv) {}
+          v_repeat(v_repeat), kda(kda), n_pend(n_pend), keep(keep), type_qkv(type_qkv), n_rep_override(n_rep_override) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S   = head_size;
@@ -403,7 +408,7 @@ struct test_gated_delta_net_replay : public test_case {
             if (ggml_is_view_op(t->op)) { continue; }
             if (strcmp(t->name, "g") == 0) {
                 // Keep the effect of replay visible in the first chunk.
-                init_tensor_uniform(t, n_seq_tokens >= 64 ? -0.125f : -20.0f, -1e-4f);
+                init_tensor_uniform(t, (n_seq_tokens >= 16 || n_pend >= 16) ? -0.125f : -20.0f, -1e-4f);
             } else if (strcmp(t->name, "beta") == 0) {
                 init_tensor_uniform(t, 0.0f, 1.0f);
             } else if (strcmp(t->name, "v") == 0) {
@@ -411,9 +416,13 @@ struct test_gated_delta_net_replay : public test_case {
             } else if (strcmp(t->name, "n_rep") == 0) {
                 std::vector<int32_t> data(n_seqs);
                 for (int64_t i = 0; i < n_seqs; ++i) {
-                    data[i] = n_seq_tokens >= 64
-                        ? (i % 2 == 0 ? n_pend : 0)
-                        : std::uniform_int_distribution<int32_t>(0, n_pend)(rng);
+                    if (n_rep_override >= 0) {
+                        data[i] = (int32_t) n_rep_override;
+                    } else {
+                        data[i] = n_seq_tokens >= 64
+                            ? (i % 2 == 0 ? n_pend : 0)
+                            : std::uniform_int_distribution<int32_t>(0, n_pend)(rng);
+                    }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
             } else if (strcmp(t->name, "pend_k") == 0) {
@@ -431,8 +440,8 @@ struct test_gated_delta_net_replay : public test_case {
             } else if (strcmp(t->name, "pend_gb") == 0) {
                 // the gates < 0, then the betas in [0, 1] (element 0 of each gate group)
                 // Gates down to -20 leave almost nothing of the state for the replayed
-                // updates to depend on. Keep them mild with prefill sizes, like g.
-                const float g_min = n_seq_tokens >= 64 ? -0.125f : -20.0f;
+                // updates to depend on. Keep them mild with prefill/MMA sizes, like g.
+                const float g_min = (n_seq_tokens >= 16 || n_pend >= 16) ? -0.125f : -20.0f;
                 std::vector<float> data(ggml_nelements(t), 0.0f);
                 std::uniform_real_distribution<float> u(0.0f, 1.0f);
                 for (int64_t s = 0; s < n_seqs; ++s) {
@@ -618,6 +627,18 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, false));
+    // Anti-#424 Test 2: Chunkwise Tensor-Core MMA rs_replay + keep parity (H=32, H_k=16, S_v=128, n_pend=128).
+    // Covers n_rep in {0, 1, 7, 16, 17, 63, 64, 127}, keep in {false, true}, and n_tokens in {16, 32, 64, 128}.
+    for (bool keep : { false, true }) {
+        for (int64_t n_rep_val : { 0, 1, 7, 16, 17, 63, 64, 127 }) {
+            test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 16, 1, 2, false, 128, keep, GGML_TYPE_F32, n_rep_val));
+        }
+        for (int64_t n_tok : { 32, 64, 128 }) {
+            for (int64_t n_rep_val : { 17, 64, 127 }) {
+                test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, n_tok, 1, 2, false, 128, keep, GGML_TYPE_F32, n_rep_val));
+            }
+        }
+    }
     // RDNA3 needs at least 4096 tokens for the chunked kernel.
     test_cases.emplace_back(new test_gated_delta_net_replay( 4, 128, 4097, 2, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
