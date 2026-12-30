@@ -2497,7 +2497,7 @@ struct test_pq4_2_moe_block : public test_case {
                             for (int64_t s = 0; s < n_used; ++s) {
                                 data[(size_t) (tok * n_used + s)] = -1;
                             }
-                        } else if ((tok % 5) == 1) {
+                        } else if (n_tok == 1 || (tok % 5) == 1) {
                             // Partial slots skipped (including hot expert slot on odd tokens)
                             data[(size_t) (tok * n_used + (tok % n_used))] = -1;
                             if (n_used >= 4) {
