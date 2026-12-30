@@ -465,19 +465,32 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             }
             const auto * ud = static_cast<const dspark_mega_graph_ud *>(userdata);
             const llama_model & mdl = *ud->model;
+            const auto check_host_f32 = [](const ggml_tensor * t) {
+                return t != nullptr && t->type == GGML_TYPE_F32 && t->data != nullptr &&
+                       (t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer));
+            };
             const int32_t nb         = static_cast<int32_t>(ud->n_blocks);
             const int32_t b_drafts   = static_cast<int32_t>(ud->block_drafts);
             const int32_t i_beg      = static_cast<int32_t>(ud->i_draft_beg);
             const int32_t n_steps    = b_drafts - i_beg;
             const int32_t nv         = static_cast<int32_t>(b->ne[0]);
+            const int32_t embd_w     = static_cast<int32_t>(ud->n_embd);
+
+            float * out_all = static_cast<float *>(dst->data);
+            std::memset(out_all, 0, ggml_nbytes(dst));
+
+            if (!check_host_f32(mdl.dspark_markov_w1) || !check_host_f32(mdl.dspark_markov_w2) ||
+                (mdl.dspark_markov_w2_b && !check_host_f32(mdl.dspark_markov_w2_b)) ||
+                mdl.dspark_markov_w2->ne[1] < nv ||
+                mdl.dspark_markov_w1->ne[0] != mdl.dspark_markov_w2->ne[0]) {
+                LLAMA_LOG_ERROR("dspark_mega_graph_cb: invalid or non-host Markov weight tensors (nv=%d)\n", nv);
+                return;
+            }
             const int32_t rank       = static_cast<int32_t>(mdl.dspark_markov_w1->ne[0]);
             const int32_t n_vocab_in = static_cast<int32_t>(mdl.dspark_markov_w1->ne[1]);
-            const int32_t embd_w     = static_cast<int32_t>(ud->n_embd);
 
             const float   * base_all = static_cast<const float *>(b->data);
             const int32_t * toks_all = static_cast<const int32_t *>(c->data);
-            float         * out_all  = static_cast<float *>(dst->data);
-            std::memset(out_all, 0, ggml_nbytes(dst));
 
             std::vector<float>   base_steps((size_t) nb * n_steps * nv);
             std::vector<int32_t> anchors((size_t) nb, 0);
@@ -515,7 +528,12 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             mp.softcap       = ud->softcap;
             mp.p_min         = 0.0f;
 
-            if (llama_dspark_mega_walk(&mp) == 0) {
+            int walk_rc = llama_dspark_mega_walk(&mp);
+            if (walk_rc != 0) {
+                LLAMA_LOG_WARN("dspark_mega_graph_cb: megakernel walk failed (rc=%d), retrying host reference\n", walk_rc);
+                walk_rc = llama_dspark_mega_walk_reference(&mp);
+            }
+            if (walk_rc == 0) {
                 for (int32_t blk = 0; blk < nb; ++blk) {
                     for (int32_t s = 0; s < out_n[(size_t) blk]; ++s) {
                         const size_t dst_row = (size_t) blk * b_drafts + (size_t) (i_beg + s);
@@ -523,6 +541,8 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
                         out_all[dst_row * embd_w + 1] = out_probs[(size_t) blk * n_steps + s];
                     }
                 }
+            } else {
+                LLAMA_LOG_ERROR("dspark_mega_graph_cb: host reference walk failed (rc=%d)\n", walk_rc);
             }
         };
 
@@ -1528,6 +1548,8 @@ int llama_dspark_mega_walk(const llama_dspark_mega_params * params) {
             if (rc == 0) {
                 dispatched_gpu = true;
                 g_dspark_mega_gpu_dispatches.fetch_add(1, std::memory_order_relaxed);
+            } else if (rc != -10) {
+                LLAMA_LOG_WARN("dspark_mega_walk: GPU proc failed (rc=%d), falling back to host walk\n", rc);
             }
         }
     }

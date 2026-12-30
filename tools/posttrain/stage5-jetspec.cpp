@@ -206,9 +206,13 @@ static bool extract_live_teacher_samples(
 
         smp.topk_ids.resize((size_t) K * (size_t) topk);
         smp.topk_probs.resize((size_t) K * (size_t) topk);
+        bool sample_ok = true;
         for (int32_t s = 0; s < K; ++s) {
             const float * logits = llama_get_logits_ith(ctx, a + s);
-            if (!logits) continue;
+            if (!logits) {
+                sample_ok = false;
+                break;
+            }
             for (int32_t v = 0; v < n_vocab; ++v) {
                 rank_buf[(size_t) v] = { logits[v], v };
             }
@@ -227,7 +231,9 @@ static bool extract_live_teacher_samples(
                 smp.topk_probs[(size_t) s * (size_t) topk + (size_t) k] *= inv;
             }
         }
-        out_samples.push_back(std::move(smp));
+        if (sample_ok) {
+            out_samples.push_back(std::move(smp));
+        }
     }
 
     llama_free(ctx);
@@ -298,6 +304,37 @@ int main(int argc, char ** argv) {
             return argv[++i];
         };
 
+        auto parse_i32 = [&](const char * flag) -> int32_t {
+            const char * s = need(flag);
+            char * endp = nullptr;
+            const long v = std::strtol(s, &endp, 10);
+            if (!endp || endp == s || *endp != '\0') {
+                std::fprintf(stderr, "stage5-jetspec: invalid integer for %s: '%s'\n", flag, s);
+                std::exit(1);
+            }
+            return static_cast<int32_t>(v);
+        };
+        auto parse_f32 = [&](const char * flag) -> float {
+            const char * s = need(flag);
+            char * endp = nullptr;
+            const float v = std::strtof(s, &endp);
+            if (!endp || endp == s || *endp != '\0' || !std::isfinite(v)) {
+                std::fprintf(stderr, "stage5-jetspec: invalid float for %s: '%s'\n", flag, s);
+                std::exit(1);
+            }
+            return v;
+        };
+        auto parse_u64 = [&](const char * flag) -> uint64_t {
+            const char * s = need(flag);
+            char * endp = nullptr;
+            const unsigned long long v = std::strtoull(s, &endp, 10);
+            if (!endp || endp == s || *endp != '\0') {
+                std::fprintf(stderr, "stage5-jetspec: invalid unsigned integer for %s: '%s'\n", flag, s);
+                std::exit(1);
+            }
+            return static_cast<uint64_t>(v);
+        };
+
         if (a == "-h" || a == "--help") {
             print_usage();
             return 0;
@@ -312,29 +349,29 @@ int main(int argc, char ** argv) {
         } else if (a == "--report-json") {
             opts.report_json = need("--report-json");
         } else if (a == "--d-tgt") {
-            opts.d_tgt = std::atoi(need("--d-tgt"));
+            opts.d_tgt = parse_i32("--d-tgt");
         } else if (a == "--d-draft") {
-            opts.d_draft = std::atoi(need("--d-draft"));
+            opts.d_draft = parse_i32("--d-draft");
         } else if (a == "--n-vocab") {
-            opts.n_vocab = std::atoi(need("--n-vocab"));
+            opts.n_vocab = parse_i32("--n-vocab");
         } else if (a == "--fusion-layers") {
-            opts.n_fusion_layers = std::atoi(need("--fusion-layers"));
+            opts.n_fusion_layers = parse_i32("--fusion-layers");
         } else if (a == "--block-size") {
-            opts.block_size = std::atoi(need("--block-size"));
+            opts.block_size = parse_i32("--block-size");
         } else if (a == "--refine-steps") {
-            opts.n_refine_steps = std::atoi(need("--refine-steps"));
+            opts.n_refine_steps = parse_i32("--refine-steps");
         } else if (a == "--top-k") {
-            opts.top_k = std::atoi(need("--top-k"));
+            opts.top_k = parse_i32("--top-k");
         } else if (a == "--steps") {
-            opts.steps = std::atoi(need("--steps"));
+            opts.steps = parse_i32("--steps");
         } else if (a == "--lr") {
-            opts.lr = std::strtof(need("--lr"), nullptr);
+            opts.lr = parse_f32("--lr");
         } else if (a == "--lambda-refine") {
-            opts.lambda_refine = std::strtof(need("--lambda-refine"), nullptr);
+            opts.lambda_refine = parse_f32("--lambda-refine");
         } else if (a == "--lambda-foresight") {
-            opts.lambda_foresight = std::strtof(need("--lambda-foresight"), nullptr);
+            opts.lambda_foresight = parse_f32("--lambda-foresight");
         } else if (a == "--seed") {
-            opts.seed = std::strtoull(need("--seed"), nullptr, 10);
+            opts.seed = parse_u64("--seed");
         } else if (a == "--synthetic-calib") {
             opts.synthetic_calib = true;
         } else {
@@ -445,8 +482,15 @@ int main(int argc, char ** argv) {
             {"elapsed_sec",       elapsed},
         };
         std::ofstream fout(opts.report_json);
-        if (fout) {
-            fout << rep.dump(2) << "\n";
+        if (!fout) {
+            std::fprintf(stderr, "stage5-jetspec: failed to open report JSON '%s'\n", opts.report_json.c_str());
+            return 1;
+        }
+        fout << rep.dump(2) << "\n";
+        fout.flush();
+        if (!fout.good()) {
+            std::fprintf(stderr, "stage5-jetspec: failed writing report JSON '%s'\n", opts.report_json.c_str());
+            return 1;
         }
     }
 

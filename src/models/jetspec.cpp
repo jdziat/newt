@@ -1005,11 +1005,12 @@ struct llama_jetspec_model * llama_jetspec_load_gguf(const char * path) {
     }
 
     const size_t data_off = gguf_get_data_offset(ctx_gguf);
-    auto read_tensor = [&](const char * name, llama_jetspec_model::adam_param & dst) -> bool {
+    auto read_tensor = [&](const char * name, llama_jetspec_model::adam_param & dst, int64_t exp_ne0, int64_t exp_ne1) -> bool {
         const int64_t tid = gguf_find_tensor(ctx_gguf, name);
         if (tid < 0) return false;
         ggml_tensor * t = ggml_get_tensor(ctx_meta, name);
         if (!t || t->type != GGML_TYPE_F32) return false;
+        if (t->ne[0] != exp_ne0 || t->ne[1] != exp_ne1 || t->ne[2] != 1 || t->ne[3] != 1) return false;
         const size_t nb = ggml_nbytes(t);
         if (nb != dst.data.size() * sizeof(float)) return false;
         const size_t off = data_off + gguf_get_tensor_offset(ctx_gguf, tid);
@@ -1018,20 +1019,21 @@ struct llama_jetspec_model * llama_jetspec_load_gguf(const char * path) {
         return fin.good();
     };
 
+    const int64_t d_in = static_cast<int64_t>(cfg.n_fusion_layers) * static_cast<int64_t>(cfg.d_tgt);
     const bool ok =
-        read_tensor("jetspec.fuse.weight",        m->w_fuse) &&
-        read_tensor("jetspec.fuse_norm.weight",   m->fuse_norm) &&
-        read_tensor("jetspec.tok_embd.weight",    m->tok_embd) &&
-        read_tensor("jetspec.pos_embd.weight",    m->pos_embd) &&
-        read_tensor("jetspec.attn_q.weight",      m->attn_q) &&
-        read_tensor("jetspec.attn_k.weight",      m->attn_k) &&
-        read_tensor("jetspec.attn_v.weight",      m->attn_v) &&
-        read_tensor("jetspec.attn_o.weight",      m->attn_o) &&
-        read_tensor("jetspec.refine.weight",      m->w_refine) &&
-        read_tensor("jetspec.refine_gate.weight", m->refine_gate) &&
-        read_tensor("jetspec.foresight.weight",   m->w_foresight) &&
-        read_tensor("jetspec.out_norm.weight",    m->out_norm) &&
-        read_tensor("jetspec.lm_head.weight",     m->lm_head);
+        read_tensor("jetspec.fuse.weight",        m->w_fuse,      d_in,        cfg.d_draft) &&
+        read_tensor("jetspec.fuse_norm.weight",   m->fuse_norm,   cfg.d_draft, 1) &&
+        read_tensor("jetspec.tok_embd.weight",    m->tok_embd,    cfg.d_draft, cfg.n_vocab) &&
+        read_tensor("jetspec.pos_embd.weight",    m->pos_embd,    cfg.d_draft, cfg.block_size) &&
+        read_tensor("jetspec.attn_q.weight",      m->attn_q,      cfg.d_draft, cfg.d_draft) &&
+        read_tensor("jetspec.attn_k.weight",      m->attn_k,      cfg.d_draft, cfg.d_draft) &&
+        read_tensor("jetspec.attn_v.weight",      m->attn_v,      cfg.d_draft, cfg.d_draft) &&
+        read_tensor("jetspec.attn_o.weight",      m->attn_o,      cfg.d_draft, cfg.d_draft) &&
+        read_tensor("jetspec.refine.weight",      m->w_refine,    cfg.d_draft, cfg.d_draft) &&
+        read_tensor("jetspec.refine_gate.weight", m->refine_gate, cfg.d_draft, 1) &&
+        read_tensor("jetspec.foresight.weight",   m->w_foresight, cfg.d_draft, cfg.d_draft) &&
+        read_tensor("jetspec.out_norm.weight",    m->out_norm,    cfg.d_draft, 1) &&
+        read_tensor("jetspec.lm_head.weight",     m->lm_head,     cfg.d_draft, cfg.n_vocab);
 
     gguf_free(ctx_gguf);
     ggml_free(ctx_meta);

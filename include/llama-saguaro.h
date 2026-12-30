@@ -84,6 +84,8 @@ typedef struct llama_saguaro_stats {
 } llama_saguaro_stats;
 
 // Async draft callback invoked on the Saguaro worker thread (serialized per engine).
+// Callers must ensure `user_data` remains valid until `llama_saguaro_destroy` completes and is
+// synchronized against concurrent target-thread access.
 // Produces up to `max_depth` continuation tokens starting after `prefix[0..n_prefix-1]`.
 // Returns number of tokens written in [0, max_depth], or < 0 on error/cancellation.
 typedef int32_t (*llama_saguaro_draft_fn)(

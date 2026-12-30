@@ -30273,7 +30273,11 @@ static int ggml_kiln_dspark_megakernel_walk(const void * raw_params) {
     const uint64_t n_vocab_in = static_cast<uint64_t>(p->n_vocab_in);
     const uint64_t rank       = static_cast<uint64_t>(p->rank);
 
-    if (n_blocks > kMaxDsparkMegaStageBytes / sizeof(float) ||
+    if (n_blocks >= (1ULL << 30) ||
+        n_steps  >= (1ULL << 30) ||
+        n_vocab  >= (1ULL << 30) ||
+        n_blocks * n_steps >= (1ULL << 30) ||
+        n_blocks > kMaxDsparkMegaStageBytes / sizeof(float) ||
         n_steps  > (kMaxDsparkMegaStageBytes / sizeof(float)) / n_blocks ||
         n_vocab  > (kMaxDsparkMegaStageBytes / sizeof(float)) / (n_blocks * n_steps) ||
         n_vocab_in > (kMaxDsparkMegaStageBytes / sizeof(float)) / rank ||

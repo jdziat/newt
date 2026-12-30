@@ -23,6 +23,10 @@
 //       and carries `prev = tok` directly in LDS to the next step with ZERO
 //       host round-trips and ZERO intermediate logit writes.
 //
+// Host launcher preconditions (enforced in ggml_kiln_dspark_megakernel_walk):
+//   - n_blocks * n_steps < 2^30 (32-bit output byte offset s25)
+//   - n_vocab < 2^30 (32-bit base_logits step stride s27)
+//   - n_vocab * rank * 4 < 2^31 and n_vocab_in * rank * 4 < 2^31 (32-bit row offsets)
 // Guaranteed 0 static ISA hazards across all 6 GFX11 + 4 GFX9 targets.
 // =============================================================================
 

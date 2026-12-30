@@ -198,8 +198,8 @@ LLAMA_API bool llama_jetspec_draft_tree(
         float                                 * out_next_foresight_opt);
 
 // Lossless greedy tree-causal verification against target logits [tree->n_nodes, n_vocab].
-// Walks from root=0 following matching child tokens; returns total emitted tokens
-// (n_accepted_draft_tokens + 1 bonus token) in `out_accepted_tokens`.
+// Walks from root=0 following matching child tokens; writes at most `max_out` emitted tokens
+// (truncating if `max_out < tree->n_nodes + 1`) and returns the number of tokens written in [0, max_out].
 LLAMA_API int32_t llama_jetspec_verify_tree_lossless(
         const llama_jetspec_tree * tree,
         const float                   * target_logits_per_node,

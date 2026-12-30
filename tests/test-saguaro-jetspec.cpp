@@ -1,6 +1,6 @@
 // Comprehensive Verification Suite for Wave 2 Track 1:
 //   1. Phase 1A: Weights That Stay Persistent On-Chip Vocab-Shard DSpark Megakernel
-//      - Bit-exact token & probability parity vs baseline serial DSpark head
+//      - Bit-exact token parity and <1e-4 probability parity vs baseline serial DSpark head
 //      - RNN + f_rnn + softcap + d2t + calibrated confidence + p_min early-stop
 //      - Honest telemetry (gpu_mega_dispatches vs host_fallbacks)
 //      - KILN dspark_mega_walk_f32 assembly + 0 static ISA hazards across all 6 GFX11 + 4 GFX9 targets

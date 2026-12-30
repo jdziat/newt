@@ -207,6 +207,7 @@ struct llama_saguaro_engine {
                 const uint64_t post_hash = llama_saguaro_hash_prefix(
                         work_prefix.data(), work_prefix.size());
                 llama_saguaro_put(this, post_hash, 0, outcome.token, &tree);
+                // Avoid duplicate put when (post_hash, 0) equals (job.prefix_hash, vlen).
                 if (post_hash != job.prefix_hash || vlen != 0) {
                     llama_saguaro_put(this, job.prefix_hash, vlen, outcome.token, &tree);
                 }
