@@ -59,8 +59,9 @@ struct alignas(8) ka_dspark_mega_walk_t {
 };
 static_assert(sizeof(ka_dspark_mega_walk_t) == 80, "ka_dspark_mega_walk_t size");
 
-// Fast O(1) content fingerprint over first, last, and 64 strided 32-bit words so
-// persistent device-resident W1/W2 caches invalidate safely on mutated host buffers.
+// Fast sampled content fingerprint over first, last, and up to 64 strided 32-bit words
+// for best-effort host buffer change detection; callers mutating weights in-place at
+// arbitrary offsets should call llama_dspark_mega_reset_cache() for deterministic invalidation.
 static inline uint64_t dspark_mega_fingerprint_f32(const float * ptr, size_t n_elems) {
     if (!ptr || n_elems == 0u) {
         return 0u;

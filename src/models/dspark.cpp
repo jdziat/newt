@@ -504,9 +504,14 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             }
             const auto * ud = static_cast<const dspark_mega_graph_ud *>(userdata);
             const llama_model & mdl = *ud->model;
-            const auto check_host_f32 = [](const ggml_tensor * t) {
-                return t != nullptr && t->type == GGML_TYPE_F32 && t->data != nullptr &&
-                       (t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer));
+            const auto check_weight_f32 = [&](const ggml_tensor * t) {
+                if (t == nullptr || t->type != GGML_TYPE_F32 || t->data == nullptr) {
+                    return false;
+                }
+                if (!ud->weights_on_device && t->buffer != nullptr && !ggml_backend_buffer_is_host(t->buffer)) {
+                    return false;
+                }
+                return true;
             };
             const int32_t nb         = static_cast<int32_t>(ud->n_blocks);
             const int32_t b_drafts   = static_cast<int32_t>(ud->block_drafts);
@@ -518,11 +523,12 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             float * out_all = static_cast<float *>(dst->data);
             std::memset(out_all, 0, ggml_nbytes(dst));
 
-            if (!check_host_f32(mdl.dspark_markov_w1) || !check_host_f32(mdl.dspark_markov_w2) ||
-                (mdl.dspark_markov_w2_b && !check_host_f32(mdl.dspark_markov_w2_b)) ||
+            if (!check_weight_f32(mdl.dspark_markov_w1) || !check_weight_f32(mdl.dspark_markov_w2) ||
+                (mdl.dspark_markov_w2_b && !check_weight_f32(mdl.dspark_markov_w2_b)) ||
                 mdl.dspark_markov_w2->ne[1] < nv ||
                 mdl.dspark_markov_w1->ne[0] != mdl.dspark_markov_w2->ne[0]) {
-                LLAMA_LOG_ERROR("dspark_mega_graph_cb: invalid or non-host Markov weight tensors (nv=%d)\n", nv);
+                LLAMA_LOG_ERROR("dspark_mega_graph_cb: invalid Markov weight tensors (nv=%d, dev=%d)\n",
+                        nv, ud->weights_on_device ? 1 : 0);
                 return;
             }
             const int32_t rank       = static_cast<int32_t>(mdl.dspark_markov_w1->ne[0]);

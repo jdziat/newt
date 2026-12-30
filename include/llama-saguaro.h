@@ -121,13 +121,13 @@ LLAMA_API enum llama_saguaro_overlap_mode llama_saguaro_resolve_overlap_mode(
 LLAMA_API const char * llama_saguaro_overlap_mode_name(
         enum llama_saguaro_overlap_mode mode);
 
-// Deterministic 64-bit prefix hash over token IDs (FNV-1a + SplitMix64 finalizer).
+// Deterministic 64-bit window prefix hash over the trailing 64 token IDs seeded with n_tokens.
 LLAMA_API uint64_t llama_saguaro_hash_prefix(
         const llama_token * tokens,
         size_t                   n_tokens);
 
-// O(1) bounded window prefix hash matching llama_saguaro_hash_prefix(full, total_len)
-// bit-for-bit using only the trailing `n_tail` tokens (up to 64) and logical `total_len`.
+// Bounded window prefix hash identical to llama_saguaro_hash_prefix(full, total_len),
+// computed from only the trailing `n_tail` tokens (up to 64) and logical `total_len`.
 LLAMA_API uint64_t llama_saguaro_hash_prefix_window(
         const llama_token * tail_tokens,
         size_t                   n_tail,

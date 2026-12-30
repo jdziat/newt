@@ -1049,14 +1049,26 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
         d_d2t_ptr    = hp->d2t;
         mgr.weight_cache_hits.fetch_add(1, std::memory_order_relaxed);
     } else {
-        uint64_t fp = dspark_fingerprint_bytes(hp->w1, w1_bytes);
-        fp = dspark_mix64(fp ^ dspark_fingerprint_bytes(hp->w2, w2_bytes));
-        if (w2b_bytes)    fp = dspark_mix64(fp ^ dspark_fingerprint_bytes(hp->w2_b, w2b_bytes));
-        if (jp_bytes)     fp = dspark_mix64(fp ^ dspark_fingerprint_bytes(hp->joint_proj, jp_bytes));
-        if (jpb_bytes)    fp = dspark_mix64(fp ^ dspark_fingerprint_bytes(hp->joint_proj_b, jpb_bytes));
-        if (cproj_bytes)  fp = dspark_mix64(fp ^ dspark_fingerprint_bytes(hp->conf_proj, cproj_bytes));
-        if (cprojb_bytes) fp = dspark_mix64(fp ^ dspark_fingerprint_bytes(hp->conf_proj_b, cprojb_bytes));
-        if (d2t_bytes)    fp = dspark_mix64(fp ^ dspark_fingerprint_bytes(hp->d2t, d2t_bytes));
+        // Guard against dereferencing device pointers on host when weight pointers are mixed host/device.
+        bool has_mixed_device_weight = false;
+        auto fp_weight = [&](const void * ptr, size_t nbytes) -> uint64_t {
+            if (!ptr || nbytes == 0u) {
+                return 0u;
+            }
+            if (dspark_is_device_ptr(ptr)) {
+                has_mixed_device_weight = true;
+                return dspark_mix64(reinterpret_cast<uintptr_t>(ptr) ^ static_cast<uint64_t>(nbytes));
+            }
+            return dspark_fingerprint_bytes(ptr, nbytes);
+        };
+        uint64_t fp = fp_weight(hp->w1, w1_bytes);
+        fp = dspark_mix64(fp ^ fp_weight(hp->w2, w2_bytes));
+        if (w2b_bytes)    fp = dspark_mix64(fp ^ fp_weight(hp->w2_b, w2b_bytes));
+        if (jp_bytes)     fp = dspark_mix64(fp ^ fp_weight(hp->joint_proj, jp_bytes));
+        if (jpb_bytes)    fp = dspark_mix64(fp ^ fp_weight(hp->joint_proj_b, jpb_bytes));
+        if (cproj_bytes)  fp = dspark_mix64(fp ^ fp_weight(hp->conf_proj, cproj_bytes));
+        if (cprojb_bytes) fp = dspark_mix64(fp ^ fp_weight(hp->conf_proj_b, cprojb_bytes));
+        if (d2t_bytes)    fp = dspark_mix64(fp ^ fp_weight(hp->d2t, d2t_bytes));
 
         int match_idx = -1;
         int lru_idx   = 0;
@@ -1085,7 +1097,7 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
         const uint64_t now_tick = ++mgr.tick;
         bool need_upload = false;
         dspark_cuda_weight_slot * slot = nullptr;
-        if (match_idx >= 0) {
+        if (match_idx >= 0 && !has_mixed_device_weight) {
             slot = &mgr.slots[match_idx];
             if (slot->fp == fp) {
                 slot->lru_tick = now_tick;
@@ -1095,7 +1107,7 @@ extern "C" int ggml_cuda_dspark_megakernel_walk(
                 mgr.weight_cache_invalidations.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
-            slot = &mgr.slots[lru_idx];
+            slot = (match_idx >= 0) ? &mgr.slots[match_idx] : &mgr.slots[lru_idx];
             if (slot->valid && slot->device_id != dev_id) {
                 cudaSetDevice(slot->device_id);
                 slot->release();

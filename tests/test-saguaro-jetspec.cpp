@@ -492,9 +492,15 @@ static void test_dspark_megakernel_parity() {
             p.out_tokens = mega_tok.data(); p.out_probs = mega_pr.data(); p.out_confs = mega_cf.data(); p.out_n_steps = mega_n.data();
             CHECK(llama_dspark_mega_walk(&p) == 0, "iter %d mega walk failed", iter);
 
+            CHECK(mega_n[0] == ref_n[0], "iter %d step count mismatch: mega=%d ref=%d",
+                  iter, mega_n[0], ref_n[0]);
             for (int32_t s = 0; s < n_steps; ++s) {
                 CHECK(mega_tok[s] == ref_tok[s], "iter %d step %d exact token parity mismatch: mega=%d ref=%d",
                       iter, s, mega_tok[s], ref_tok[s]);
+                CHECK(std::fabs(mega_pr[s] - ref_pr[s]) < 1e-4f,
+                      "iter %d step %d prob mismatch: mega=%.6f ref=%.6f", iter, s, mega_pr[s], ref_pr[s]);
+                CHECK(std::fabs(mega_cf[s] - ref_cf[s]) < 1e-4f,
+                      "iter %d step %d conf mismatch: mega=%.6f ref=%.6f", iter, s, mega_cf[s], ref_cf[s]);
             }
         }
 
