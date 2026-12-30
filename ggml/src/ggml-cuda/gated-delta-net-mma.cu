@@ -379,15 +379,31 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             }
         }
         // S = decay(chunk) * S + K^T * (solved * decay to chunk end)
-        for (int i = tid; i < C * V; i += warps * warp_size) {
-            const int t = i / V;
-            const int v = i % V;
-            const int j = s.scratch.solved.index(t, v);
-            const float x = __bfloat162float(s.scratch.solved.hi[j]) + __bfloat162float(s.scratch.solved.lo[j]);
-            s.delta.store(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
+        if (a.state_out != nullptr || t0 + C < a.n_tokens) {
+            for (int i = tid; i < C * V; i += warps * warp_size) {
+                const int t = i / V;
+                const int v = i % V;
+                const int j = s.scratch.solved.index(t, v);
+                const float x = __bfloat162float(s.scratch.solved.hi[j]) + __bfloat162float(s.scratch.solved.lo[j]);
+                s.delta.store(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
+            }
+            __syncthreads();
+            const float decay = expf(s.prefix[valid - 1]);
+#pragma unroll
+            for (int j = 0; j < PER_WARP; ++j) {
+                const int ti = warp + j * warps;
+                const int r = (ti / (V / N)) * 16;
+                const int c = (ti % (V / N)) * N;
+#pragma unroll
+                for (int i = 0; i < acc::ne; ++i) {
+                    state[j].x[i] *= decay;
+                }
+                product<C, true, true>(state[j], s.k, s.delta, r, c);
+            }
+            __syncthreads();
         }
-        __syncthreads();
-        const float decay = expf(s.prefix[valid - 1]);
+    }
+    if (a.state_out != nullptr) {
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
             const int ti = warp + j * warps;
@@ -395,20 +411,8 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             const int c = (ti % (V / N)) * N;
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
-                state[j].x[i] *= decay;
+                a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
             }
-            product<C, true, true>(state[j], s.k, s.delta, r, c);
-        }
-        __syncthreads();
-    }
-#pragma unroll
-    for (int j = 0; j < PER_WARP; ++j) {
-        const int ti = warp + j * warps;
-        const int r = (ti / (V / N)) * 16;
-        const int c = (ti % (V / N)) * N;
-#pragma unroll
-        for (int i = 0; i < acc::ne; ++i) {
-            a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
         }
     }
 #else
@@ -444,15 +448,278 @@ enum class gdn_path {
     whole_head
 };
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <int C, int V> struct alignas(128) shared_replay {
+    matrix<C, D> k;
+    matrix<C, C> inverse;
+    matrix<C, V> delta;
+
+    union {
+        matrix<D, V> state;
+        matrix<C, V> solved;
+    } scratch;
+
+    float lower[C * C], prefix[C], beta[C];
+
+    static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
+};
+
+struct gdn_replay_mma_args {
+    const float *   pk;
+    const float *   pv;
+    const float *   pgb;
+    const int32_t * n_rep;
+    const float *   state_in;
+    float *         state_out;
+    int64_t         H;
+    int64_t         H_k;
+    int64_t         n_seqs;
+    int64_t         sk1, sk2, sk3;
+    int64_t         sv1, sv2, sv3;
+    int64_t         sg1, sg2, sg3;
+    int             n_pend;
+};
+
+// Chunkwise Tensor-Core replay of accepted pending tokens (0..n_rep[seq]-1) into state_out.
+// Skips Q / P / attention output completely (half the SMEM and half the MMAs of gdn_single).
+template <int C, int V, int BLOCKS = 1>
+static __global__ __launch_bounds__(256, BLOCKS) void gdn_replay_mma(gdn_replay_mma_args a) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    constexpr int warp_size = 32;
+    constexpr int warps     = 8;
+    constexpr int N         = 8;
+    static_assert(C == 16 && V % N == 0 && D % V == 0, "invalid GDN replay tile");
+    extern __shared__ __align__(128) unsigned char bytes[];
+    auto & s = *reinterpret_cast<shared_replay<C, V> *>(bytes);
+    const int lane  = threadIdx.x;
+    const int warp  = threadIdx.y;
+    const int tid   = warp * warp_size + lane;
+    const int slice = blockIdx.x % (D / V);
+    const int h     = (blockIdx.x / (D / V)) % a.H;
+    const int seq   = blockIdx.x / ((D / V) * a.H);
+    const int v0    = slice * V;
+
+    const int n_r = min(a.n_rep[seq], a.n_pend);
+    const int64_t soff = ((int64_t) seq * a.H + h) * D * D;
+    constexpr int state_tiles = (D / 16) * (V / N);
+    constexpr int PER_WARP    = state_tiles / warps;
+    static_assert(state_tiles % warps == 0, "state must divide across warps");
+
+    if (n_r <= 0) {
+        if (a.state_out != a.state_in) {
+#pragma unroll
+            for (int j = 0; j < PER_WARP; ++j) {
+                const int tile_index = warp + j * warps, r = (tile_index / (V / N)) * 16, c = (tile_index % (V / N)) * N;
+#pragma unroll
+                for (int i = 0; i < acc::ne; ++i) {
+                    const int64_t idx = soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i);
+                    a.state_out[idx] = a.state_in[idx];
+                }
+            }
+        }
+        return;
+    }
+
+    const int64_t koff = seq * a.sk3 + (h % a.H_k) * a.sk1;
+    const int64_t voff = seq * a.sv3 + h * a.sv1 + v0;
+    const int64_t goff = seq * a.sg3 + h * a.sg1;
+
+    acc state[PER_WARP];
+#pragma unroll
+    for (int j = 0; j < PER_WARP; ++j) {
+        const int tile_index = warp + j * warps, r = (tile_index / (V / N)) * 16, c = (tile_index % (V / N)) * N;
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            state[j].x[i] = a.state_in[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)];
+        }
+    }
+
+    auto read_k = [&](int t, float4 & kv) {
+        kv = make_float4(0, 0, 0, 0);
+        if (t < n_r) {
+            const int64_t off = koff + (int64_t) t * a.sk2 + 4 * lane;
+            if ((((uintptr_t) (a.pk + off)) & 15) == 0) {
+                kv = *reinterpret_cast<const float4 *>(a.pk + off);
+            } else {
+                kv = make_float4(a.pk[off], a.pk[off + 1], a.pk[off + 2], a.pk[off + 3]);
+            }
+        }
+    };
+
+    for (int t0 = 0; t0 < n_r; t0 += C) {
+        const int valid = min(C, n_r - t0);
+#pragma unroll
+        for (int j = 0; j < C / warps; ++j) {
+            const int t = warp + warps * j;
+            const int d = 4 * lane;
+            float4 kv;
+            read_k(t0 + t, kv);
+            s.k.store2(t, d, make_float2(kv.x, kv.y));
+            s.k.store2(t, d + 2, make_float2(kv.z, kv.w));
+        }
+        if (warp == 0) {
+            const int   t    = lane;
+            float       g    = t < valid ? a.pgb[goff + (int64_t) (t0 + t) * a.sg2] : 0.f;
+            const float beta = t < valid ? a.pgb[goff + (int64_t) (a.n_pend + t0 + t) * a.sg2] : 0.f;
+#pragma unroll
+            for (int offset = 1; offset < warp_size; offset *= 2) {
+                const float previous = ggml_cuda_shfl_up(g, offset, warp_size);
+                if (lane >= offset) {
+                    g += previous;
+                }
+            }
+            if (t < C) {
+                s.prefix[t] = g;
+                s.beta[t]   = beta;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < PER_WARP; ++j) {
+            const int ti = warp + j * warps;
+            store(s.scratch.state, state[j], (ti / (V / N)) * 16, (ti % (V / N)) * N);
+        }
+        __syncthreads();
+
+        auto project_k = [&]() {
+            if constexpr (V == 32) {
+                if (warp < 4) {
+                    return;
+                }
+            }
+            for (int ti = (V == 32 ? warp - 4 : warp); ti < (C / 16) * (V / N); ti += (V == 32 ? 4 : warps)) {
+                const int r = (ti / (V / N)) * 16;
+                const int c = (ti % (V / N)) * N;
+                acc ks;
+                product<D, false, true>(ks, s.k, s.scratch.state, r, c);
+#pragma unroll
+                for (int i = 0; i < acc::ne; ++i) {
+                    const int t = r + acc::get_i(i);
+                    const int v = c + acc::get_j(i);
+                    const float decay = expf(s.prefix[t]);
+                    const float vv    = t < valid ? a.pv[voff + (int64_t) (t0 + t) * a.sv2 + v] : 0.f;
+                    s.delta.store(t, v, s.beta[t] * (vv - decay * ks.x[i]));
+                }
+            }
+        };
+
+        // A = beta * strict_tril(K K^T * decay)
+        for (int ti = warp; ti < (C / 16) * (C / N) && (V != 32 || warp < 4); ti += (V == 32 ? 4 : warps)) {
+            const int r = (ti / (C / N)) * 16, c = (ti % (C / N)) * N;
+            acc x;
+            product<D>(x, s.k, s.k, r, c);
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int rr = r + acc::get_i(i), cc = c + acc::get_j(i);
+                if (cc < rr) {
+                    const float v = rr < valid ? x.x[i] * expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
+                    s.lower[s.lower_index(rr, cc)] = v * s.beta[rr];
+                }
+            }
+        }
+        if constexpr (V == 32) {
+            project_k();
+        }
+        __syncthreads();
+
+        // inverse = (I + A)^-1 by forward substitution
+        for (int row = warp; row < C; row += warps) {
+            float x = lane == row ? 1.f : (lane < row ? -s.lower[s.lower_index(row, lane)] : 0.f);
+            for (int pivot = row - 1; pivot > 0; --pivot) {
+                const float xp = ggml_cuda_shfl(x, pivot, warp_size);
+                if (lane < pivot) {
+                    x -= xp * s.lower[s.lower_index(pivot, lane)];
+                }
+            }
+            if (lane < C) {
+                s.inverse.store(row, lane, x);
+            }
+        }
+        if constexpr (V != 32) {
+            project_k();
+        }
+        __syncthreads();
+
+        // solved = inverse * delta
+        for (int ti = warp; ti < (C / 16) * (V / N); ti += warps) {
+            const int r = (ti / (V / N)) * 16;
+            const int c = (ti % (V / N)) * N;
+            acc x;
+            product<C, false, true>(x, s.inverse, s.delta, r, c);
+            store(s.scratch.solved, x, r, c);
+        }
+        __syncthreads();
+
+        // S = decay(chunk) * S + K^T * (solved * decay to chunk end)
+        for (int i = tid; i < C * V; i += warps * warp_size) {
+            const int t = i / V;
+            const int v = i % V;
+            const int j = s.scratch.solved.index(t, v);
+            const float x = __bfloat162float(s.scratch.solved.hi[j]) + __bfloat162float(s.scratch.solved.lo[j]);
+            s.delta.store(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
+        }
+        __syncthreads();
+        const float decay = expf(s.prefix[valid - 1]);
+#pragma unroll
+        for (int j = 0; j < PER_WARP; ++j) {
+            const int ti = warp + j * warps;
+            const int r = (ti / (V / N)) * 16;
+            const int c = (ti % (V / N)) * N;
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                state[j].x[i] *= decay;
+            }
+            product<C, true, true>(state[j], s.k, s.delta, r, c);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < PER_WARP; ++j) {
+        const int ti = warp + j * warps;
+        const int r = (ti / (V / N)) * 16;
+        const int c = (ti % (V / N)) * N;
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(a);
+    NO_DEVICE_CODE;
+#endif // defined(AMPERE_MMA_AVAILABLE)
+}
+
+template <int C, int V, int BLOCKS = 1>
+static bool init_replay(int device) {
+    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
+    static bool           available[GGML_CUDA_MAX_DEVICES] = {};
+    std::call_once(once[device], [device] {
+        ggml_cuda_set_device(device);
+        if (sizeof(shared_replay<C, V>) > ggml_cuda_info().devices[device].smpbo) {
+            return;
+        }
+        const auto status = cudaFuncSetAttribute((const void *) gdn_replay_mma<C, V, BLOCKS>,
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared_replay<C, V>));
+        available[device] = status == cudaSuccess;
+        if (status != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    });
+    return available[device];
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 template <typename T>
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64 ||
+    if (!a.eligible || a.H_k <= 0 || a.H <= 0 || a.H > 128 || (a.H % a.H_k) != 0 || a.n_tokens < 16 ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
     }
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
+    if (a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64) {
+        return gdn_path::ar;
+    }
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
         if (a.n_tokens < 2048) {
             return gdn_path::ar;
@@ -498,14 +765,11 @@ using namespace ggml_cuda_gated_delta_net_mma;
 
 template <typename T>
 bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args<T> & a) {
-    return a.state_out && select_gdn_mma_path(device, a) != gdn_path::ar;
+    return select_gdn_mma_path(device, a) != gdn_path::ar;
 }
 
 template <typename T>
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, cudaStream_t stream) {
-    if (!a.state_out) {
-        return false;
-    }
     const auto path = select_gdn_mma_path(device, a);
     if (path == gdn_path::ar) {
         return false;
@@ -524,6 +788,57 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
 #endif // GGML_USE_HIP
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+bool ggml_cuda_gdn_replay_mma_launch(
+        int device,
+        const float * pk, const float * pv, const float * pgb, const int32_t * n_rep,
+        const float * state_in, float * state_out,
+        int64_t H, int64_t H_k, int64_t n_seqs,
+        int64_t sk1, int64_t sk2, int64_t sk3,
+        int64_t sv1, int64_t sv2, int64_t sv3,
+        int64_t sg1, int64_t sg2, int64_t sg3,
+        int n_pend, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
+    if (H_k <= 0 || H <= 0 || H > 128 || (H % H_k) != 0 || n_seqs <= 0 || n_seqs > INT_MAX / (H * 4) || n_pend < 16) {
+        return false;
+    }
+    const auto & info = ggml_cuda_info().devices[device];
+    if (!ampere_mma_available(info.cc) ||
+        (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE &&
+         info.cc != GGML_CUDA_CC_BLACKWELL && info.cc != GGML_CUDA_CC_GB10)) {
+        return false;
+    }
+    const gdn_replay_mma_args a = {
+        pk, pv, pgb, n_rep, state_in, state_out,
+        H, H_k, n_seqs, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, n_pend
+    };
+    if (H * n_seqs * 2 <= info.nsm) {
+        if (H * n_seqs * 4 <= info.nsm) {
+            if (!init_replay<16, 32, 1>(device)) {
+                return false;
+            }
+            gdn_replay_mma<16, 32, 1><<<H * n_seqs * 4, dim3(32, 8), sizeof(shared_replay<16, 32>), stream>>>(a);
+        } else {
+            if (!init_replay<16, 32, 2>(device)) {
+                return false;
+            }
+            gdn_replay_mma<16, 32, 2><<<H * n_seqs * 4, dim3(32, 8), sizeof(shared_replay<16, 32>), stream>>>(a);
+        }
+    } else {
+        if (!init_replay<16, 128, 1>(device)) {
+            return false;
+        }
+        gdn_replay_mma<16, 128, 1><<<H * n_seqs, dim3(32, 8), sizeof(shared_replay<16, 128>), stream>>>(a);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    GGML_UNUSED_VARS(device, pk, pv, pgb, n_rep, state_in, state_out, H, H_k, n_seqs,
+                     sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, n_pend, stream);
+    return false;
+#endif
 }
 
 template bool ggml_cuda_gdn_mma_supported<float>(int, const ggml_cuda_gdn_mma_args<float> &);
