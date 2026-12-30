@@ -245,7 +245,20 @@ int main() {
             HKV_CHECK(rd_hkl4.format_version == LLAMA_HOT_STATE_VERSION_V1);
             HKV_CHECK(rd_hkl4.deltanet_ssm == hs_v1.deltanet_ssm);
 
-            std::printf("[PASS] HKV-L4 SLHS v2 StateQuant (%zu -> %zu B, %.2fx) + SLHS/HKL4 v1 compat\n",
+            // Regression (jdziat/newt#128): save_hot_state_v1_compat MUST reject StateQuant payloads!
+            {
+                std::string v1_err;
+                llama_hkv_l4_hot_state bad_v1_mode = hs_damp;
+                bad_v1_mode.segment_id = store.create_segment(0);
+                HKV_CHECK(!store.save_hot_state_v1_compat(bad_v1_mode, true, v1_err));
+
+                llama_hkv_l4_hot_state bad_v1_blob = rd_damp;
+                bad_v1_blob.segment_id      = store.create_segment(0);
+                bad_v1_blob.statequant_mode = LLAMA_STATEQUANT_OFF; // even with OFF flag, SLSQ magic MUST be rejected!
+                HKV_CHECK(!store.save_hot_state_v1_compat(bad_v1_blob, false, v1_err));
+            }
+
+            std::printf("[PASS] HKV-L4 SLHS v2 StateQuant (%zu -> %zu B, %.2fx) + SLHS/HKL4 v1 compat (StateQuant rejected on v1)\n",
                         hs_damp.deltanet_ssm.size(), rd_damp.deltanet_ssm.size(),
                         (double) hs_damp.deltanet_ssm.size() / (double) rd_damp.deltanet_ssm.size());
         }
@@ -299,9 +312,11 @@ int main() {
                 push_u64(b, 32u);              // anc_sz
                 push_u64(b, 0u);               // tai_sz
                 push_u32(b, 0u);               // n_boxes
+                push_u32(b, 0u);               // n_tombs
                 push_u32(b, llama_statequant_crc32(b.data(), b.size()));
                 write_crafted_hot_state(9992u, b.size(), b);
                 HKV_CHECK(!store.load_hot_state(9992u, bad_out, bad_err));
+                HKV_CHECK(bad_err.find("blob size") != std::string::npos);
             }
 
             // 7c. Valid-CRC32 SLHS v2 with n_boxes = 0xFFFFFFFF (OOM DoS attempt)
@@ -323,9 +338,11 @@ int main() {
                 push_u64(b, 0u); // anc_sz
                 push_u64(b, 0u); // tai_sz
                 push_u32(b, 0xFFFFFFFFu); // n_boxes
+                push_u32(b, 0u);          // n_tombs
                 push_u32(b, llama_statequant_crc32(b.data(), b.size()));
                 write_crafted_hot_state(9993u, b.size(), b);
                 HKV_CHECK(!store.load_hot_state(9993u, bad_out, bad_err));
+                HKV_CHECK(bad_err.find("DC-Box") != std::string::npos);
             }
 
             // 7d. Valid-CRC32 SLHS v2 with n_tombs = 0xFFFFFFFF (OOM DoS attempt)

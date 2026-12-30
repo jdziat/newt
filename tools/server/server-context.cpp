@@ -18,7 +18,10 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "llama-cacheblend.h"
 #include "llama-cls-v2.h"
+#include "llama-deepconf.h"
+#include "llama-kvzip.h"
 #include "fast-cache.h"
 #include "llama-judi-verify.h"
 #include "llama-suffix-tree.h"
@@ -481,6 +484,9 @@ struct server_slot {
     int32_t                                     tidar_n_verify = 0;
     llama_pos                                   tidar_pos0     = 0;
 
+    // Hybrid-CLS-v3: Single-stream DeepConf <think> confidence brake (reset per request)
+    llama_deepconf_think_brake deepconf_brake;
+
     // Inkling-2-Loop monotonic dynamic early-exit state (reset per request)
     bool         inkling_seen_think   = false;
     bool         inkling_exited_think = false;
@@ -753,6 +759,7 @@ struct server_slot {
         spec_skip_tokens  = 0;
         spec_skip_total   = 0;
         spec_escalate_active = false;
+        deepconf_brake.reset();
 
         task_prev = std::move(task);
         task.reset();
@@ -1686,6 +1693,18 @@ private:
 
     bool sleeping = false;
 
+    // Online DeepConf parallel decoding calibration state per parent group task ID
+    struct deepconf_group_state {
+        llama_deepconf_branch_coordinator coordinator;
+        float              eta                  = 0.0f;
+        int32_t            total_members        = 1;
+        int32_t            warmup_target        = 1;
+        int32_t            finished_members     = 0;
+        bool               calibrated           = false;
+        float              calibrated_threshold = 0.0f;
+    };
+    std::unordered_map<int, deepconf_group_state> deepconf_groups;
+
     // training mode — when true, inference slot processing is blocked
     std::atomic<bool> training_mode{false};
 
@@ -1712,6 +1731,8 @@ private:
             slot.spec_escalate.reset();
         }
         spec_escalate_div_logger.reset();
+        deepconf_groups.clear();
+        llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir()).set_gpu_compose_handler(nullptr);
 
         flush_prompt_cache();
 
@@ -3339,6 +3360,8 @@ private:
 
             // think-branch-penalty and reasoning-budget are CPU samplers
             use_backend_sampling &= !(sampling.think_branch_penalty > 0.0f || sampling.reasoning_budget >= 0);
+            use_backend_sampling &= !sampling.confidence_tracking;
+            use_backend_sampling &= !(task.params.deepconf_brake_threshold > 0.0f);
             const llama_judi_config judi_cfg_task = common_speculative_judi_resolve_config(
                     params_base.speculative.judi, sampling.temp);
             use_backend_sampling &= !(params_base.speculative.fly.enabled && slot.spec_fly);
@@ -3353,6 +3376,41 @@ private:
                 common_sampler_set_rollback_enabled(slot.smpl.get(), slot.spec != nullptr || task.params.has_prediction);
                 if (task.params.llg_jump_forward && common_llg_jump_forward_enabled()) {
                     common_sampler_set_jump_forward(slot.smpl.get(), true, task.params.llg_jump_forward_schema);
+                }
+            }
+
+            // Arm single-stream DeepConf <think> confidence brake when opted-in
+            if (task.params.deepconf_brake_threshold > 0.0f) {
+                llama_deepconf_brake_config bcfg;
+                bcfg.brake_threshold    = task.params.deepconf_brake_threshold;
+                bcfg.min_think_tokens   = task.params.deepconf_min_think_tokens;
+                bcfg.convergence_window = task.params.deepconf_convergence_window;
+                bcfg.max_think_budget   = task.params.sampling.reasoning_budget_tokens > 0
+                        ? task.params.sampling.reasoning_budget_tokens
+                        : (task.params.n_predict > 0 ? task.params.n_predict : 1024);
+                slot.deepconf_brake.configure(bcfg);
+                const auto & gp = task.params.sampling.generation_prompt;
+                const size_t open_p  = gp.rfind("<think>");
+                const size_t close_p = gp.rfind("</think>");
+                if (open_p != std::string::npos && (close_p == std::string::npos || open_p > close_p)) {
+                    slot.deepconf_brake.set_in_think(true);
+                }
+            } else {
+                slot.deepconf_brake.reset();
+            }
+
+            if (slot.smpl && task.params.n_cmpl > 1 && task.params.sampling.deepconf_eta > 0.0f) {
+                const int group_id = task.is_child() ? task.id_parent : task.id;
+                auto & grp = deepconf_groups[group_id];
+                if (grp.eta <= 0.0f) {
+                    grp.eta           = llama_deepconf_normalize_eta_pct(task.params.sampling.deepconf_eta);
+                    grp.total_members = task.params.n_cmpl;
+                    grp.warmup_target = std::max<int32_t>(1, task.params.n_cmpl / 4);
+                    grp.coordinator.configure(grp.total_members, grp.eta, grp.warmup_target, 16);
+                }
+                grp.coordinator.register_branch(task.id);
+                if (grp.calibrated && task.params.sampling.deepconf_min_conf <= 0.0f) {
+                    common_sampler_set_confidence_threshold(slot.smpl.get(), grp.calibrated_threshold);
                 }
             }
 
@@ -3536,6 +3594,60 @@ private:
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped by limit, n_gen = %d, n_predict = %d\n", (int) slot.stats.n_gen, slot.task->params.n_predict);
+        }
+
+        if (slot.has_next_token && slot.smpl) {
+            const llama_confidence_stats conf_st = common_sampler_get_confidence_stats(slot.smpl.get());
+
+            // Mode 1: Single-stream DeepConf <think> confidence brake (convergence & loop detection)
+            if (slot.deepconf_brake.is_enabled()) {
+                const auto bst = slot.deepconf_brake.observe(
+                        result.tok, token_str, conf_st.last_token_conf, conf_st.group_conf, conf_st.active);
+                if (bst.inject_close_think) {
+                    common_sampler_reasoning_budget_force(slot.smpl.get());
+                    SLT_INF(slot, "DeepConf <think> brake triggered (%s) at think_tokens=%d -> forcing </think> (est_saved=%d)\n",
+                            bst.brake_reason.c_str(), bst.think_tokens, bst.tokens_saved);
+                }
+            }
+
+            // Mode 2: Parallel Best-of-N mid-flight branch pruning
+            bool coord_pruned = false;
+            if (conf_st.active && slot.task && slot.task->params.n_cmpl > 1 &&
+                slot.task->params.sampling.deepconf_eta > 0.0f) {
+                const int group_id = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
+                auto git = deepconf_groups.find(group_id);
+                if (git != deepconf_groups.end()) {
+                    auto & grp = git->second;
+                    coord_pruned = grp.coordinator.update_branch(
+                            slot.task->id, conf_st.n_tokens, conf_st.group_conf, conf_st.min_group_conf);
+
+                    if (!grp.calibrated && slot.task->params.sampling.deepconf_min_conf <= 0.0f) {
+                        const int32_t min_warm_toks = std::max<int32_t>(32, std::min<int32_t>(128, slot.task->params.sampling.deepconf_window));
+                        std::vector<int> newly_pruned;
+                        if (grp.coordinator.try_calibrate_online(min_warm_toks, newly_pruned, &llama_deepconf_calibrate_threshold)) {
+                            grp.calibrated           = true;
+                            grp.calibrated_threshold = grp.coordinator.calibrated_threshold();
+                            for (auto & other : slots) {
+                                if (!other.is_processing() || !other.task || !other.smpl) continue;
+                                const int other_gid = other.task->is_child() ? other.task->id_parent : other.task->id;
+                                if (other_gid == group_id) {
+                                    common_sampler_set_confidence_threshold(other.smpl.get(), grp.calibrated_threshold);
+                                }
+                            }
+                            if (std::find(newly_pruned.begin(), newly_pruned.end(), slot.task->id) != newly_pruned.end()) {
+                                coord_pruned = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (conf_st.active && (conf_st.should_prune || coord_pruned)) {
+                slot.stop           = STOP_TYPE_PRUNED;
+                slot.has_next_token = false;
+                SLT_INF(slot, "pruned by DeepConf (group_conf=%.4f, min_group_conf=%.4f, threshold=%.4f, n_tokens=%d)\n",
+                        conf_st.group_conf, conf_st.min_group_conf, conf_st.prune_threshold, conf_st.n_tokens);
+            }
         }
 
         const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
@@ -3777,6 +3889,57 @@ private:
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+
+        if (slot.smpl) {
+            res->confidence = common_sampler_get_confidence_stats(slot.smpl.get());
+        }
+        if (slot.deepconf_brake.is_enabled()) {
+            const auto bst = slot.deepconf_brake.status();
+            res->deepconf_brake_enabled   = bst.enabled;
+            res->deepconf_brake_triggered = bst.brake_triggered;
+            res->deepconf_brake_reason    = bst.brake_reason;
+            res->deepconf_think_tokens    = bst.think_tokens;
+            res->deepconf_tokens_saved    = bst.tokens_saved;
+        }
+        if (res->confidence.active && slot.task->params.n_cmpl > 1 && slot.task->params.sampling.deepconf_eta > 0.0f) {
+            const int group_id = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
+            auto & grp = deepconf_groups[group_id];
+            if (grp.eta <= 0.0f) {
+                grp.eta           = llama_deepconf_normalize_eta_pct(slot.task->params.sampling.deepconf_eta);
+                grp.total_members = slot.task->params.n_cmpl;
+                grp.warmup_target = std::max<int32_t>(1, slot.task->params.n_cmpl / 4);
+                grp.coordinator.configure(grp.total_members, grp.eta, grp.warmup_target, 16);
+            }
+            ++grp.finished_members;
+            std::vector<int> newly_pruned;
+            const bool just_calibrated = grp.coordinator.finish_branch(
+                    slot.task->id,
+                    res->confidence.n_tokens,
+                    res->confidence.min_group_conf,
+                    res->stop == STOP_TYPE_PRUNED,
+                    newly_pruned,
+                    &llama_deepconf_calibrate_threshold);
+            if (just_calibrated && slot.task->params.sampling.deepconf_min_conf <= 0.0f) {
+                grp.calibrated           = true;
+                grp.calibrated_threshold = grp.coordinator.calibrated_threshold();
+                for (auto & other : slots) {
+                    if (!other.is_processing() || !other.task || !other.smpl) {
+                        continue;
+                    }
+                    const int other_gid = other.task->is_child() ? other.task->id_parent : other.task->id;
+                    if (other_gid == group_id) {
+                        common_sampler_set_confidence_threshold(other.smpl.get(), grp.calibrated_threshold);
+                    }
+                }
+            }
+            const auto gsum = grp.coordinator.summary();
+            res->deepconf_branches_total  = gsum.total_branches;
+            res->deepconf_branches_pruned = gsum.pruned_branches;
+            res->deepconf_tokens_saved   += gsum.tokens_saved_est;
+            if (grp.finished_members >= grp.total_members) {
+                deepconf_groups.erase(group_id);
+            }
+        }
 
         res->verbose           = slot.task->params.verbose;
         res->stream            = slot.task->params.stream;
@@ -4585,6 +4748,7 @@ private:
             case SERVER_TASK_TYPE_CLS_PREFILL:
             case SERVER_TASK_TYPE_CLS_UPDATE_DIFF:
             case SERVER_TASK_TYPE_CLS_EVICT:
+            case SERVER_TASK_TYPE_CLS_COMPOSE:
                 {
                     auto make_cls_json = [](const llama_cls_context_info & info,
                                             const llama_cls_context_manager & mgr) -> json {
@@ -4603,7 +4767,7 @@ private:
                         }
                         const auto hst = mgr.store_stats();
                         const auto lst = mgr.lookahead_stats();
-                        return json {
+                        json j = json {
                             {"object",            "cls_context"},
                             {"context_id",        info.context_id},
                             {"parent_context_id", info.parent_context_id.empty() ? json(nullptr) : json(info.parent_context_id)},
@@ -4624,10 +4788,18 @@ private:
                             {"hot_state_bytes",   info.hot_state_bytes},
                             {"gpu_prefill_ms",    info.gpu_prefill_ms},
                             {"tombstone_list",    info.tombstone_list},
+                            {"kvzip_applied",     info.kvzip_applied},
+                            {"kvzip_kept_pools",  info.kvzip_kept_pools},
+                            {"kvzip_pruned_pools",info.kvzip_pruned_pools},
+                            {"kvzip_ratio",       info.kvzip_ratio},
+                            {"kvzip_recon_cosine",info.kvzip_recon_cosine},
                             {"files",             files},
                             {"hkv_l4", {
                                 {"l4_online",           hst.l4_online},
                                 {"o_direct_active",     hst.o_direct_active},
+                                {"io_uring_active",     hst.io_uring_active},
+                                {"io_uring_batches",    hst.io_uring_batches},
+                                {"io_uring_ops",        hst.io_uring_ops},
                                 {"l2_active_vram_bytes",hst.l2_active_vram_bytes},
                                 {"l4_disk_bytes",       hst.l4_disk_bytes},
                                 {"dc_box_count",        hst.dc_box_count},
@@ -4643,6 +4815,17 @@ private:
                                 {"pages_prefetched",    lst.pages_prefetched},
                             }},
                         };
+                        if (info.is_composed) {
+                            j["chunks_stitched"]              = info.compose_telemetry.chunks_stitched;
+                            j["recompute_ratio"]              = info.compose_telemetry.recompute_ratio;
+                            j["recompute_tokens"]             = info.compose_telemetry.recompute_tokens;
+                            j["deltanet_prefix_reuse_tokens"] = info.compose_telemetry.deltanet_prefix_reuse_tokens;
+                            j["deltanet_tail_tokens"]         = info.compose_telemetry.deltanet_tail_tokens;
+                            j["deltanet_chunkwise_refresh"]   = info.compose_telemetry.deltanet_chunkwise_refresh;
+                            j["epic_sinks_suppressed"]        = info.compose_telemetry.epic_sinks_suppressed;
+                            j["estimated_ttft_speedup"]       = info.compose_telemetry.estimated_ttft_speedup;
+                        }
+                        return j;
                     };
 
                     auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
@@ -4785,6 +4968,199 @@ private:
                     };
 
                     const int64_t t0_us = ggml_time_us();
+
+                    if (task.type == SERVER_TASK_TYPE_CLS_COMPOSE) {
+                        const auto & cids = task.cls_action.file_context_ids;
+                        if (cids.empty() || cids.size() > 256u) {
+                            send_error(task, "'file_context_ids' must contain 1..256 context IDs", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        const bool is_hybrid = task.cls_action.is_hybrid_deltanet || llama_model_is_hybrid(model_tgt);
+                        std::vector<llama_cacheblend_chunk_input> cb_inputs;
+                        std::vector<llama_cls_file_span> composed_spans;
+                        cb_inputs.reserve(cids.size());
+                        uint32_t cur_pool = 0;
+
+                        bool all_found = true;
+                        for (const auto & cid : cids) {
+                            llama_cls_context_info cinfo;
+                            std::vector<int32_t> ctoks;
+                            if (!mgr.get_context(cid, cinfo)) {
+                                send_error(task, "context not found for compose: " + cid, ERROR_TYPE_NOT_FOUND);
+                                all_found = false;
+                                break;
+                            }
+                            mgr.get_context_tokens(cid, ctoks);
+                            llama_cacheblend_chunk_input ci;
+                            ci.context_id = cid;
+                            ci.label      = cinfo.files.empty() ? cid : cinfo.files.front().path;
+                            ci.segment_id = cinfo.segment_id;
+                            ci.old_start_pos = cinfo.files.empty() ? 0u : cinfo.files.front().token_start;
+                            ci.tokens     = ctoks;
+                            ci.n_tokens   = !ctoks.empty() ? static_cast<uint32_t>(ctoks.size()) : std::max<uint32_t>(1u, cinfo.total_tokens_est);
+                            cb_inputs.push_back(std::move(ci));
+
+                            for (const auto & sp : cinfo.files) {
+                                if (sp.tombstoned) continue;
+                                llama_cls_file_span nsp = sp;
+                                nsp.pool_start  = cur_pool;
+                                nsp.token_start = cur_pool * eff_kpool;
+                                cur_pool += std::max<uint32_t>(1u, nsp.pool_count);
+                                composed_spans.push_back(std::move(nsp));
+                            }
+                        }
+                        if (!all_found) {
+                            break;
+                        }
+
+                        llama_cacheblend_config cb_cfg;
+                        cb_cfg.blend_ratio        = task.cls_action.blend_ratio;
+                        cb_cfg.is_hybrid_deltanet = is_hybrid;
+                        cb_cfg.kpool_size         = eff_kpool;
+
+                        llama_cacheblend_compose_result cb_res;
+                        std::string cb_err;
+                        if (!llama_cacheblend_compose(cb_inputs, cb_cfg, cb_res, cb_err)) {
+                            send_error(task, cb_err, ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+
+                        // Execute GPU decode with genuine chunk-0 prefix reuse from L4 hot_state.bin
+                        // and 100% honest actual vs planned telemetry!
+                        llama_cls_context_info composed_info;
+                        std::string comp_err;
+                        bool has_gpu_tokens = !cb_res.composed_tokens.empty() &&
+                                std::any_of(cb_res.composed_tokens.begin(), cb_res.composed_tokens.end(), [](int32_t t) { return t != 0; });
+
+                        uint32_t actual_reused_tokens     = 0;
+                        uint32_t actual_recomputed_tokens = static_cast<uint32_t>(cb_res.composed_tokens.size());
+                        float    actual_recompute_ratio   = 1.0f;
+                        double   actual_ttft_speedup      = 1.0;
+
+                        if (has_gpu_tokens && (int32_t) cb_res.composed_tokens.size() < slot->n_ctx) {
+                            const uint32_t total_tok = static_cast<uint32_t>(cb_res.composed_tokens.size());
+                            bool reused_chunk0 = false;
+
+                            // Attempt genuine chunk-0 prefix reuse if chunk 0 is an exact prefix match
+                            // and has a valid saved L4 hot_state.bin (or is already resident on `slot`)!
+                            if (!cb_res.plan.chunks.empty() && cb_res.plan.chunks[0].exact_prefix_match) {
+                                llama_cls_context_info c0_info;
+                                std::vector<int32_t> c0_tokens;
+                                if (mgr.get_context(cids[0], c0_info) &&
+                                    mgr.get_context_tokens(cids[0], c0_tokens) &&
+                                    !c0_tokens.empty() &&
+                                    c0_tokens.size() <= cb_res.composed_tokens.size() &&
+                                    std::equal(c0_tokens.begin(), c0_tokens.end(), cb_res.composed_tokens.begin())) {
+
+                                    const bool already_hot = (slot->cls_context_id == cids[0] &&
+                                            slot->prompt.tokens.size() == c0_tokens.size() &&
+                                            slot->prompt.tokens.get_common_prefix(
+                                                server_tokens(llama_tokens(c0_tokens.begin(), c0_tokens.end()), false)) == c0_tokens.size());
+                                    if (already_hot) {
+                                        reused_chunk0 = true;
+                                    } else {
+                                        llama_hkv_l4_hot_state hs0;
+                                        std::string lerr;
+                                        if (mgr.load_gpu_hot_state(c0_info.segment_id, hs0, lerr) && !hs0.deltanet_ssm.empty()) {
+                                            slot->prompt_clear();
+                                            llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot->id);
+                                            const size_t n_set = llama_state_seq_set_data_ext(
+                                                    ctx_tgt, hs0.deltanet_ssm.data(), hs0.deltanet_ssm.size(),
+                                                    slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                            if (n_set == hs0.deltanet_ssm.size()) {
+                                                reused_chunk0 = true;
+                                            }
+                                        }
+                                    }
+
+                                    if (reused_chunk0) {
+                                        actual_reused_tokens = static_cast<uint32_t>(c0_tokens.size());
+                                    }
+                                }
+                            }
+
+                            if (!reused_chunk0) {
+                                slot->prompt_clear();
+                                llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot->id);
+                            }
+
+                            std::vector<int32_t> suffix_tokens(
+                                    cb_res.composed_tokens.begin() + static_cast<std::ptrdiff_t>(actual_reused_tokens),
+                                    cb_res.composed_tokens.end());
+                            actual_recomputed_tokens = static_cast<uint32_t>(suffix_tokens.size());
+                            actual_recompute_ratio   = total_tok > 0
+                                    ? static_cast<float>(actual_recomputed_tokens) / static_cast<float>(total_tok)
+                                    : 1.0f;
+                            actual_ttft_speedup      = (actual_recomputed_tokens == 0)
+                                    ? 20.0
+                                    : (actual_reused_tokens > 0
+                                            ? std::min(20.0, static_cast<double>(total_tok) / static_cast<double>(actual_recomputed_tokens))
+                                            : 1.0);
+
+                            std::string derr;
+                            if (!suffix_tokens.empty() &&
+                                !decode_tokens_on_slot(*slot, suffix_tokens, static_cast<int32_t>(actual_reused_tokens), derr)) {
+                                slot->prompt_clear();
+                                send_error(task, derr, ERROR_TYPE_SERVER);
+                                break;
+                            }
+                            const size_t st_sz = llama_state_seq_get_size_ext(ctx_tgt, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                            std::vector<uint8_t> gpu_state(st_sz);
+                            const size_t n_got = llama_state_seq_get_data_ext(ctx_tgt, gpu_state.data(), st_sz, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                            if (n_got != st_sz) {
+                                slot->prompt_clear();
+                                send_error(task, "failed to capture GPU sequence state after CacheBlend compose", ERROR_TYPE_SERVER);
+                                break;
+                            }
+
+                            // Populate honest actual execution metrics in compose_telemetry
+                            llama_cls_compose_telemetry ct;
+                            ct.chunks_stitched              = cb_res.plan.chunks_stitched;
+                            ct.recompute_tokens             = actual_recomputed_tokens;
+                            ct.recompute_ratio              = actual_recompute_ratio;
+                            ct.deltanet_prefix_reuse_tokens = actual_reused_tokens;
+                            ct.deltanet_tail_tokens         = is_hybrid ? actual_recomputed_tokens : 0u;
+                            ct.deltanet_chunkwise_refresh   = is_hybrid && (actual_recomputed_tokens > 0);
+                            ct.epic_sinks_suppressed        = cb_res.plan.epic_sinks_suppressed;
+                            ct.estimated_ttft_speedup       = actual_ttft_speedup;
+
+                            const double elapsed_ms = (ggml_time_us() - t0_us) / 1000.0;
+                            if (!mgr.register_gpu_composed_context(
+                                    composed_spans, cb_res.composed_tokens, gpu_state,
+                                    eff_kpool, native_kpool, elapsed_ms, ct, composed_info, comp_err)) {
+                                slot->prompt_clear();
+                                send_error(task, comp_err, ERROR_TYPE_SERVER);
+                                break;
+                            }
+                            slot->prompt.tokens  = server_tokens(llama_tokens(cb_res.composed_tokens.begin(), cb_res.composed_tokens.end()), false);
+                            slot->cls_context_id = composed_info.context_id;
+                            mgr.trigger_lookahead_prefetch(composed_info.segment_id);
+                        } else {
+                            if (!mgr.compose_contexts(cids, task.cls_action.blend_ratio, is_hybrid, composed_info, comp_err)) {
+                                send_error(task, comp_err, ERROR_TYPE_INVALID_REQUEST);
+                                break;
+                            }
+                            actual_recomputed_tokens = composed_info.compose_telemetry.recompute_tokens;
+                            actual_reused_tokens     = composed_info.total_tokens > actual_recomputed_tokens
+                                    ? (composed_info.total_tokens - actual_recomputed_tokens) : 0u;
+                            actual_recompute_ratio   = composed_info.compose_telemetry.recompute_ratio;
+                            actual_ttft_speedup      = composed_info.compose_telemetry.estimated_ttft_speedup;
+                        }
+
+                        json payload = make_cls_json(composed_info, mgr);
+                        payload["actual_recomputed_tokens"] = actual_recomputed_tokens;
+                        payload["actual_reused_tokens"]     = actual_reused_tokens;
+                        payload["actual_recompute_ratio"]   = actual_recompute_ratio;
+                        payload["actual_ttft_speedup"]      = actual_ttft_speedup;
+                        payload["planned_blend_ratio"]      = cb_res.plan.recompute_ratio;
+                        payload["planned_ttft_speedup"]     = cb_res.plan.estimated_ttft_speedup;
+
+                        auto res = std::make_unique<server_task_result_slot_kv_op>();
+                        res->id      = task.id;
+                        res->payload = std::move(payload);
+                        queue_results.send(std::move(res));
+                        break;
+                    }
 
                     if (task.type == SERVER_TASK_TYPE_CLS_PREFILL) {
                         if (task.cls_action.files.empty()) {
@@ -9036,6 +9412,36 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     meta->logit_bias_eog,
                     data);
 
+            // Hybrid-CLS-v3: Dual-Mode DeepConf reasoning compression params
+            {
+                const float env_brake = llama_deepconf_brake_threshold_from_env();
+                task.params.deepconf_brake_threshold    = json_value(data, "deepconf_brake_threshold", env_brake);
+                task.params.deepconf_min_think_tokens   = std::max<int32_t>(1, json_value(data, "deepconf_min_think_tokens", 128));
+                task.params.deepconf_convergence_window = std::clamp<int32_t>(json_value(data, "deepconf_convergence_window", 32), 4, 2048);
+                task.params.deepconf_branches           = std::max<int32_t>(0, json_value(data, "deepconf_branches", 0));
+
+                if (task.params.deepconf_branches > 1) {
+                    task.params.n_cmpl = std::max(task.params.n_cmpl, task.params.deepconf_branches);
+                }
+                if (task.params.sampling.deepconf_eta > 0.0f) {
+                    task.params.sampling.deepconf_eta        = llama_deepconf_normalize_eta_pct(task.params.sampling.deepconf_eta);
+                    task.params.sampling.confidence_tracking = true;
+                }
+                if (task.params.deepconf_brake_threshold > 0.0f) {
+                    task.params.sampling.confidence_tracking = true;
+                    task.params.sampling.reasoning_control   = true;
+                    if (task.params.sampling.reasoning_budget_start.empty() || task.params.sampling.reasoning_budget_end.empty()) {
+                        auto start_toks = common_tokenize(ctx_server.vocab, "<think>",  false, true);
+                        auto end_toks   = common_tokenize(ctx_server.vocab, "</think>", false, true);
+                        if (!start_toks.empty() && !end_toks.empty()) {
+                            task.params.sampling.reasoning_budget_start  = start_toks;
+                            task.params.sampling.reasoning_budget_end    = { end_toks };
+                            task.params.sampling.reasoning_budget_forced = end_toks;
+                        }
+                    }
+                }
+            }
+
             if (!cls_ctx_id.empty()) {
                 task.params.cls_context_id       = cls_ctx_id;
                 task.params.cls_segment_id       = cls_info.segment_id;
@@ -10884,7 +11290,7 @@ void server_routes::init_routes() {
         }
         const auto hst = mgr.store_stats();
         const auto lst = mgr.lookahead_stats();
-        res->ok(json {
+        json ctx_j = json {
             {"object",            "cls_context"},
             {"context_id",        info.context_id},
             {"parent_context_id", info.parent_context_id.empty() ? json(nullptr) : json(info.parent_context_id)},
@@ -10905,10 +11311,18 @@ void server_routes::init_routes() {
             {"hot_state_bytes",   info.hot_state_bytes},
             {"gpu_prefill_ms",    info.gpu_prefill_ms},
             {"tombstone_list",    info.tombstone_list},
+            {"kvzip_applied",     info.kvzip_applied},
+            {"kvzip_kept_pools",  info.kvzip_kept_pools},
+            {"kvzip_pruned_pools",info.kvzip_pruned_pools},
+            {"kvzip_ratio",       info.kvzip_ratio},
+            {"kvzip_recon_cosine",info.kvzip_recon_cosine},
             {"files",             files},
             {"hkv_l4", {
                 {"l4_online",            hst.l4_online},
                 {"o_direct_active",      hst.o_direct_active},
+                {"io_uring_active",      hst.io_uring_active},
+                {"io_uring_batches",     hst.io_uring_batches},
+                {"io_uring_ops",         hst.io_uring_ops},
                 {"l2_active_vram_bytes", hst.l2_active_vram_bytes},
                 {"l4_disk_bytes",        hst.l4_disk_bytes},
                 {"dc_box_count",         hst.dc_box_count},
@@ -10923,9 +11337,54 @@ void server_routes::init_routes() {
                 {"prefetches_enqueued", lst.prefetches_enqueued},
                 {"pages_prefetched",    lst.pages_prefetched},
             }},
-        });
+        };
+        if (info.is_composed) {
+            ctx_j["chunks_stitched"]              = info.compose_telemetry.chunks_stitched;
+            ctx_j["recompute_ratio"]              = info.compose_telemetry.recompute_ratio;
+            ctx_j["recompute_tokens"]             = info.compose_telemetry.recompute_tokens;
+            ctx_j["deltanet_prefix_reuse_tokens"] = info.compose_telemetry.deltanet_prefix_reuse_tokens;
+            ctx_j["deltanet_tail_tokens"]         = info.compose_telemetry.deltanet_tail_tokens;
+            ctx_j["deltanet_chunkwise_refresh"]   = info.compose_telemetry.deltanet_chunkwise_refresh;
+            ctx_j["epic_sinks_suppressed"]        = info.compose_telemetry.epic_sinks_suppressed;
+            ctx_j["estimated_ttft_speedup"]       = info.compose_telemetry.estimated_ttft_speedup;
+        }
+        res->ok(ctx_j);
         return res;
     };
+
+    // Wire GPU-backed CacheBlend + EPIC /v1/contexts/compose handler into CLS manager
+    {
+        auto & cls_mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+        cls_mgr.set_gpu_compose_handler(
+                [this](const std::vector<std::string> & file_context_ids,
+                       float blend_ratio,
+                       bool is_hybrid_deltanet,
+                       llama_cls_context_info & out_info,
+                       std::string & err) -> bool {
+                    if (!ctx_server.vocab || !ctx_server.has_cap_chat()) {
+                        auto & m = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+                        return m.compose_contexts(file_context_ids, blend_ratio, is_hybrid_deltanet, out_info, err);
+                    }
+                    server_response_reader rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+                    {
+                        server_task task(SERVER_TASK_TYPE_CLS_COMPOSE);
+                        task.id                            = rd.get_new_id();
+                        task.cls_action.file_context_ids   = file_context_ids;
+                        task.cls_action.blend_ratio        = blend_ratio;
+                        task.cls_action.is_hybrid_deltanet = is_hybrid_deltanet;
+                        rd.post_task(std::move(task));
+                    }
+                    auto result = rd.next([]() { return false; });
+                    if (!result || result->is_error()) {
+                        err = result ? result->to_json().dump() : "compose task cancelled";
+                        return false;
+                    }
+                    const json payload = result->to_json();
+                    const std::string cid = payload.value("context_id", std::string());
+                    auto & m = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+                    return !cid.empty() && m.get_context(cid, out_info);
+                });
+    }
 
     this->get_cls_stats = [this](const server_http_req &) {
         auto res = create_response();
@@ -10939,6 +11398,9 @@ void server_routes::init_routes() {
             {"hkv_l4", {
                 {"l4_online",            hst.l4_online},
                 {"o_direct_active",      hst.o_direct_active},
+                {"io_uring_active",      hst.io_uring_active},
+                {"io_uring_batches",     hst.io_uring_batches},
+                {"io_uring_ops",         hst.io_uring_ops},
                 {"l2_active_vram_bytes", hst.l2_active_vram_bytes},
                 {"l3_resident_bytes",    hst.l3_resident_bytes},
                 {"l4_disk_bytes",        hst.l4_disk_bytes},

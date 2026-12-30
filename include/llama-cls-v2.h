@@ -1,11 +1,14 @@
 #pragma once
 
+#include "llama-cacheblend.h"
 #include "llama-hkv-l4.h"
+#include "llama-kvzip.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -169,6 +172,17 @@ struct llama_cls_file_span {
     std::vector<int32_t> tokens; // exact kpool-aligned tokens when GPU-prefilled
 };
 
+struct llama_cls_compose_telemetry {
+    uint32_t chunks_stitched              = 0;
+    uint32_t recompute_tokens             = 0;
+    float    recompute_ratio              = 0.0f;
+    uint32_t deltanet_prefix_reuse_tokens = 0;
+    uint32_t deltanet_tail_tokens         = 0;
+    bool     deltanet_chunkwise_refresh   = false;
+    uint32_t epic_sinks_suppressed        = 0;
+    double   estimated_ttft_speedup       = 1.0;
+};
+
 struct llama_cls_context_info {
     std::string                          context_id;
     std::string                          parent_context_id;
@@ -190,6 +204,17 @@ struct llama_cls_context_info {
     std::string                          mode               = "metadata_only";
     std::vector<llama_cls_file_span> files;
     std::vector<uint32_t>                tombstone_list;
+
+    // Hybrid-CLS-v3: KVzip query-agnostic compression telemetry
+    bool                                 kvzip_applied      = false;
+    uint32_t                             kvzip_kept_pools   = 0;
+    uint32_t                             kvzip_pruned_pools = 0;
+    float                                kvzip_ratio        = 1.0f;
+    float                                kvzip_recon_cosine = 1.0f;
+
+    // Hybrid-CLS-v3: CacheBlend + EPIC LegoLink composition telemetry
+    bool                                 is_composed        = false;
+    llama_cls_compose_telemetry     compose_telemetry;
 };
 
 class llama_cls_context_manager {
@@ -245,6 +270,60 @@ public:
             llama_cls_context_info &                 out_info,
             std::string &                                 err);
 
+    // Hybrid-CLS-v3: CacheBlend + EPIC LegoLink position-independent multi-file composition.
+    // Produces a new immutable composed context with RoPE deltas, EPIC boundary sink suppression,
+    // selective recomputation plan, and optional Hybrid DeltaNet O(N) tail refresh plan.
+    bool compose_contexts(
+            const std::vector<std::string> & file_context_ids,
+            float                            blend_ratio,
+            bool                             is_hybrid_deltanet,
+            llama_cls_context_info &    out_info,
+            std::string &                    err);
+
+    // Register a real GPU-composed context created by server-context.cpp after selective/DeltaNet decode.
+    bool register_gpu_composed_context(
+            const std::vector<llama_cls_file_span> & spans,
+            const std::vector<int32_t> &                  all_tokens,
+            const std::vector<uint8_t> &                  gpu_state_bytes,
+            uint32_t                                      kpool_size,
+            bool                                          native_kpool,
+            double                                        gpu_compose_ms,
+            const llama_cls_compose_telemetry &      compose_telemetry,
+            llama_cls_context_info &                 out_info,
+            std::string &                                 err);
+
+    // Synchronized hook allowing llama-server's loaded GPU context to service /v1/contexts/compose.
+    using gpu_compose_handler_t = std::function<bool(
+            const std::vector<std::string> & file_context_ids,
+            float                            blend_ratio,
+            bool                             is_hybrid_deltanet,
+            llama_cls_context_info &    out_info,
+            std::string &                    err)>;
+    void set_gpu_compose_handler(gpu_compose_handler_t handler);
+    bool compose_contexts_auto(
+            const std::vector<std::string> & file_context_ids,
+            float                            blend_ratio,
+            bool                             is_hybrid_deltanet,
+            llama_cls_context_info &    out_info,
+            std::string &                    err);
+
+    // Hybrid-CLS-v3: KVzip auto-pruning configuration (defaults from env LLAMA_KVZIP_*)
+    void                    set_kvzip_config(const llama_kvzip_config & cfg);
+    llama_kvzip_config kvzip_config() const;
+
+    // Hybrid-CLS-v3: CRC32-checked binary context bundle export/import for P2P migration (hard cap <= 256 MiB).
+    static constexpr size_t kMaxContextBundleBytes = 256ULL << 20;
+    bool export_context_bundle(
+            const std::string &    context_id,
+            std::vector<uint8_t> & out_bundle,
+            std::string &          err) const;
+    bool import_context_bundle(
+            const uint8_t *               data,
+            size_t                        nbytes,
+            const std::string &           override_context_id,
+            llama_cls_context_info & out_info,
+            std::string &                 err);
+
     bool get_context(const std::string & context_id, llama_cls_context_info & out_info) const;
     bool get_context_tokens(const std::string & context_id, std::vector<int32_t> & out_tokens) const;
     bool load_gpu_hot_state(uint64_t segment_id, llama_hkv_l4_hot_state & out_state, std::string & err) const;
@@ -263,21 +342,27 @@ public:
 
 private:
     struct ctx_record {
-        llama_cls_context_info info;
-        uint32_t                    next_pool = 0;
-        std::vector<int32_t>        tokens; // exact full prompt token prefix matching GPU state
+        llama_cls_context_info          info;
+        uint32_t                             next_pool = 0;
+        std::vector<int32_t>                 tokens; // exact full prompt token prefix matching GPU state
+        std::vector<std::vector<float>>      pool_signatures; // per-pool key signatures for KVzip & CacheBlend
     };
 
     mutable std::mutex mtx_;
     std::unique_ptr<llama_hkv_l4_store> store_;
     llama_lookahead_prefetcher          lookahead_;
+    llama_kvzip_config                  kvzip_cfg_;
+    gpu_compose_handler_t                    gpu_compose_handler_;
     uint64_t next_ctx_num_ = 1;
     std::unordered_map<std::string, ctx_record> contexts_;
+
+    void apply_kvzip_locked(ctx_record & rec);
 
     void ingest_file_into_store_locked(
             uint64_t                  segment_id,
             const std::string &       path,
             const std::string &       content,
             uint32_t &                next_pool,
-            llama_cls_file_span & out_span);
+            llama_cls_file_span & out_span,
+            std::vector<std::vector<float>> * out_sigs = nullptr);
 };

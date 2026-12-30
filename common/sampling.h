@@ -181,6 +181,31 @@ std::vector<llama_token> common_sampler_compute_ff_tokens(struct common_sampler 
 bool                     common_sampler_rollback(struct common_sampler * gsmpl, size_t n_tokens);
 void                     common_sampler_restore_non_grammar(const struct common_sampler * src, struct common_sampler * dst);
 
+// DeepConf + Self-Certainty confidence tracker (arXiv:2508.15260, 2502.18581):
+// Zero-perturbation observer sampler placed at the front of the sampler chain.
+struct llama_confidence_stats {
+    bool    active          = false;
+    int32_t n_tokens        = 0;
+    float   last_token_conf = 0.0f;
+    float   group_conf      = 0.0f;
+    float   min_group_conf  = 0.0f;
+    float   mean_conf       = 0.0f;
+    float   self_certainty  = 0.0f;
+    float   prune_threshold = 0.0f;
+    bool    should_prune    = false;
+};
+
+llama_sampler * llama_sampler_init_confidence(
+        int32_t topk            = 20,
+        int32_t window          = 512,
+        float   prune_threshold = 0.0f);
+
+void                   llama_sampler_confidence_set_threshold(llama_sampler * smpl, float threshold);
+llama_confidence_stats llama_sampler_confidence_get_stats(const llama_sampler * smpl);
+llama_confidence_stats common_sampler_get_confidence_stats(const struct common_sampler * gsmpl);
+void                   common_sampler_set_confidence_threshold(struct common_sampler * gsmpl, float threshold);
+float                  llama_deepconf_calibrate_threshold(const std::vector<float> & warmup_min_confs, float eta_keep_pct);
+
 // Training-free <think> overthinking-marker logit penalty sampler (Lotfi et al., 2026).
 // Subtracts `penalty` from logits of reasoning-branch marker tokens only while inside <think>...</think>.
 llama_sampler * llama_sampler_init_think_branch_penalty(

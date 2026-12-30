@@ -68,6 +68,9 @@ set(LLAMA_CORE_SOURCES
     llama-kv-compress.cpp
     llama-hkv-l4.cpp
     llama-statequant.cpp
+    llama-cacheblend.cpp
+    llama-kvzip.cpp
+    llama-deepconf.cpp
     llama-cls-v2.cpp
     llama-duo-shadowkv.cpp
     llama-nvfp4-scalesearch.cpp

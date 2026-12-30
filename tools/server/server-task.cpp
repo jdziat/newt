@@ -344,7 +344,42 @@ static inline std::string stop_type_to_str(stop_type type) {
         case STOP_TYPE_LIMIT_CONTEXT:
         case STOP_TYPE_LIMIT_INDENTATION:
         case STOP_TYPE_LIMIT_TIME:        return "limit";
+        case STOP_TYPE_PRUNED:            return "pruned";
         default:                          return "none";
+    }
+}
+
+static inline json confidence_stats_to_json(const llama_confidence_stats & c) {
+    return json {
+        {"n_tokens",        c.n_tokens},
+        {"last_token_conf", c.last_token_conf},
+        {"group_conf",      c.group_conf},
+        {"min_group_conf",  c.min_group_conf},
+        {"mean_conf",       c.mean_conf},
+        {"self_certainty",  c.self_certainty},
+        {"prune_threshold", c.prune_threshold},
+        {"pruned",          c.should_prune},
+    };
+}
+
+static inline void attach_deepconf_telemetry(json & target, const server_task_result_cmpl_final & r) {
+    if (r.confidence.active) {
+        json cj = confidence_stats_to_json(r.confidence);
+        if (r.deepconf_brake_enabled || r.deepconf_tokens_saved > 0 || r.deepconf_branches_total > 1) {
+            cj["deepconf_brake_enabled"]   = r.deepconf_brake_enabled;
+            cj["deepconf_brake_triggered"] = r.deepconf_brake_triggered;
+            cj["deepconf_brake_reason"]    = r.deepconf_brake_reason;
+            cj["deepconf_think_tokens"]    = r.deepconf_think_tokens;
+            cj["deepconf_tokens_saved"]    = r.deepconf_tokens_saved;
+            if (r.deepconf_branches_total > 1) {
+                cj["deepconf_branches_total"]  = r.deepconf_branches_total;
+                cj["deepconf_branches_pruned"] = r.deepconf_branches_pruned;
+            }
+        }
+        target["confidence"] = std::move(cj);
+    }
+    if (r.deepconf_brake_enabled || r.deepconf_tokens_saved > 0) {
+        target["deepconf_tokens_saved"] = r.deepconf_tokens_saved;
     }
 }
 
@@ -450,6 +485,7 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
+    attach_deepconf_telemetry(res, *this);
     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
 }
 
@@ -505,6 +541,7 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
+    attach_deepconf_telemetry(res, *this);
 
     return res;
 }
@@ -554,6 +591,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
+    attach_deepconf_telemetry(res, *this);
 
     return res;
 }
@@ -615,6 +653,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     if (stats.is_set()) {
         deltas.back()["timings"] = stats.to_json();
     }
+    if (!deltas.empty()) {
+        attach_deepconf_telemetry(deltas.back(), *this);
+    }
 
     // extra fields for debugging purposes
     if (verbose && !deltas.empty()) {
@@ -638,6 +679,7 @@ static const char * responses_incomplete_reason(stop_type stop) {
         case STOP_TYPE_LIMIT_CONTEXT:     return "context_limit";
         case STOP_TYPE_LIMIT_INDENTATION: return "indentation_limit";
         case STOP_TYPE_LIMIT_TIME:        return "time_limit";
+        case STOP_TYPE_PRUNED:            return "pruned";
         case STOP_TYPE_NONE:
         case STOP_TYPE_EOS:
         case STOP_TYPE_WORD:              return nullptr;
@@ -969,6 +1011,7 @@ json server_task_result_cmpl_final::to_json_anthropic() {
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
+    attach_deepconf_telemetry(res, *this);
 
     return res;
 }

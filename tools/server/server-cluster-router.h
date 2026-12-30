@@ -17,6 +17,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Per-node participation state in the symmetric peer mesh.
@@ -97,6 +98,12 @@ struct cluster_peer_info {
     bool               has_video_cap = false;
     std::string        loaded_image_model;
     std::string        loaded_video_model;
+
+    // XDNA2 / NPU telemetry from /v1/fleet/describe
+    bool               npu_online = false;
+    double             npu_tops = 0.0;
+    std::string        npu_active_workload;
+    double             npu_utilization_pct = 0.0;
 };
 
 struct cluster_context_location {
@@ -232,6 +239,7 @@ private:
     mutable std::mutex                                     mesh_mtx_;
     std::map<std::string, cluster_peer_info>               peers_; // node_id -> info
     std::unordered_map<std::string, cluster_context_location> contexts_; // context_id -> loc
+    std::unordered_set<std::string>                           migrating_contexts_; // in-flight P2P migrations
     std::deque<cluster_routing_record>                     routing_history_;
     uint64_t                                               routing_seq_ = 0;
     static constexpr size_t                                MAX_ROUTING_HISTORY = 200;
@@ -277,7 +285,17 @@ private:
     };
     http_result peer_http_get(const std::string & base_url, const std::string & path, int timeout_sec = 2) const;
     http_result peer_http_post(const std::string & base_url, const std::string & path, const std::string & body, int timeout_sec = 30) const;
+    http_result peer_http_post_bytes(const std::string & base_url, const std::string & path, const std::string & body, const std::string & content_type, int timeout_sec = 60) const;
     static http_result peer_http_post_with_token(const std::string & base_url, const std::string & path, const std::string & body, const std::string & token, int timeout_sec = 30);
+
+    // Helpers - P2P L4 context bundle migration
+    std::string pick_migration_target_locked(const std::string & exclude_node_id, const std::string & model) const;
+    bool        migrate_context_p2p(
+        const std::string & context_id,
+        const std::string & src_node_id,
+        const std::string & dst_node_id,
+        const std::string & model,
+        std::string &       err);
 
     // Helpers - routing, auto-load, proxying
     bool        can_node_load_safely_locked(const cluster_peer_info & peer, const std::string & model, uint64_t model_size_bytes, std::string & reject_reason) const;
@@ -320,6 +338,11 @@ private:
     server_http_res_ptr handle_get_models(const server_http_req & req);
     server_http_res_ptr handle_get_routing_history(const server_http_req & req);
     server_http_res_ptr handle_get_contexts_index(const server_http_req & req);
+    server_http_res_ptr handle_local_get_context_bundle(const server_http_req & req);
+    server_http_res_ptr handle_local_post_context_import(const server_http_req & req);
+    server_http_res_ptr handle_cluster_post_contexts_compose(const server_http_req & req);
+    server_http_res_ptr handle_cluster_get_context_bundle(const server_http_req & req);
+    server_http_res_ptr handle_cluster_post_context_import(const server_http_req & req);
     server_http_res_ptr handle_post_node_state(const server_http_req & req);
     server_http_res_ptr handle_post_node_register(const server_http_req & req);
     server_http_res_ptr handle_post_node_leave(const server_http_req & req);
