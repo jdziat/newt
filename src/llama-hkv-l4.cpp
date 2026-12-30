@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -245,7 +246,6 @@ struct llama_hkv_l4_store::io_uring_ctx {
         if (ring_fd < 0 || !cq_head || !cq_tail || !cq_ring_mask || !cqes) {
             return;
         }
-        const uint32_t cmask = *cq_ring_mask;
         auto reap_available = [&]() {
             uint32_t head = __atomic_load_n(cq_head, __ATOMIC_RELAXED);
             const uint32_t ctail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
@@ -496,7 +496,21 @@ void llama_hkv_l4_store::init_l4_backing_locked() {
     }
 
     auto try_init_io_uring = [&]() {
-        if (!cfg_.prefer_io_uring) {
+        bool use_io_uring = cfg_.prefer_io_uring;
+        if (const char * env = std::getenv("LLAMA_HKV_L4_IO_URING")) {
+            if (env[0] != '\0') {
+                std::string val;
+                for (const char * p = env; *p; ++p) {
+                    val.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+                }
+                if (val == "0" || val == "false" || val == "off" || val == "no") {
+                    use_io_uring = false;
+                } else if (val == "1" || val == "true" || val == "on" || val == "yes") {
+                    use_io_uring = true;
+                }
+            }
+        }
+        if (!use_io_uring) {
             io_uring_active_ = false;
             return;
         }
@@ -555,6 +569,51 @@ uint64_t llama_hkv_l4_store::parent_segment(uint64_t segment_id) const {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = seg_parents_.find(segment_id);
     return it == seg_parents_.end() ? 0 : it->second;
+}
+
+void llama_hkv_l4_store::release_segment(uint64_t segment_id) {
+    if (segment_id == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto it = l2_map_.begin(); it != l2_map_.end(); ) {
+        if (it->first.segment_id == segment_id) {
+            l2_pages_bytes_ -= it->second->bytes.size();
+            l2_lru_.erase(it->second);
+            it = l2_map_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = l3_map_.begin(); it != l3_map_.end(); ) {
+        if (it->first.segment_id == segment_id) {
+            l3_pages_bytes_ -= it->second->bytes.size();
+            l3_lru_.erase(it->second);
+            it = l3_map_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = l4_dir_map_.begin(); it != l4_dir_map_.end(); ) {
+        if (it->first.segment_id == segment_id) {
+            it = l4_dir_map_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = dc_boxes_.begin(); it != dc_boxes_.end(); ) {
+        if (it->first.segment_id == segment_id) {
+            it = dc_boxes_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    seg_tombstones_.erase(segment_id);
+    seg_parents_.erase(segment_id);
+    if (!cfg_.l4_dir.empty()) {
+        std::error_code ec;
+        fs::remove(fs::path(cfg_.l4_dir) / ("hot_state_" + std::to_string(segment_id) + ".bin"), ec);
+    }
 }
 
 void llama_hkv_l4_store::tombstone_pool(uint64_t segment_id, uint32_t pool_idx) {
@@ -1450,11 +1509,6 @@ bool llama_hkv_l4_store::save_hot_state_v1_compat(
 
     std::vector<uint8_t> blob;
     blob.reserve(64 * 1024 + state.deltanet_ssm.size() + state.anchor_kv.size() + state.tail_kv.size());
-
-    if (llama_statequant_is_blob(state.deltanet_ssm.data(), state.deltanet_ssm.size())) {
-        err = "save_hot_state_v1_compat: refusing to write StateQuant blob into v1 raw-FP32 format";
-        return false;
-    }
 
     const uint32_t magic = use_slhs_magic ? kHotStateMagicSlhs : kHotStateMagicV1Legacy;
     append_pod(blob, magic);

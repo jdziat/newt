@@ -4,6 +4,7 @@
 #include <deque>
 #include <functional>
 #include <string>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -184,13 +185,14 @@ public:
             std::vector<int> & out_newly_pruned_branches,
             calibrate_fn_t     calibrator = nullptr);
 
-    bool  is_calibrated() const { return calibrated_; }
-    float calibrated_threshold() const { return calibrated_threshold_; }
-    float eta_pct() const { return eta_pct_; }
+    bool  is_calibrated() const { std::lock_guard<std::mutex> lk(mtx_); return calibrated_; }
+    float calibrated_threshold() const { std::lock_guard<std::mutex> lk(mtx_); return calibrated_threshold_; }
+    float eta_pct() const { std::lock_guard<std::mutex> lk(mtx_); return eta_pct_; }
 
     llama_deepconf_group_summary summary() const;
 
 private:
+    mutable std::mutex mtx_;
     int32_t total_branches_          = 1;
     int32_t warmup_target_           = 1;
     int32_t min_tokens_before_prune_ = 16;

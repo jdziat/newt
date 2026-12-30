@@ -100,7 +100,22 @@ int main() {
         V3_CHECK(res.plan.deltanet_chunkwise_refresh);
         V3_CHECK(res.plan.deltanet_refresh_chunk_indices.size() == 8u);
 
-        // Verify exact in-place RoPE rotation round-trip (+delta then -delta)
+        // Verify exact in-place RoPE rotation (analytical angle check + round-trip)
+        {
+            std::vector<float> k_unit(64, 0.0f);
+            for (uint32_t pair = 0; pair < 32u; ++pair) {
+                k_unit[2u * pair] = 1.0f;
+            }
+            const int64_t delta = 5;
+            const float   base  = 10000.0f;
+            llama_cacheblend_apply_rope_delta(k_unit.data(), 1, 64, delta, base);
+            for (uint32_t pair = 0; pair < 32u; ++pair) {
+                const double inv_freq = std::pow(static_cast<double>(base), -2.0 * static_cast<double>(pair) / 64.0);
+                const double angle    = static_cast<double>(delta) * inv_freq;
+                V3_CHECK(std::fabs(k_unit[2u * pair]      - static_cast<float>(std::cos(angle))) < 1e-5f);
+                V3_CHECK(std::fabs(k_unit[2u * pair + 1u] - static_cast<float>(std::sin(angle))) < 1e-5f);
+            }
+        }
         std::vector<float> k_orig(128), k_rot(128);
         for (size_t i = 0; i < 128; ++i) k_orig[i] = std::sin(0.13f * static_cast<float>(i + 1));
         k_rot = k_orig;

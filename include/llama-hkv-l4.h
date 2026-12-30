@@ -165,6 +165,7 @@ public:
     // Segment lifecycle (immutable parent/child segments for update_diff())
     uint64_t create_segment(uint64_t parent_segment_id = 0);
     uint64_t parent_segment(uint64_t segment_id) const;
+    void     release_segment(uint64_t segment_id);
 
     // Pool tombstoning (-inf mask in QSA attention, 0% ghosting on file edits)
     void tombstone_pool(uint64_t segment_id, uint32_t pool_idx);
@@ -192,6 +193,8 @@ public:
 
     // Batched KV page write: when `spill_directly_to_l4` is true (or pages spill past L2/L3),
     // submits aligned writes in a single Linux io_uring batch (with automatic pwrite fallback).
+    // Returns the number of pages successfully persisted; callers must verify `ret == pages.size()`
+    // before discarding source buffers.
     size_t put_pages_batch(
             const std::vector<llama_hkv_l4_page_key> & keys,
             const std::vector<std::vector<uint8_t>> &       pages,

@@ -63,6 +63,18 @@ bool env_bool(const char * name, bool def = false) {
     return v == "1" || v == "true" || v == "yes" || v == "on";
 }
 
+bool cluster_router_env_enabled() {
+    const char * raw = std::getenv("LLAMA_CLUSTER_ENABLED");
+    if (!raw || raw[0] == '\0') {
+        return true;
+    }
+    const std::string v = to_lower_str(trim_str(raw));
+    if (v == "0" || v == "false" || v == "off" || v == "no") {
+        return false;
+    }
+    return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
 struct parsed_url {
     std::string scheme = "http";
     std::string host;
@@ -686,7 +698,8 @@ server_cluster_router::server_cluster_router(const common_params & params)
         if (cloud_cfg_.s3_model_bucket.empty())   cloud_cfg_.s3_model_bucket = params.s3.bucket;
     }
 
-    SRV_INF("cluster router initialized: self=%s url=%s peers=%zu config_dir=%s cloud_enabled=%s\n",
+    SRV_INF("cluster router initialized: enabled=%s self=%s url=%s peers=%zu config_dir=%s cloud_enabled=%s\n",
+            cluster_router_env_enabled() ? "true" : "false",
             self_node_id_.c_str(), self_url_.c_str(), peers_.size(), config_dir_.c_str(),
             cloud_cfg_.enabled ? "true" : "false");
 }
@@ -704,6 +717,10 @@ const std::string & server_cluster_router::self_url() const {
 }
 
 void server_cluster_router::start() {
+    if (!cluster_router_env_enabled()) {
+        SRV_INF("cluster router disabled via %s=0; skipping background threads\n", "LLAMA_CLUSTER_ENABLED");
+        return;
+    }
     if (running_.exchange(true)) return;
 
     poll_thread_ = std::thread([this]() {
@@ -1711,6 +1728,13 @@ cluster_route_decision server_cluster_router::select_route(
     uint64_t            model_size_hint_bytes) {
 
     cluster_route_decision dec;
+    if (!cluster_router_env_enabled()) {
+        dec.ok            = false;
+        dec.http_status   = 503;
+        dec.error_code    = "cluster_disabled";
+        dec.error_message = "cluster router disabled via LLAMA_CLUSTER_ENABLED=0";
+        return dec;
+    }
     std::vector<std::string> rejection_notes;
 
     {
@@ -2162,9 +2186,10 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
         }
     }
 
-    // Automatic P2P context migration if sticky node is DRAIN or overloaded (zero re-prefill!)
+    // Automatic P2P context migration if sticky node is DRAIN or overloaded (POST non-evict only)
     std::string migrated_from_node;
-    if (!context_id.empty() && is_safe_path_id(context_id)) {
+    if (method == "POST" && downstream_path.find("/evict") == std::string::npos &&
+        !context_id.empty() && is_safe_path_id(context_id)) {
         std::string src_nid;
         std::string dst_nid;
         std::string ctx_model = model;
@@ -2470,6 +2495,15 @@ bool server_cluster_router::migrate_context_p2p(
     }
 
     record_context_location(context_id, dst_node_id, model);
+    if (src_is_self) {
+        std::string evict_err;
+        llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir()).evict_vram(context_id, evict_err);
+    } else {
+        const auto su = parse_http_url(src_url);
+        if (is_allowed_peer_url(su)) {
+            (void) peer_http_post(src_url, "/v1/contexts/" + context_id + "/evict", "{}", 10);
+        }
+    }
     SRV_INF("P2P L4 context migrated: %s (%zu bytes) %s -> %s\n",
             context_id.c_str(), bundle_bytes.size(), src_node_id.c_str(), dst_node_id.c_str());
     return true;
@@ -4099,6 +4133,11 @@ server_http_res_ptr server_cluster_router::handle_cluster_post_context_import(co
 void server_cluster_router::register_routes(
     server_http_context & ctx_http,
     const std::function<server_http_context::handler_t(server_http_context::handler_t)> & wrap) {
+
+    if (!cluster_router_env_enabled()) {
+        SRV_INF("cluster router disabled via %s=0; skipping /cluster/v1/* routes\n", "LLAMA_CLUSTER_ENABLED");
+        return;
+    }
 
     // Control plane & status
     ctx_http.get ("/cluster/v1/status",            wrap([this](const server_http_req & req) { return handle_get_status(req); }));

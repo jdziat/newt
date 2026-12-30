@@ -1708,8 +1708,24 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
                 }
                 cids.push_back(item.get<std::string>());
             }
-            const float blend_ratio = std::clamp(body.value("blend_ratio", 0.15f), 0.01f, 1.0f);
-            const bool  is_hybrid   = body.value("is_hybrid_deltanet", false);
+            float blend_ratio = 0.15f;
+            if (body.contains("blend_ratio") && !body.at("blend_ratio").is_null()) {
+                if (!body.at("blend_ratio").is_number()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'blend_ratio' must be a number", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                blend_ratio = std::clamp(body.at("blend_ratio").get<float>(), 0.01f, 1.0f);
+            }
+            bool is_hybrid = false;
+            if (body.contains("is_hybrid_deltanet") && !body.at("is_hybrid_deltanet").is_null()) {
+                if (!body.at("is_hybrid_deltanet").is_boolean()) {
+                    res->status = 400;
+                    res->data = safe_json_to_str(format_error_response("'is_hybrid_deltanet' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                is_hybrid = body.at("is_hybrid_deltanet").get<bool>();
+            }
 
             auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
             llama_cls_context_info info;

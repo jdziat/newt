@@ -1127,18 +1127,29 @@ bool llama_cls_context_manager::compose_contexts(
         const ctx_record & src = *src_recs[ci];
         const auto & cp        = cb_res.plan.chunks[ci];
 
+        const uint32_t src_pools = static_cast<uint32_t>(src.pool_signatures.size());
+        const uint32_t target_pools = std::max<uint32_t>(1u, src_pools > 0 ? src_pools : (cp.n_tokens + eff_kpool - 1u) / eff_kpool);
+
         for (const auto & old_sp : src.info.files) {
             if (old_sp.tombstoned) continue;
             llama_cls_file_span sp = old_sp;
             sp.pool_start  = cur_pool;
             sp.token_start = cp.new_start_pos + (old_sp.token_start >= cp.old_start_pos ? (old_sp.token_start - cp.old_start_pos) : 0u);
-            cur_pool += std::max<uint32_t>(1u, sp.pool_count);
+            uint32_t live_count = 0;
+            const uint32_t old_cnt = std::max<uint32_t>(1u, old_sp.pool_count);
+            for (uint32_t k = 0; k < old_cnt; ++k) {
+                const uint32_t pidx = old_sp.pool_start + k;
+                if (pidx < src_pools && store_->is_tombstoned(src.info.segment_id, pidx)) {
+                    continue;
+                }
+                ++live_count;
+            }
+            sp.pool_count = live_count;
+            cur_pool += live_count;
             rec.info.files.push_back(std::move(sp));
         }
 
         // Copy & RoPE-shift each live pool signature from source context into the new segment
-        const uint32_t src_pools = static_cast<uint32_t>(src.pool_signatures.size());
-        const uint32_t target_pools = std::max<uint32_t>(1u, src_pools > 0 ? src_pools : (cp.n_tokens + eff_kpool - 1u) / eff_kpool);
         for (uint32_t p = 0; p < target_pools; ++p) {
             if (p < src_pools && store_->is_tombstoned(src.info.segment_id, p)) {
                 continue;
@@ -1186,7 +1197,10 @@ bool llama_cls_context_manager::compose_contexts(
     hs.page_dtype       = store_->get_config().page_dtype;
     hs.tombstoned_pools = rec.info.tombstone_list;
     std::string save_err;
-    store_->save_hot_state(hs, save_err);
+    if (!store_->save_hot_state(hs, save_err)) {
+        std::fprintf(stderr, "cls-v3: save_hot_state failed for composed segment %llu ('%s'): %s\n",
+                (unsigned long long) new_seg, new_ctx_id.c_str(), save_err.c_str());
+    }
 
     rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
     out_info = rec.info;
@@ -1589,6 +1603,16 @@ bool llama_cls_context_manager::import_context_bundle(
         err = "bundle: invalid final context_id";
         return false;
     }
+    if (final_ctx_id.size() > 4u && final_ctx_id.rfind("ctx_", 0) == 0) {
+        const char * digits = final_ctx_id.c_str() + 4;
+        char * endp = nullptr;
+        const unsigned long long parsed = std::strtoull(digits, &endp, 10);
+        if (endp && *endp == '\0' && parsed < UINT64_MAX) {
+            if (static_cast<uint64_t>(parsed) >= next_ctx_num_) {
+                next_ctx_num_ = static_cast<uint64_t>(parsed) + 1u;
+            }
+        }
+    }
     const uint64_t new_seg = store_->create_segment(0);
 
     rec.info.context_id        = final_ctx_id;
@@ -1621,9 +1645,16 @@ bool llama_cls_context_manager::import_context_bundle(
         hs.tombstoned_pools  = rec.info.tombstone_list;
         std::string save_err;
         if (!store_->save_hot_state(hs, save_err)) {
+            store_->release_segment(new_seg);
             err = "bundle: failed to persist imported hot_state.bin: " + save_err;
             return false;
         }
+    }
+
+    auto existing = contexts_.find(final_ctx_id);
+    if (existing != contexts_.end() && existing->second.info.segment_id != 0 &&
+        existing->second.info.segment_id != new_seg) {
+        store_->release_segment(existing->second.info.segment_id);
     }
 
     rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;

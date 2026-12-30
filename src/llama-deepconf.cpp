@@ -309,6 +309,7 @@ void llama_deepconf_branch_coordinator::configure(
         float   eta,
         int32_t warmup_branches,
         int32_t min_tokens_before_prune) {
+    std::lock_guard<std::mutex> lk(mtx_);
     total_branches_          = std::max<int32_t>(1, total_branches);
     eta_pct_                 = llama_deepconf_normalize_eta_pct(eta);
     warmup_target_           = warmup_branches > 0
@@ -323,6 +324,7 @@ void llama_deepconf_branch_coordinator::configure(
 }
 
 void llama_deepconf_branch_coordinator::register_branch(int branch_id) {
+    std::lock_guard<std::mutex> lk(mtx_);
     auto & b = branches_[branch_id];
     b.branch_id = branch_id;
 }
@@ -376,6 +378,7 @@ bool llama_deepconf_branch_coordinator::update_branch(
         int32_t n_tokens,
         float   group_conf,
         float   min_group_conf) {
+    std::lock_guard<std::mutex> lk(mtx_);
     auto & b = branches_[branch_id];
     b.branch_id = branch_id;
     b.n_tokens  = n_tokens;
@@ -406,6 +409,7 @@ bool llama_deepconf_branch_coordinator::finish_branch(
         bool               was_pruned,
         std::vector<int> & out_newly_pruned_branches,
         calibrate_fn_t     calibrator) {
+    std::lock_guard<std::mutex> lk(mtx_);
     out_newly_pruned_branches.clear();
     auto & b = branches_[branch_id];
     b.branch_id = branch_id;
@@ -441,6 +445,7 @@ bool llama_deepconf_branch_coordinator::try_calibrate_online(
         int32_t            min_warmup_tokens,
         std::vector<int> & out_newly_pruned_branches,
         calibrate_fn_t     calibrator) {
+    std::lock_guard<std::mutex> lk(mtx_);
     out_newly_pruned_branches.clear();
     if (calibrated_ || !(eta_pct_ > 0.0f)) {
         return false;
@@ -465,6 +470,7 @@ bool llama_deepconf_branch_coordinator::try_calibrate_online(
 }
 
 llama_deepconf_group_summary llama_deepconf_branch_coordinator::summary() const {
+    std::lock_guard<std::mutex> lk(mtx_);
     llama_deepconf_group_summary s;
     s.total_branches       = total_branches_;
     s.warmup_target        = warmup_target_;

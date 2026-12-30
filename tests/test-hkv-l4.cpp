@@ -316,6 +316,7 @@ int main() {
                 push_u32(b, llama_statequant_crc32(b.data(), b.size()));
                 write_crafted_hot_state(9992u, b.size(), b);
                 HKV_CHECK(!store.load_hot_state(9992u, bad_out, bad_err));
+                HKV_CHECK(bad_err.find("blob size") != std::string::npos);
             }
 
             // 7c. Valid-CRC32 SLHS v2 with n_boxes = 0xFFFFFFFF (OOM DoS attempt)
@@ -337,9 +338,11 @@ int main() {
                 push_u64(b, 0u); // anc_sz
                 push_u64(b, 0u); // tai_sz
                 push_u32(b, 0xFFFFFFFFu); // n_boxes
+                push_u32(b, 0u);          // n_tombs
                 push_u32(b, llama_statequant_crc32(b.data(), b.size()));
                 write_crafted_hot_state(9993u, b.size(), b);
                 HKV_CHECK(!store.load_hot_state(9993u, bad_out, bad_err));
+                HKV_CHECK(bad_err.find("DC-Box") != std::string::npos);
             }
 
             // 7d. Valid-CRC32 SLHS v2 with n_tombs = 0xFFFFFFFF (OOM DoS attempt)

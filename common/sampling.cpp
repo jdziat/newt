@@ -1455,6 +1455,15 @@ struct common_sampler * common_sampler_init(
         samplers.push_back(llama_sampler_init_reasoning_budget(vocab, params.reasoning_budget));
     }
 
+    const bool need_conf_tracker =
+        params.confidence_tracking || params.deepconf_eta > 0.0f || params.deepconf_min_conf > 0.0f;
+    if (need_conf_tracker) {
+        samplers.push_back(llama_sampler_init_confidence(
+            params.deepconf_topk,
+            params.deepconf_window,
+            params.deepconf_min_conf));
+    }
+
     bool is_pure_greedy = false;
 
     if (params.mirostat == 0) {
@@ -1572,15 +1581,6 @@ struct common_sampler * common_sampler_init(
 
     for (auto * smpl : samplers) {
         llama_sampler_chain_add(chain, smpl);
-    }
-
-    const bool need_conf_tracker =
-        params.confidence_tracking || params.deepconf_eta > 0.0f || params.deepconf_min_conf > 0.0f;
-    if (need_conf_tracker) {
-        samplers.push_back(llama_sampler_init_confidence(
-            params.deepconf_topk,
-            params.deepconf_window,
-            params.deepconf_min_conf));
     }
 
     if ((grmr || need_conf_tracker || params.think_branch_penalty > 0.0f || params.reasoning_budget >= 0) && params.backend_sampling) {
