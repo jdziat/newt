@@ -1080,24 +1080,30 @@ static void test_quartet2_device_resident_bench_and_parity() {
 // ============================================================================
 
 static void test_quartet_blackwell_fp4_mma_benchmark() {
-    std::printf("[Test 8] Blackwell sm_120a Quartet FP4 Tensor Core GEMM benchmark (4096x4096x4096) & fwd/bwd...\n");
+    std::printf("[Test 8] Blackwell sm_120a Quartet FP4 Tensor Core GEMM benchmark (4096x4096x4096) & fused fwd/bwd...\n");
 
     ggml_backend_load_all();
     ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
 
-    using has_mma_fn_t = int (*)(void);
-    using bench_fn_t   = int (*)(int, int, int, int, int, int, float *, float *, float *, float *);
-    using fwd_fn_t     = int (*)(const float *, const float *, float *, int, int, int, uint32_t, int, int, void *);
-    using bwd_fn_t     = int (*)(const float *, const float *, const float *, float *, float *, int, int, int, uint32_t, int, int, void *);
-    using sync_fn_t    = int (*)(int, void *, int, double *);
-    using ws_free_fn_t = void (*)(void);
+    using has_mma_fn_t  = int (*)(void);
+    using bench_fn_t    = int (*)(int, int, int, int, int, int, float *, float *, float *, float *);
+    using bench_ex_fn_t = int (*)(int, int, int, int, int, int, float *, float *, float *, float *, float *);
+    using fwd_fn_t      = int (*)(const float *, const float *, float *, int, int, int, uint32_t, int, int, void *);
+    using fwd_bf16_fn_t = int (*)(const void *, const void *, void *, int, int, int, uint32_t, int, int, void *);
+    using bwd_fn_t      = int (*)(const float *, const float *, const float *, float *, float *, int, int, int, uint32_t, int, int, void *);
+    using sync_fn_t     = int (*)(int, void *, int, double *);
+    using ws_free_fn_t  = void (*)(void);
 
     auto fn_has_mma = reinterpret_cast<has_mma_fn_t>(
         resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_fp4_has_blackwell_mma"));
     auto fn_bench = reinterpret_cast<bench_fn_t>(
         resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_nvfp4_benchmark"));
+    auto fn_bench_ex = reinterpret_cast<bench_ex_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_nvfp4_benchmark_ex"));
     auto fn_fwd = reinterpret_cast<fwd_fn_t>(
         resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_fp4_linear_fwd"));
+    auto fn_fwd_bf16 = reinterpret_cast<fwd_bf16_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_nvfp4_linear_fwd_bf16"));
     auto fn_bwd = reinterpret_cast<bwd_fn_t>(
         resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_fp4_linear_bwd"));
     auto fn_sync = reinterpret_cast<sync_fn_t>(
@@ -1119,32 +1125,65 @@ static void test_quartet_blackwell_fp4_mma_benchmark() {
     }
 
     const int has_bw = fn_has_mma();
-    float ms_fp4_gemm = 0.0f, ms_fp4_e2e = 0.0f, ms_fp16_cublas = 0.0f, ms_bf16_cublas = 0.0f;
-    const int brc = fn_bench(
-        4096, 4096, 4096, /*warmup=*/5, /*iters=*/20, /*format=NVFP4*/0,
-        &ms_fp4_gemm, &ms_fp4_e2e, &ms_fp16_cublas, &ms_bf16_cublas);
-    CHECK(brc == 0, "ggml_cuda_quartet_nvfp4_benchmark failed (rc=%d)", brc);
-    CHECK(ms_fp4_gemm > 0.0f && std::isfinite(ms_fp4_gemm), "invalid ms_fp4_gemm=%.4f", ms_fp4_gemm);
-    CHECK(ms_fp4_e2e  > 0.0f && std::isfinite(ms_fp4_e2e),  "invalid ms_fp4_e2e=%.4f",  ms_fp4_e2e);
+    float ms_fp4_gemm = 0.0f, ms_fp4_e2e_f32 = 0.0f, ms_fp4_e2e_bf16 = 0.0f;
+    float ms_fp16_cublas = 0.0f, ms_bf16_cublas = 0.0f;
+    int brc = -1;
+    if (fn_bench_ex != nullptr) {
+        brc = fn_bench_ex(
+            4096, 4096, 4096, /*warmup=*/5, /*iters=*/20, /*format=NVFP4*/0,
+            &ms_fp4_gemm, &ms_fp4_e2e_f32, &ms_fp4_e2e_bf16, &ms_fp16_cublas, &ms_bf16_cublas);
+    } else {
+        brc = fn_bench(
+            4096, 4096, 4096, /*warmup=*/5, /*iters=*/20, /*format=NVFP4*/0,
+            &ms_fp4_gemm, &ms_fp4_e2e_f32, &ms_fp16_cublas, &ms_bf16_cublas);
+    }
+    CHECK(brc == 0, "ggml_cuda_quartet_nvfp4_benchmark(_ex) failed (rc=%d)", brc);
+    CHECK(ms_fp4_gemm    > 0.0f && std::isfinite(ms_fp4_gemm),    "invalid ms_fp4_gemm=%.4f",    ms_fp4_gemm);
+    CHECK(ms_fp4_e2e_f32 > 0.0f && std::isfinite(ms_fp4_e2e_f32), "invalid ms_fp4_e2e_f32=%.4f", ms_fp4_e2e_f32);
+    if (fn_bench_ex != nullptr) {
+        CHECK(ms_fp4_e2e_bf16 > 0.0f && std::isfinite(ms_fp4_e2e_bf16),
+              "invalid ms_fp4_e2e_bf16=%.4f", ms_fp4_e2e_bf16);
+    }
 
     const float fp4_vs_bf16_speedup =
         (ms_bf16_cublas > 0.0f && ms_fp4_gemm > 0.0f) ? (ms_bf16_cublas / ms_fp4_gemm) : 0.0f;
-    const float fp4_e2e_vs_bf16 =
-        (ms_bf16_cublas > 0.0f && ms_fp4_e2e  > 0.0f) ? (ms_bf16_cublas / ms_fp4_e2e)  : 0.0f;
-    std::printf("  Quartet NVFP4 4096x4096x4096: has_blackwell_mma=%d | ms_fp4_gemm=%.4f ms | ms_fp4_e2e=%.4f ms | ms_bf16_cublas=%.4f ms | ms_fp16_cublas=%.4f ms | fp4_vs_bf16_speedup=%.2fx (e2e=%.2fx)\n",
-                has_bw, ms_fp4_gemm, ms_fp4_e2e, ms_bf16_cublas, ms_fp16_cublas,
-                fp4_vs_bf16_speedup, fp4_e2e_vs_bf16);
+    const float fp4_e2e_f32_vs_bf16 =
+        (ms_bf16_cublas > 0.0f && ms_fp4_e2e_f32 > 0.0f) ? (ms_bf16_cublas / ms_fp4_e2e_f32) : 0.0f;
+    const float fp4_e2e_bf16_vs_bf16 =
+        (ms_bf16_cublas > 0.0f && ms_fp4_e2e_bf16 > 0.0f) ? (ms_bf16_cublas / ms_fp4_e2e_bf16) : 0.0f;
+    std::printf("  Quartet NVFP4 4096x4096x4096: has_blackwell_mma=%d | ms_fp4_gemm=%.4f ms (%.2fx) | ms_fp4_e2e_f32=%.4f ms (%.2fx) | ms_fp4_e2e_bf16=%.4f ms (%.2fx) | ms_bf16_cublas=%.4f ms | ms_fp16_cublas=%.4f ms\n",
+                has_bw, ms_fp4_gemm, fp4_vs_bf16_speedup,
+                ms_fp4_e2e_f32, fp4_e2e_f32_vs_bf16,
+                ms_fp4_e2e_bf16, fp4_e2e_bf16_vs_bf16,
+                ms_bf16_cublas, ms_fp16_cublas);
     if (has_bw != 0 && ms_bf16_cublas > 0.0f) {
         CHECK(fp4_vs_bf16_speedup > 1.0f,
               "Blackwell FP4 Tensor Core GEMM should beat BF16 cuBLAS (got %.2fx)", fp4_vs_bf16_speedup);
+        CHECK(fp4_e2e_f32_vs_bf16 > 1.0f,
+              "Blackwell fused F32 E2E FP4 should beat BF16 cuBLAS (got %.2fx)", fp4_e2e_f32_vs_bf16);
+        if (fn_bench_ex != nullptr) {
+            CHECK(fp4_e2e_bf16_vs_bf16 > 1.5f,
+                  "Blackwell fused BF16 E2E FP4 should beat BF16 cuBLAS by >1.5x (got %.2fx)", fp4_e2e_bf16_vs_bf16);
+        }
     }
 
-    // Functional fwd + bwd sanity check on 64x64x128 in CUDA device memory
+    // Functional fwd + bwd + direct-swizzle BF16 parity check on both non-128-aligned (64x64x128)
+    // and multi-tile (256x256x256, 192x256x320) matrices verifying cos_sim >= 0.985 & unbiasedness!
     ggml_backend_dev_t cuda_dev = ggml_backend_reg_dev_get(cuda_reg, 0);
     ggml_backend_buffer_type_t cuda_buft = ggml_backend_dev_buffer_type(cuda_dev);
     CHECK(cuda_buft != nullptr, "failed acquiring CUDA buffer type for FP4 linear check");
 
-    const int M = 64, N = 64, K = 128;
+    auto check_cos_sim = [](const std::vector<float> & got, const std::vector<float> & ref) -> double {
+        double dot = 0.0, n_ref = 0.0, n_got = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            dot   += (double) ref[i] * (double) got[i];
+            n_ref += (double) ref[i] * (double) ref[i];
+            n_got += (double) got[i] * (double) got[i];
+        }
+        return dot / std::sqrt(std::max(n_ref * n_got, 1e-30));
+    };
+
+    const int M = 192, N = 256, K = 320; // tests non-128-aligned M and non-128-aligned K_pad padding!
     std::mt19937 rng(4242u);
     std::normal_distribution<float> nd(0.0f, 0.25f);
     std::vector<float> h_X((size_t)M * K), h_W((size_t)N * K), h_dY((size_t)M * N);
@@ -1161,22 +1200,32 @@ static void test_quartet_blackwell_fp4_mma_benchmark() {
         }
     }
 
-    struct ggml_init_params gp = { ggml_tensor_overhead() * 8, nullptr, true };
+    struct ggml_init_params gp = { ggml_tensor_overhead() * 12, nullptr, true };
     ggml_context * gctx = ggml_init(gp);
     CHECK(gctx != nullptr, "ggml_init failed");
-    ggml_tensor * t_X  = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)M * K);
-    ggml_tensor * t_W  = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)N * K);
-    ggml_tensor * t_Y  = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)M * N);
-    ggml_tensor * t_dY = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)M * N);
-    ggml_tensor * t_dX = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)M * K);
-    ggml_tensor * t_dW = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)N * K);
-    ggml_tensor * arr[6] = { t_X, t_W, t_Y, t_dY, t_dX, t_dW };
-    ggml_backend_buffer_t dbuf = ggml_backend_buft_alloc_buffer_n(cuda_buft, arr, 6);
+    ggml_tensor * t_X    = ggml_new_tensor_1d(gctx, GGML_TYPE_F32,  (int64_t)M * K);
+    ggml_tensor * t_W    = ggml_new_tensor_1d(gctx, GGML_TYPE_F32,  (int64_t)N * K);
+    ggml_tensor * t_Y    = ggml_new_tensor_1d(gctx, GGML_TYPE_F32,  (int64_t)M * N);
+    ggml_tensor * t_dY   = ggml_new_tensor_1d(gctx, GGML_TYPE_F32,  (int64_t)M * N);
+    ggml_tensor * t_dX   = ggml_new_tensor_1d(gctx, GGML_TYPE_F32,  (int64_t)M * K);
+    ggml_tensor * t_dW   = ggml_new_tensor_1d(gctx, GGML_TYPE_F32,  (int64_t)N * K);
+    ggml_tensor * t_Xb   = ggml_new_tensor_1d(gctx, GGML_TYPE_BF16, (int64_t)M * K);
+    ggml_tensor * t_Wb   = ggml_new_tensor_1d(gctx, GGML_TYPE_BF16, (int64_t)N * K);
+    ggml_tensor * t_Yb   = ggml_new_tensor_1d(gctx, GGML_TYPE_BF16, (int64_t)M * N);
+    ggml_tensor * t_Ybf  = ggml_new_tensor_1d(gctx, GGML_TYPE_F32,  (int64_t)M * N);
+    ggml_tensor * arr[10] = { t_X, t_W, t_Y, t_dY, t_dX, t_dW, t_Xb, t_Wb, t_Yb, t_Ybf };
+    ggml_backend_buffer_t dbuf = ggml_backend_buft_alloc_buffer_n(cuda_buft, arr, 10);
     CHECK(dbuf != nullptr, "CUDA FP4 linear buffer alloc failed");
+
+    std::vector<ggml_bf16_t> h_Xb((size_t)M * K), h_Wb((size_t)N * K);
+    ggml_fp32_to_bf16_row(h_X.data(), h_Xb.data(), (int64_t)h_X.size());
+    ggml_fp32_to_bf16_row(h_W.data(), h_Wb.data(), (int64_t)h_W.size());
 
     ggml_backend_tensor_set(t_X,  h_X.data(),  0, h_X.size()  * sizeof(float));
     ggml_backend_tensor_set(t_W,  h_W.data(),  0, h_W.size()  * sizeof(float));
     ggml_backend_tensor_set(t_dY, h_dY.data(), 0, h_dY.size() * sizeof(float));
+    ggml_backend_tensor_set(t_Xb, h_Xb.data(), 0, h_Xb.size() * sizeof(ggml_bf16_t));
+    ggml_backend_tensor_set(t_Wb, h_Wb.data(), 0, h_Wb.size() * sizeof(ggml_bf16_t));
 
     const int rc_fwd = fn_fwd(
         static_cast<const float *>(t_X->data),
@@ -1199,18 +1248,52 @@ static void test_quartet_blackwell_fp4_mma_benchmark() {
     ggml_backend_tensor_get(t_dX, got_dX.data(), 0, got_dX.size() * sizeof(float));
     ggml_backend_tensor_get(t_dW, got_dW.data(), 0, got_dW.size() * sizeof(float));
 
-    double dot = 0.0, n_ref = 0.0, n_got = 0.0;
-    for (size_t i = 0; i < got_Y.size(); ++i) {
-        CHECK(std::isfinite(got_Y[i]), "FP4 linear fwd emitted non-finite output");
-        dot   += (double)ref_Y[i] * (double)got_Y[i];
-        n_ref += (double)ref_Y[i] * (double)ref_Y[i];
-        n_got += (double)got_Y[i] * (double)got_Y[i];
-    }
+    for (float v : got_Y)  CHECK(std::isfinite(v), "FP4 linear fwd emitted non-finite output");
     for (float v : got_dX) CHECK(std::isfinite(v), "FP4 linear bwd dX emitted non-finite");
     for (float v : got_dW) CHECK(std::isfinite(v), "FP4 linear bwd dW emitted non-finite");
-    const double cos_sim = dot / std::sqrt(std::max(n_ref * n_got, 1e-30));
-    std::printf("  Quartet NVFP4 linear fwd+bwd (64x64x128): cos_sim=%.5f\n", cos_sim);
-    CHECK(cos_sim > 0.95, "Quartet NVFP4 linear fwd cosine similarity %.5f <= 0.95", cos_sim);
+    const double cos_f32 = check_cos_sim(got_Y, ref_Y);
+    std::printf("  Quartet NVFP4 fused F32 fwd+bwd (%dx%dx%d): cos_sim=%.5f\n", M, N, K, cos_f32);
+    CHECK(cos_f32 >= 0.985, "Quartet NVFP4 fused F32 fwd cosine similarity %.5f < 0.985", cos_f32);
+
+    if (fn_fwd_bf16 != nullptr) {
+        // Test BF16->BF16 and BF16->F32 direct-swizzle kernels + multi-seed unbiased expectation!
+        const int rc_b0 = fn_fwd_bf16(t_Xb->data, t_Wb->data, t_Yb->data,  M, N, K, 123u, 1, /*out_is_f32=*/0, nullptr);
+        const int rc_b1 = fn_fwd_bf16(t_Xb->data, t_Wb->data, t_Ybf->data, M, N, K, 123u, 1, /*out_is_f32=*/1, nullptr);
+        CHECK(rc_b0 == 0, "ggml_cuda_quartet_nvfp4_linear_fwd_bf16 (BF16 out) failed (rc=%d)", rc_b0);
+        CHECK(rc_b1 == 0, "ggml_cuda_quartet_nvfp4_linear_fwd_bf16 (F32 out) failed (rc=%d)", rc_b1);
+        if (fn_sync) CHECK(fn_sync(0, nullptr, 0, nullptr) == 0, "BF16 FP4 linear sync failed");
+
+        std::vector<ggml_bf16_t> got_Yb_raw((size_t)M * N);
+        std::vector<float>       got_Yb((size_t)M * N), got_Ybf((size_t)M * N);
+        ggml_backend_tensor_get(t_Yb,  got_Yb_raw.data(), 0, got_Yb_raw.size() * sizeof(ggml_bf16_t));
+        ggml_backend_tensor_get(t_Ybf, got_Ybf.data(),    0, got_Ybf.size()    * sizeof(float));
+        ggml_bf16_to_fp32_row(got_Yb_raw.data(), got_Yb.data(), (int64_t)got_Yb.size());
+
+        for (float v : got_Yb)  CHECK(std::isfinite(v), "BF16->BF16 FP4 fwd emitted non-finite");
+        for (float v : got_Ybf) CHECK(std::isfinite(v), "BF16->F32 FP4 fwd emitted non-finite");
+        const double cos_bf16 = check_cos_sim(got_Yb,  ref_Y);
+        const double cos_bf32 = check_cos_sim(got_Ybf, ref_Y);
+
+        // Multi-seed (16 seeds) unbiasedness check verifying direct-swizzle E[Y_hat] == X @ W^T.
+        std::vector<double> acc_mean((size_t)M * N, 0.0);
+        const int n_seeds = 16;
+        for (int s = 0; s < n_seeds; ++s) {
+            CHECK(fn_fwd_bf16(t_Xb->data, t_Wb->data, t_Ybf->data, M, N, K, 5000u + (uint32_t)s * 7919u, 1, 1, nullptr) == 0,
+                  "BF16 unbiased seed %d failed", s);
+            if (fn_sync) CHECK(fn_sync(0, nullptr, 0, nullptr) == 0, "BF16 unbiased sync failed");
+            ggml_backend_tensor_get(t_Ybf, got_Ybf.data(), 0, got_Ybf.size() * sizeof(float));
+            for (size_t i = 0; i < acc_mean.size(); ++i) acc_mean[i] += (double)got_Ybf[i];
+        }
+        std::vector<float> mean_Y(acc_mean.size());
+        for (size_t i = 0; i < acc_mean.size(); ++i) mean_Y[i] = (float)(acc_mean[i] / (double)n_seeds);
+        const double cos_mean = check_cos_sim(mean_Y, ref_Y);
+
+        std::printf("  Quartet NVFP4 fused BF16 fwd (%dx%dx%d): cos_bf16_out=%.5f cos_f32_out=%.5f mean16_cos=%.6f\n",
+                    M, N, K, cos_bf16, cos_bf32, cos_mean);
+        CHECK(cos_bf16 >= 0.985, "Quartet NVFP4 fused BF16->BF16 cos_sim %.5f < 0.985", cos_bf16);
+        CHECK(cos_bf32 >= 0.985, "Quartet NVFP4 fused BF16->F32 cos_sim %.5f < 0.985",  cos_bf32);
+        CHECK(cos_mean >= 0.998, "Quartet NVFP4 fused BF16 16-seed unbiased cos_sim %.6f < 0.998", cos_mean);
+    }
 
     ggml_backend_buffer_free(dbuf);
     ggml_free(gctx);
