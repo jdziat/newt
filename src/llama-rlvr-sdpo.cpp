@@ -797,6 +797,18 @@ llama_rlvr_step_weights llama_rlvr_compute_step_weights(
                 t1 - t0,
                 cfg.sdpo_cfg,
                 &span_kl);
+            size_t span_valid = 0;
+            for (size_t t = t0; t < t1; ++t) {
+                if (std::isfinite(token_mask[t]) && token_mask[t] > 0.0f &&
+                    std::isfinite(logp_cur[t]) && std::isfinite(logp_old[t]) &&
+                    std::isfinite((*logp_teacher)[t])) {
+                    ++span_valid;
+                }
+            }
+            if (span_valid > 0 && std::isfinite(span_kl)) {
+                sdpo_kl_sum += static_cast<double>(span_kl) * static_cast<double>(span_valid);
+                sdpo_kl_cnt += span_valid;
+            }
         }
 
         for (size_t t = t0; t < t1; ++t) {
@@ -810,10 +822,6 @@ llama_rlvr_step_weights llama_rlvr_compute_step_weights(
             double adv_t = s_adv;
             if (has_teacher_span && std::isfinite((*logp_teacher)[t])) {
                 adv_t = static_cast<double>(sdpo_advs[t - t0]);
-                const double d_k3 = std::max(-10.0, std::min(10.0,
-                    static_cast<double>((*logp_teacher)[t]) - static_cast<double>(logp_cur[t])));
-                sdpo_kl_sum += std::max(0.0, std::exp(d_k3) - 1.0 - d_k3);
-                ++sdpo_kl_cnt;
             }
 
             double w_t = 1.0;

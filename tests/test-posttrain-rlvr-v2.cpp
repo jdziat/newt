@@ -503,13 +503,13 @@ static void test_cispo_clipped_gradients_and_step_weights() {
     RLVR_CHECK(std::fabs(sw_dapo.is_weights[1] - std::exp(0.1f)) < 1e-4f,
                "DAPO keeps unclipped token 1");
     RLVR_CHECK(gspo_surr.clipped && gspo_surr.grad_scale == 0.0f,
-               "GSPO sequence surrogate zeroes grad on pessimistic sequence clip");
+               "GSPO sequence surrogate zeroes grad when positive advantage exceeds upper clip bound");
     RLVR_CHECK(sw_gspo_clip.telemetry.mean_seq_ratio > 1.9f &&
                std::fabs(sw_gspo_clip.telemetry.clip_frac - 1.0f) < 1e-5f,
                "GSPO reports real seq_r > 1.28 and clip_frac == 1.0 on clipped sequence");
     for (size_t t = 0; t < 3; ++t) {
         RLVR_CHECK(sw_gspo_clip.is_weights[t] == 0.0f && sw_gspo_clip.effective_adv[t] == 0.0f,
-                   "GSPO zeroes gradient on pessimistically clipped sequence");
+                   "GSPO zeroes gradient on upper-clipped positive-advantage sequence");
     }
     RLVR_CHECK(std::fabs(sw_cispo.is_weights[0] - 1.28f) < 1e-5f &&
                std::fabs(sw_cispo.effective_adv[0] - (1.28f * 1.5f)) < 1e-5f,
@@ -679,9 +679,13 @@ static void test_ttrl_majority_vote() {
 
     // 5D. Unanimous agreement has confidence == 1.0 > partial consensus > uniform disagreement (0.0)
     const std::vector<std::string> group_unim(8, "\\boxed{42}");
-    const std::vector<std::string> group_disp = { "a", "b", "c", "d", "e", "f", "g", "h" };
+    const std::vector<std::string> group_disp = {
+        "\\boxed{1}", "\\boxed{2}", "\\boxed{3}", "\\boxed{4}",
+        "\\boxed{5}", "\\boxed{6}", "\\boxed{7}", "\\boxed{8}"
+    };
     const auto res_unim = llama_ttrl_score_group(group_unim, cfg);
     const auto res_disp = llama_ttrl_score_group(group_disp, cfg);
+    RLVR_CHECK(res_disp.mode_count == 1, "uniform disagreement group parsed 8 distinct answers");
     RLVR_CHECK(std::fabs(res_unim.confidence - 1.0f) < 1e-5f, "unanimous TTRL confidence == 1.0");
     RLVR_CHECK(res_unim.confidence > res_ok.confidence && res_ok.confidence > res_disp.confidence,
                "confidence strictly ordered by consensus entropy");
