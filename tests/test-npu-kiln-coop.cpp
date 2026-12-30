@@ -1091,6 +1091,8 @@ static int test_tiled_gemm_llm_shapes_and_dtypes(void) {
     }
 
     // 2. Tiled prefill projection: (M=64, N=512, K=512) BF16 (exact gemm_64x512x512_bf16 shape)
+    //    Verify batched M=64 AIE2P Shim-DMA transaction dispatch drops ioctl submissions
+    //    sharply (2 batched submits across 2 K-tiles vs 128 unbatched per-row submits!).
     {
         const int64_t M = 64, N = 512, K = 512;
         std::vector<uint16_t> x_bf16(static_cast<size_t>(M * K));
@@ -1109,6 +1111,10 @@ static int test_tiled_gemm_llm_shapes_and_dtypes(void) {
         std::vector<float> y_ref(static_cast<size_t>(M * N), 0.0f);
         ref_gemm_f32(M, N, K, x_f32.data(), w_f32.data(), nullptr, y_ref.data());
 
+        struct ggml_npu_kiln_stats st_before = {};
+        struct ggml_npu_kiln_stats st_after  = {};
+        CHECK(ggml_backend_npu_kiln_get_stats(be, &st_before), "get_stats before 64x512x512");
+
         bool used_hw = false;
         int rc = ggml_backend_npu_kiln_gemm(
                 be, M, N, K,
@@ -1116,17 +1122,76 @@ static int test_tiled_gemm_llm_shapes_and_dtypes(void) {
                 w_bf16.data(), GGML_NPU_KILN_W_BF16,
                 nullptr, nullptr, y_out.data(), &used_hw);
         CHECK(rc == 0, "tiled (64, 512, 512) BF16 GEMM succeeded");
+
+        CHECK(ggml_backend_npu_kiln_get_stats(be, &st_after), "get_stats after 64x512x512");
+        const uint64_t delta_hw   = st_after.npu_hw_dispatches - st_before.npu_hw_dispatches;
+        const uint64_t delta_gemm = st_after.hw_gemm_dispatches - st_before.hw_gemm_dispatches;
+
         if (info.npu_online) {
             CHECK(used_hw, "online NPU must execute tiled (64, 512, 512) BF16 GEMM on HW");
+            CHECK(delta_hw > 0u && delta_hw <= 4u && delta_gemm <= 4u,
+                  "batched M=64 GEMM must collapse 128 per-row ioctls into <= 4 batched submits (expected 2)");
+            std::vector<float> ref_hw(static_cast<size_t>(M * N));
+            ref_gemm_bf16(M, N, K, x_f32.data(), w_f32.data(), nullptr, ref_hw.data());
+            const float hw_err = max_abs_diff(y_out.data(), ref_hw.data(), ref_hw.size());
+            const float hw_cos = cosine_similarity(y_out.data(), ref_hw.data(), ref_hw.size());
+            CHECK(hw_err < 2e-2f && hw_cos > 0.999f,
+                  "tiled (64, 512, 512) BF16 HW parity vs BF16 ref");
+            std::printf("  batched 64x512x512 BF16 HW: submits=%llu (down from 128, %.1fx fewer ioctls), max_err=%.4e, cos=%.6f\n",
+                        static_cast<unsigned long long>(delta_hw),
+                        128.0 / static_cast<double>(delta_hw),
+                        hw_err, hw_cos);
+        } else {
+            CHECK(delta_hw == 0u && delta_gemm == 0u, "offline host reports 0 HW dispatches");
+            CHECK(rel_l2_err(y_out.data(), y_ref.data(), y_ref.size()) < 1e-3f &&
+                  max_abs_diff(y_out.data(), y_ref.data(), y_ref.size()) < 1e-3f,
+                  "tiled (64, 512, 512) BF16 GEMM parity < 1e-3");
+        }
+    }
+
+    // 2b. Multi-batch boundary shape: (M=70, N=256, K=256) BF16 (exercises 64 + 6 tail batch split)
+    {
+        const int64_t M = 70, N = 256, K = 256;
+        std::vector<uint16_t> x_bf16(static_cast<size_t>(M * K));
+        std::vector<uint16_t> w_bf16(static_cast<size_t>(N * K));
+        std::vector<float>    x_f32(static_cast<size_t>(M * K));
+        std::vector<float>    w_f32(static_cast<size_t>(N * K));
+        for (size_t i = 0u; i < x_bf16.size(); ++i) {
+            x_bf16[i] = f32_to_bf16(rand_uniform(&rng, -0.5f, 0.5f));
+            x_f32[i]  = bf16_to_f32(x_bf16[i]);
+        }
+        for (size_t i = 0u; i < w_bf16.size(); ++i) {
+            w_bf16[i] = f32_to_bf16(rand_uniform(&rng, -0.25f, 0.25f));
+            w_f32[i]  = bf16_to_f32(w_bf16[i]);
+        }
+        std::vector<float> y_out(static_cast<size_t>(M * N), 0.0f);
+        std::vector<float> y_ref(static_cast<size_t>(M * N), 0.0f);
+        ref_gemm_f32(M, N, K, x_f32.data(), w_f32.data(), nullptr, y_ref.data());
+
+        struct ggml_npu_kiln_stats st_before = {};
+        struct ggml_npu_kiln_stats st_after  = {};
+        CHECK(ggml_backend_npu_kiln_get_stats(be, &st_before), "get_stats before 70x256x256");
+
+        bool used_hw = false;
+        int rc = ggml_backend_npu_kiln_gemm(
+                be, M, N, K,
+                x_bf16.data(), GGML_NPU_KILN_ACT_BF16,
+                w_bf16.data(), GGML_NPU_KILN_W_BF16,
+                nullptr, nullptr, y_out.data(), &used_hw);
+        CHECK(rc == 0, "multi-batch (70, 256, 256) BF16 GEMM succeeded");
+        CHECK(ggml_backend_npu_kiln_get_stats(be, &st_after), "get_stats after 70x256x256");
+        if (info.npu_online) {
+            const uint64_t delta_hw = st_after.npu_hw_dispatches - st_before.npu_hw_dispatches;
+            CHECK(used_hw && delta_hw == 2u, "M=70 with batch_limit=64 must execute in exactly 2 batched submits");
             std::vector<float> ref_hw(static_cast<size_t>(M * N));
             ref_gemm_bf16(M, N, K, x_f32.data(), w_f32.data(), nullptr, ref_hw.data());
             CHECK(max_abs_diff(y_out.data(), ref_hw.data(), ref_hw.size()) < 2e-2f &&
                   cosine_similarity(y_out.data(), ref_hw.data(), ref_hw.size()) > 0.999f,
-                  "tiled (64, 512, 512) BF16 HW parity vs BF16 ref");
+                  "multi-batch (70, 256, 256) BF16 HW parity vs BF16 ref");
         } else {
             CHECK(rel_l2_err(y_out.data(), y_ref.data(), y_ref.size()) < 1e-3f &&
                   max_abs_diff(y_out.data(), y_ref.data(), y_ref.size()) < 1e-3f,
-                  "tiled (64, 512, 512) BF16 GEMM parity < 1e-3");
+                  "multi-batch (70, 256, 256) BF16 GEMM parity < 1e-3");
         }
     }
 
