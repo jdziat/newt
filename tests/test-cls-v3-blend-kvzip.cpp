@@ -314,6 +314,116 @@ int main() {
 
             std::printf("[PASS] 1d. Fast 10-file (15.5K tok) CacheBlend compose in %.2f ms (zero-copy hot_state alias + export verified, speedup=%.2fx)\n",
                         cb_ms, fcomp.compose_telemetry.estimated_ttft_speedup);
+
+            // 1e. Regression: 10-file out-of-order CacheBlend composition preserves reordered file-7
+            //     BUILD_MANIFEST_ID token span cleanly with primers == 1, recompute_ratio <= 0.20,
+            //     and non-empty token recovery via get_context_tokens().
+            {
+                llama_hkv_l4_config manifest_cfg;
+                manifest_cfg.l4_dir = (root / "manifest_canary_l4").string();
+                llama_cls_context_manager mmgr(manifest_cfg);
+
+                constexpr uint32_t kManifestFiles  = 10;
+                constexpr uint32_t kManifestPrimer = 64;
+                constexpr uint32_t kManifestBody   = 1540; // 64 + 10 * 1540 = 15,464 tokens
+                constexpr uint32_t kManifestOffset = kManifestBody / 2u;
+                // Distinct token sequence representing BUILD_MANIFEST_ID="NEWT_BUILD_49281"
+                // and RELEASE_REGION="US-WEST-7" embedded in file #7
+                const std::vector<int32_t> manifest_tokens = {
+                    849281, 849282, 849283, 849284, 849285, 849286, 849287, 849288,
+                    870001, 870002, 870003, 870004, 870005, 870006, 870007, 870008
+                };
+
+                std::vector<int32_t> mprimer(kManifestPrimer);
+                for (uint32_t t = 0; t < kManifestPrimer; ++t) {
+                    mprimer[t] = 61000 + static_cast<int32_t>(t);
+                }
+                std::vector<uint8_t> mstate(64u << 10, 0x4Du);
+
+                std::vector<std::string> manifest_cids;
+                manifest_cids.reserve(kManifestFiles);
+                for (uint32_t fi = 0; fi < kManifestFiles; ++fi) {
+                    std::vector<llama_cls_file_span> spans(2);
+                    spans[0].path        = "__deltanet_primer_64__";
+                    spans[0].pool_start  = 0;
+                    spans[0].pool_count  = 16;
+                    spans[0].token_start = 0;
+                    spans[0].token_count = kManifestPrimer;
+                    spans[0].token_est   = kManifestPrimer;
+                    spans[0].tokens      = mprimer;
+
+                    spans[1].path        = "src/service_mod_" + std::to_string(fi) + ".py";
+                    spans[1].pool_start  = 16;
+                    spans[1].pool_count  = kManifestBody / 4u;
+                    spans[1].token_start = kManifestPrimer;
+                    spans[1].token_count = kManifestBody;
+                    spans[1].token_est   = kManifestBody;
+                    spans[1].tokens.resize(kManifestBody);
+                    for (uint32_t t = 0; t < kManifestBody; ++t) {
+                        spans[1].tokens[t] = static_cast<int32_t>(20000 * (fi + 1) + t);
+                    }
+                    if (fi == 7u) {
+                        for (size_t k = 0; k < manifest_tokens.size(); ++k) {
+                            spans[1].tokens[kManifestOffset + k] = manifest_tokens[k];
+                        }
+                    }
+
+                    std::vector<int32_t> all_toks = mprimer;
+                    all_toks.insert(all_toks.end(), spans[1].tokens.begin(), spans[1].tokens.end());
+                    mstate[0] = static_cast<uint8_t>(fi + 1u);
+
+                    llama_cls_context_info ci;
+                    V3_CHECK(mmgr.register_gpu_context(spans, all_toks, mstate, 4, true, false, true, 8.0, ci, err));
+                    manifest_cids.push_back(ci.context_id);
+                }
+
+                // Out-of-order permutation moving file #7 from index 7 -> reordered position 1
+                const std::vector<std::string> reorder = {
+                    manifest_cids[0], manifest_cids[7], manifest_cids[2], manifest_cids[9], manifest_cids[4],
+                    manifest_cids[1], manifest_cids[8], manifest_cids[3], manifest_cids[6], manifest_cids[5]
+                };
+                llama_cls_context_info mcomp;
+                V3_CHECK(mmgr.compose_contexts_auto(reorder, 0.15f, /*is_hybrid_deltanet=*/true, mcomp, err));
+                V3_CHECK(mcomp.is_composed);
+
+                // Verify exactly 1 leading primer remains and 9 redundant primers were stripped
+                uint32_t primers = 0;
+                const llama_cls_file_span * file7_span = nullptr;
+                for (size_t si = 0; si < mcomp.files.size(); ++si) {
+                    if (llama_cacheblend_is_primer_span(mcomp.files[si].path)) {
+                        V3_CHECK(si == 0u);
+                        ++primers;
+                    }
+                    if (mcomp.files[si].path == "src/service_mod_7.py") {
+                        V3_CHECK(si == 2u); // index 0 = primer, index 1 = file 0, index 2 = reordered file 7
+                        file7_span = &mcomp.files[si];
+                    }
+                }
+                V3_CHECK(primers == 1u);
+                V3_CHECK(mcomp.files.size() == kManifestFiles + 1u);
+                V3_CHECK(mcomp.compose_telemetry.primer_tokens_stripped == (kManifestFiles - 1u) * kManifestPrimer);
+                V3_CHECK(mcomp.compose_telemetry.recompute_ratio <= 0.20f);
+                V3_CHECK(mcomp.compose_telemetry.recompute_ratio >= 0.14f);
+                V3_CHECK(file7_span != nullptr);
+                V3_CHECK(file7_span->token_start == kManifestPrimer + kManifestBody);
+                V3_CHECK(file7_span->token_count == kManifestBody);
+                V3_CHECK(file7_span->tokens.size() == kManifestBody);
+
+                // Verify non-empty composed token recovery preserves file-7's BUILD_MANIFEST_ID span bit-for-bit
+                std::vector<int32_t> recovered_tokens;
+                V3_CHECK(mmgr.get_context_tokens(mcomp.context_id, recovered_tokens));
+                V3_CHECK(!recovered_tokens.empty());
+                V3_CHECK(recovered_tokens.size() == mcomp.total_tokens);
+                V3_CHECK(recovered_tokens.size() == kManifestPrimer + kManifestFiles * kManifestBody);
+                for (size_t k = 0; k < manifest_tokens.size(); ++k) {
+                    V3_CHECK(file7_span->tokens[kManifestOffset + k] == manifest_tokens[k]);
+                    V3_CHECK(recovered_tokens[file7_span->token_start + kManifestOffset + k] == manifest_tokens[k]);
+                }
+
+                std::printf("[PASS] 1e. 10-file out-of-order CacheBlend preserves file-7 BUILD_MANIFEST_ID span (primers=%u, stripped=%u tok, recompute=%.2f%%, recovered=%zu tok)\n",
+                            primers, mcomp.compose_telemetry.primer_tokens_stripped,
+                            mcomp.compose_telemetry.recompute_ratio * 100.0f, recovered_tokens.size());
+            }
         }
     }
 

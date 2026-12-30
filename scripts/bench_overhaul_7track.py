@@ -555,6 +555,242 @@ KVZIP_QUERY = (
     "Do not omit any characters."
 )
 
+CACHEBLEND_BUILD_MANIFEST_ID = "NEWT_BUILD_49281"
+CACHEBLEND_RELEASE_REGION = "US-WEST-7"
+CACHEBLEND_REORDER = [0, 7, 2, 9, 4, 1, 8, 3, 6, 5]
+
+CACHEBLEND_QUERY = (
+    "From the repository source files above, report the exact values of "
+    "BUILD_MANIFEST_ID and RELEASE_REGION in the format:\n"
+    "BUILD_MANIFEST_ID=<val>\nRELEASE_REGION=<val>\n"
+    "Do not omit any characters."
+)
+
+
+def build_cacheblend_10file_corpus(
+    target_tokens: int = 15360,
+) -> tuple[list[dict[str, str]], list[dict[str, str]], str]:
+    """Build a deterministic 10-file (~15K tok) out-of-order corpus with a non-refusal engineering identifier in file #7."""
+    clamped_tokens = max(8192, min(20480, int(target_tokens)))
+    chars_per_token = 2.6
+    n_files = 10
+    chars_per_file = int(clamped_tokens * chars_per_token) // n_files
+
+    files_in_order: list[dict[str, str]] = []
+    for fidx in range(n_files):
+        header = f"# synthetic engineering module src/service_mod_{fidx}.py\n"
+        lines = [header]
+        cur_len = len(header)
+        block_idx = 0
+        manifest_inserted = False
+        while cur_len < chars_per_file:
+            if fidx == 7 and not manifest_inserted and cur_len >= chars_per_file // 2:
+                mline = (
+                    "# Authoritative deployment build manifest metadata for src/service_mod_7.py\n"
+                    f'BUILD_MANIFEST_ID = "{CACHEBLEND_BUILD_MANIFEST_ID}"\n'
+                    f'RELEASE_REGION = "{CACHEBLEND_RELEASE_REGION}"\n'
+                )
+                lines.append(mline)
+                cur_len += len(mline)
+                manifest_inserted = True
+            bline = (
+                f"def route_metric_{fidx}_{block_idx}(values: list[int], scale: int = {(block_idx % 7) + 1}) -> int:\n"
+                f"    return sum((v * scale + {(fidx + 1) * 19 + (block_idx % 11)}) % 997 for v in values)\n"
+            )
+            lines.append(bline)
+            cur_len += len(bline)
+            block_idx += 1
+        if fidx == 7 and not manifest_inserted:
+            lines.append(
+                f'BUILD_MANIFEST_ID = "{CACHEBLEND_BUILD_MANIFEST_ID}"\n'
+                f'RELEASE_REGION = "{CACHEBLEND_RELEASE_REGION}"\n'
+            )
+        files_in_order.append({"path": f"src/service_mod_{fidx}.py", "content": "".join(lines)})
+
+    reordered_files = [files_in_order[i] for i in CACHEBLEND_REORDER]
+    full_chunks = [
+        f"\n--- FILE: {f['path']} ---\n{f['content']}\n--- END FILE: {f['path']} ---\n"
+        for f in reordered_files
+    ]
+    return files_in_order, reordered_files, "".join(full_chunks) + "\n" + CACHEBLEND_QUERY
+
+
+def _run_cacheblend_e2e_on_server(
+    base_url: str,
+    target_tokens: int = 15360,
+) -> dict[str, Any]:
+    """Run 10-file out-of-order CacheBlend + EPIC E2E fidelity benchmark on an active server."""
+    files_in_order, reordered_files, full_reordered_prompt = build_cacheblend_10file_corpus(target_tokens)
+
+    # 1. Cold full 10-file prefill + query (enable_thinking=False)
+    st_cold_pre, cold_pre_resp, cold_pre_wall_s = http_json(
+        f"{base_url}/v1/contexts/prefill_files",
+        {"files": reordered_files, "compact_noise": False, "prime_deltanet": True},
+        timeout=300,
+    )
+    cold_pre_dict = cold_pre_resp if isinstance(cold_pre_resp, dict) else {}
+    cold_ctx_id = cold_pre_dict.get("context_id") if st_cold_pre == 200 else None
+
+    if cold_ctx_id:
+        cold_chat = chat_completion(
+            base_url,
+            CACHEBLEND_QUERY,
+            max_tokens=128,
+            extra={
+                "context_id": cold_ctx_id,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            timeout=300,
+        )
+        cold_e2e_s = cold_pre_wall_s + float(cold_chat.get("wall_s") or 0.0)
+    else:
+        cold_chat = chat_completion(
+            base_url,
+            full_reordered_prompt,
+            max_tokens=128,
+            extra={"chat_template_kwargs": {"enable_thinking": False}},
+            timeout=300,
+        )
+        cold_e2e_s = float(cold_chat.get("wall_s") or 0.0)
+
+    cold_answer = cold_chat.get("content") or cold_chat.get("content_tail") or ""
+    cold_canary_ok = (
+        bool(cold_chat.get("ok"))
+        and (CACHEBLEND_BUILD_MANIFEST_ID in cold_answer)
+        and (CACHEBLEND_RELEASE_REGION in cold_answer)
+    )
+
+    # 2. Per-file /v1/contexts/prefill_files -> out-of-order /v1/contexts/compose (blend_ratio=0.15) -> query
+    file_ids: list[str] = []
+    prefill_times: list[float] = []
+    for f in files_in_order:
+        st_f, resp_f, wall_f = http_json(
+            f"{base_url}/v1/contexts/prefill_files",
+            {"files": [f], "compact_noise": False, "prime_deltanet": True},
+            timeout=180,
+        )
+        prefill_times.append(round(wall_f, 3))
+        if st_f == 200 and isinstance(resp_f, dict) and resp_f.get("context_id"):
+            file_ids.append(resp_f["context_id"])
+
+    if len(file_ids) != len(files_in_order):
+        return {
+            "status": -1,
+            "error": f"prefilled only {len(file_ids)}/{len(files_in_order)} files",
+            "prefill_times_s": prefill_times,
+            "cold_e2e_s": round(cold_e2e_s, 4),
+            "cold_canary_ok": cold_canary_ok,
+            "compose_canary_ok": False,
+        }
+
+    reordered_ids = [file_ids[i] for i in CACHEBLEND_REORDER]
+    st_comp, comp_resp, comp_wall_s = http_json(
+        f"{base_url}/v1/contexts/compose",
+        {
+            "file_context_ids": reordered_ids,
+            "blend_ratio": 0.15,
+            "is_hybrid_deltanet": True,
+        },
+        timeout=180,
+    )
+    comp_dict = comp_resp if isinstance(comp_resp, dict) else {}
+    composed_ctx_id = comp_dict.get("context_id") if st_comp == 200 else None
+    comp_files = comp_dict.get("files") if isinstance(comp_dict.get("files"), list) else []
+    primers_retained = sum(
+        1 for f in comp_files
+        if isinstance(f, dict) and str(f.get("path", "")).startswith("__deltanet_primer")
+    )
+
+    if composed_ctx_id:
+        compose_chat = chat_completion(
+            base_url,
+            CACHEBLEND_QUERY,
+            max_tokens=128,
+            extra={
+                "context_id": composed_ctx_id,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            timeout=300,
+        )
+    else:
+        compose_chat = {"ok": False, "wall_s": 0.0, "error": f"compose failed (status={st_comp})"}
+
+    compose_e2e_s = comp_wall_s + float(compose_chat.get("wall_s") or 0.0)
+    compose_answer = compose_chat.get("content") or compose_chat.get("content_tail") or ""
+    compose_canary_ok = (
+        bool(compose_chat.get("ok"))
+        and (CACHEBLEND_BUILD_MANIFEST_ID in compose_answer)
+        and (CACHEBLEND_RELEASE_REGION in compose_answer)
+    )
+    e2e_speedup = round(cold_e2e_s / compose_e2e_s, 3) if (cold_e2e_s > 0.0 and compose_e2e_s > 0.0) else None
+    primer_tokens_stripped = comp_dict.get("primer_tokens_stripped")
+
+    return {
+        "status": st_comp,
+        "target_tokens": target_tokens,
+        "n_files": len(files_in_order),
+        "reorder": CACHEBLEND_REORDER,
+        "canary_file_index": 7,
+        "expected_build_manifest_id": CACHEBLEND_BUILD_MANIFEST_ID,
+        "expected_release_region": CACHEBLEND_RELEASE_REGION,
+        "total_tokens": comp_dict.get("total_tokens") or cold_pre_dict.get("total_tokens"),
+        "cold_prefill_status": st_cold_pre,
+        "cold_prefill_s": round(cold_pre_wall_s, 4),
+        "cold_chat_wall_s": cold_chat.get("wall_s"),
+        "cold_chat_prompt_ms": cold_chat.get("prompt_ms"),
+        "cold_e2e_s": round(cold_e2e_s, 4),
+        "cold_answer": cold_answer,
+        "cold_canary_ok": cold_canary_ok,
+        "prefill_times_s": prefill_times,
+        "compose_wall_s": round(comp_wall_s, 4),
+        "compose_chat_wall_s": compose_chat.get("wall_s"),
+        "compose_chat_prompt_ms": compose_chat.get("prompt_ms"),
+        "compose_e2e_s": round(compose_e2e_s, 4),
+        "compose_answer": compose_answer,
+        "compose_canary_ok": compose_canary_ok,
+        "canary_ok": bool(cold_canary_ok and compose_canary_ok),
+        "e2e_speedup": e2e_speedup,
+        "mode": comp_dict.get("mode"),
+        "primers": primers_retained,
+        "primers_stripped": primer_tokens_stripped,
+        "primer_tokens_stripped": primer_tokens_stripped,
+        "recompute_ratio": comp_dict.get("recompute_ratio"),
+        "recompute_tokens": comp_dict.get("recompute_tokens"),
+        "deltanet_prefix_reuse_tokens": comp_dict.get("deltanet_prefix_reuse_tokens"),
+        "deltanet_only_refresh_tokens": comp_dict.get("deltanet_only_refresh_tokens"),
+        "epic_sinks_suppressed": comp_dict.get("epic_sinks_suppressed"),
+        "estimated_ttft_speedup": comp_dict.get("estimated_ttft_speedup"),
+    }
+
+
+def bench_cacheblend_e2e(
+    args: argparse.Namespace,
+    server_bin: Path,
+    qwen4: Path | None,
+) -> dict[str, Any]:
+    """Standalone 10-file (~15K tok) out-of-order CacheBlend + EPIC non-refusal E2E fidelity benchmark."""
+    if not qwen4:
+        return {"skipped": "Qwen4 model not found"}
+    target_tokens = int(getattr(args, "cacheblend_target_tokens", 15360))
+    ctx_size = max(24576, target_tokens + 4096)
+    srv_flags = [
+        "-m", str(qwen4),
+        "-ngl", "99",
+        "-fa", "on",
+        "-np", "1",
+        "-c", str(ctx_size),
+        "-b", "512",
+        "-ub", "128",
+        "--jinja",
+        "--ctx-checkpoints", "4",
+    ]
+    if args.platform == "strix":
+        srv_flags = ["-dev", "KILN0", "-ot", "per_layer_token_embd=CPU", *srv_flags]
+    elif args.platform == "rdna4":
+        srv_flags = ["-dev", "KILN0", *srv_flags]
+    with ManagedServer(server_bin, srv_flags, ready_timeout=180) as srv:
+        return _run_cacheblend_e2e_on_server(srv.url, target_tokens=target_tokens)
+
 
 def build_kvzip_needle_haystack(target_tokens: int = 24576) -> tuple[list[dict[str, str]], str]:
     """Build a deterministic 24K-32K synthetic needle-in-a-haystack multi-file context."""
@@ -751,9 +987,25 @@ def bench_track5_hybrid_cls(args: argparse.Namespace, server_bin: Path, qwen4: P
     if not qwen4:
         return {"skipped": "Qwen4 model not found"}
     out: dict[str, Any] = {}
-    base_srv_flags = ["-m", str(qwen4), *platform_server_flags(args.platform)]
+    target_tokens = int(getattr(args, "cacheblend_target_tokens", 15360))
+    ctx_size = max(24576, target_tokens + 4096)
+    base_srv_flags = [
+        "-m", str(qwen4),
+        "-ngl", "99",
+        "-fa", "on",
+        "-np", "1",
+        "-c", str(ctx_size),
+        "-b", "512",
+        "-ub", "128",
+        "--jinja",
+        "--ctx-checkpoints", "4",
+    ]
+    if args.platform == "strix":
+        base_srv_flags = ["-dev", "KILN0", "-ot", "per_layer_token_embd=CPU", *base_srv_flags]
+    elif args.platform == "rdna4":
+        base_srv_flags = ["-dev", "KILN0", *base_srv_flags]
 
-    with ManagedServer(server_bin, base_srv_flags) as srv:
+    with ManagedServer(server_bin, base_srv_flags, ready_timeout=180) as srv:
         # DeepConf OFF vs ON (brake threshold 5.0)
         deepconf_res: dict[str, Any] = {}
         for label, extra in [("off", {}), ("brake_5_0", {"deepconf_brake_threshold": 5.0})]:
@@ -771,40 +1023,8 @@ def bench_track5_hybrid_cls(args: argparse.Namespace, server_bin: Path, qwen4: P
             deepconf_res[label] = {"total_tokens": total_tok, "correct": correct, "total": len(DEEPCONF_PROBLEMS), "runs": runs}
         out["deepconf"] = deepconf_res
 
-        # CacheBlend + EPIC multi-file compose
-        file_ids = []
-        prefill_times = []
-        for idx in range(5):
-            body = f"# module mod_{idx}.py\n" + "\n".join(
-                f"def fn_{idx}_{j}(x: int) -> int:\n    return (x * {j + 3} + {idx * 17}) % 997\n"
-                for j in range(30)
-            )
-            st, resp, wall_s = http_json(
-                f"{srv.url}/v1/contexts/prefill_files",
-                {"files": [{"path": f"mod_{idx}.py", "content": body}]},
-            )
-            prefill_times.append(round(wall_s, 3))
-            if st == 200 and isinstance(resp, dict) and resp.get("context_id"):
-                file_ids.append(resp["context_id"])
-
-        if len(file_ids) == 5:
-            reordered = [file_ids[0], file_ids[3], file_ids[1], file_ids[4], file_ids[2]]
-            st, resp, wall_s = http_json(
-                f"{srv.url}/v1/contexts/compose",
-                {"file_context_ids": reordered, "blend_ratio": 0.15},
-            )
-            out["cacheblend_compose"] = {
-                "status": st,
-                "prefill_times_s": prefill_times,
-                "compose_wall_s": round(wall_s, 3),
-                "mode": resp.get("mode") if isinstance(resp, dict) else None,
-                "recompute_ratio": resp.get("recompute_ratio") if isinstance(resp, dict) else None,
-                "recompute_tokens": resp.get("recompute_tokens") if isinstance(resp, dict) else None,
-                "deltanet_prefix_reuse_tokens": resp.get("deltanet_prefix_reuse_tokens") if isinstance(resp, dict) else None,
-                "deltanet_only_refresh_tokens": resp.get("deltanet_only_refresh_tokens") if isinstance(resp, dict) else None,
-                "primer_tokens_stripped": resp.get("primer_tokens_stripped") if isinstance(resp, dict) else None,
-                "epic_sinks_suppressed": resp.get("epic_sinks_suppressed") if isinstance(resp, dict) else None,
-            }
+        # CacheBlend + EPIC 10-file out-of-order E2E fidelity benchmark (~15K tokens, non-refusal canary)
+        out["cacheblend_compose"] = _run_cacheblend_e2e_on_server(srv.url, target_tokens=target_tokens)
 
     out["kvzip_long_ctx"] = bench_kvzip_long_ctx(args, server_bin, qwen4)
 
@@ -834,9 +1054,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--platform", choices=["strix", "rdna4", "blackwell", "apple"], required=True, help="Target hardware profile")
     p.add_argument("--bin-dir", type=Path, default=Path("./build/bin"), help="Directory containing llama binaries")
     p.add_argument("--model-dir", type=Path, default=Path.home() / "models", help="Directory containing GGUF models")
-    p.add_argument("--tracks", default="1,2,3,4,5,6,7", help="Comma-separated list of tracks to run (default: 1,2,3,4,5,6,7)")
+    p.add_argument("--tracks", default=None, help="Comma-separated list of tracks to run (default: 1,2,3,4,5,6,7; omitted when running standalone flags)")
     p.add_argument("--kvzip-long-ctx", action="store_true", help="Run the 24K-32K KVzip + OSCAR2 + StateQuant RULER/needle A/B suite")
     p.add_argument("--kvzip-target-tokens", type=int, default=24576, help="Target synthetic needle context length in tokens (24K-32K, default: 24576)")
+    p.add_argument("--cacheblend-e2e", action="store_true", help="Run standalone 10-file (~15K tok) out-of-order CacheBlend + EPIC non-refusal E2E fidelity benchmark")
+    p.add_argument("--cacheblend-target-tokens", type=int, default=15360, help="Target 10-file CacheBlend E2E context length in tokens (default: 15360)")
     p.add_argument("--out", type=Path, required=True, help="Output JSON path")
     return p.parse_args()
 
@@ -873,7 +1095,10 @@ def has_benchmark_failure(obj: Any) -> bool:
 def main() -> int:
     args = parse_args()
     try:
-        tracks = parse_tracks(args.tracks)
+        if args.tracks is None:
+            tracks = set() if (args.kvzip_long_ctx or args.cacheblend_e2e) else {1, 2, 3, 4, 5, 6, 7}
+        else:
+            tracks = parse_tracks(args.tracks)
     except ValueError as exc:
         print(f"ERROR: invalid --tracks value: {exc}", file=sys.stderr)
         return 2
@@ -914,8 +1139,11 @@ def main() -> int:
         results["track4_agentic"] = bench_track4_agentic(args, server_bin, qwen4)
     if 5 in tracks:
         results["track5_hybrid_cls_v3"] = bench_track5_hybrid_cls(args, server_bin, qwen4)
-    elif args.kvzip_long_ctx:
-        results["kvzip_long_ctx"] = bench_kvzip_long_ctx(args, server_bin, qwen4)
+    else:
+        if args.kvzip_long_ctx:
+            results["kvzip_long_ctx"] = bench_kvzip_long_ctx(args, server_bin, qwen4)
+        if args.cacheblend_e2e:
+            results["cacheblend_e2e"] = bench_cacheblend_e2e(args, server_bin, qwen4)
     if 6 in tracks:
         results["track6_video_vision"] = bench_track6_video_vision(args.bin_dir)
     if 7 in tracks:
