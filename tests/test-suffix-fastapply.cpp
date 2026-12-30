@@ -432,6 +432,112 @@ static void test_fastapply_deltanet_rollback_and_adaptive_cursor() {
     llama_suffix_tree_destroy(tree);
 }
 
+// 3c. Realistic 600-token file edit wrapped in ```python\n ... \n``` with 2 localized edits:
+//     verifies >= 35 tok/pass average, >= 95% acceptance, max_win >= 64, and exact lossless output!
+static void test_fastapply_600tok_fenced_edit_128win() {
+    std::printf("--- [3c] FastApply 600-token fenced edit (```python\\n...\\n```): >= 35 tok/pass, >= 95%% accept, max_win >= 64 ---\n");
+
+    const std::vector<int32_t> fence_open  = { 101, 102, 103 }; // ```python\n
+    const std::vector<int32_t> fence_close = { 104, 105 };      // \n```
+
+    // 600-token source file (prediction.content -- unfenced, just like OpenAI FastApply)
+    constexpr int32_t kFileLen = 600;
+    std::vector<int32_t> predicted_file(kFileLen);
+    for (int32_t i = 0; i < kFileLen; ++i) {
+        predicted_file[static_cast<size_t>(i)] = 5000 + i;
+    }
+
+    // Prompt contains the original file wrapped inside ```python\n ... \n``` (like EDIT_PROMPT)
+    std::vector<int32_t> prompt_tokens = { 50, 51, 52, 53 };
+    prompt_tokens.insert(prompt_tokens.end(), fence_open.begin(), fence_open.end());
+    prompt_tokens.insert(prompt_tokens.end(), predicted_file.begin(), predicted_file.end());
+    prompt_tokens.insert(prompt_tokens.end(), fence_close.begin(), fence_close.end());
+
+    // Target output: ```python\n + 600-token file with 2 localized edits (mirroring EDIT_ORIGINAL_FILE:
+    //   edit 1 mid-file inside get() at [340..342), edit 2 near EOF adding stats() at [588..590)) + \n```
+    std::vector<int32_t> target_truth;
+    target_truth.insert(target_truth.end(), fence_open.begin(), fence_open.end());
+    target_truth.insert(target_truth.end(), predicted_file.begin(), predicted_file.begin() + 340);
+    target_truth.push_back(97001);
+    target_truth.push_back(97002);
+    target_truth.insert(target_truth.end(), predicted_file.begin() + 342, predicted_file.begin() + 588);
+    target_truth.push_back(98001);
+    target_truth.push_back(98002);
+    target_truth.insert(target_truth.end(), predicted_file.begin() + 590, predicted_file.end());
+    target_truth.insert(target_truth.end(), fence_close.begin(), fence_close.end());
+
+    llama_suffix_tree * tree = llama_suffix_tree_create(nullptr);
+    llama_suffix_tree_sync_source(tree, LLAMA_SUFFIX_SRC_PROMPT, prompt_tokens.data(), prompt_tokens.size());
+    llama_suffix_tree_append(tree, LLAMA_SUFFIX_SRC_PREDICTION, predicted_file.data(), predicted_file.size());
+
+    std::vector<int32_t> generated;
+    generated.reserve(target_truth.size());
+    generated.push_back(target_truth[0]); // first token from prompt-eval forward pass
+
+    int32_t forward_passes  = 1;
+    int32_t total_drafted   = 0;
+    int32_t total_accepted  = 0;
+    int32_t max_window_seen = 0;
+    bool    saw_locked      = false;
+
+    while (generated.size() < target_truth.size()) {
+        llama_suffix_match m{};
+        const size_t tail_len = std::min<size_t>(generated.size(), 64u);
+        const bool has_draft  = llama_suffix_tree_lookup(
+                tree, generated.data() + (generated.size() - tail_len), tail_len,
+                LLAMA_SUFFIX_MAX_DRAFT_TOKENS, &m);
+
+        ++forward_passes;
+
+        const bool use_draft = has_draft && m.n_draft > 0 &&
+                ((m.source == LLAMA_SUFFIX_SRC_PREDICTION && m.confidence >= 0.50f) ||
+                 (m.source != LLAMA_SUFFIX_SRC_PREDICTION && m.match_len >= 2 && m.confidence >= 0.65f));
+
+        if (use_draft) {
+            if (llama_suffix_tree_pred_locked(tree)) {
+                saw_locked = true;
+            }
+            const int32_t n_draft = (m.source == LLAMA_SUFFIX_SRC_PREDICTION)
+                    ? m.n_draft
+                    : std::min<int32_t>(m.n_draft, 32);
+            max_window_seen = std::max(max_window_seen, n_draft);
+            total_drafted  += n_draft;
+
+            int32_t n_acc = 0;
+            for (int32_t i = 0; i < n_draft && generated.size() < target_truth.size(); ++i) {
+                const int32_t true_tok = target_truth[generated.size()];
+                if (m.draft_tokens[i] == true_tok) {
+                    generated.push_back(true_tok);
+                    ++n_acc;
+                } else {
+                    generated.push_back(true_tok); // exact lossless correction token
+                    break;
+                }
+            }
+            if (n_acc == n_draft && generated.size() < target_truth.size()) {
+                generated.push_back(target_truth[generated.size()]); // full-accept bonus token
+            }
+            total_accepted += n_acc;
+            llama_suffix_tree_observe(tree, &m, n_acc);
+        } else {
+            generated.push_back(target_truth[generated.size()]);
+        }
+    }
+
+    const double tok_per_pass = static_cast<double>(generated.size()) / static_cast<double>(forward_passes);
+    const double accept_rate  = total_drafted > 0 ? (100.0 * total_accepted / total_drafted) : 0.0;
+    std::printf("  600-tok fenced FastApply: %zu tok in %d passes (%.1f tok/pass), accept=%d/%d (%.1f%%), max_win=%d\n",
+                generated.size(), forward_passes, tok_per_pass, total_accepted, total_drafted, accept_rate, max_window_seen);
+
+    CHECK(generated == target_truth, "600-tok fenced FastApply output matches target truth bit-for-bit");
+    CHECK(tok_per_pass >= 35.0, "600-tok fenced FastApply achieves >= 35 tok/pass average");
+    CHECK(accept_rate >= 95.0, "600-tok fenced FastApply achieves >= 95% acceptance");
+    CHECK(max_window_seen >= 64, "600-tok fenced FastApply adaptive window ramps to >= 64");
+    CHECK(saw_locked, "FastApply prediction cursor reports locked state on matching spans");
+
+    llama_suffix_tree_destroy(tree);
+}
+
 // 4. SP-MoE + Cascade dynamic K controller across varying MoE expert counts + expert cap & prefetch hints
 static void test_spmoe_cascade_controller() {
     std::printf("--- [4] SP-MoE Cascade dynamic K controller, expert cap CLI/env & prefetch hints ---\n");
@@ -614,11 +720,17 @@ static void test_prediction_n_outputs_max_clamping() {
             /*n_draft_max=*/ 4096, /*n_ubatch=*/ 128, /*n_outputs_max=*/ 1, /*n_outputs_max_per_seq=*/ 1);
     CHECK(d_nospec == 0 && (1 + d_nospec) <= 1, "n_outputs_max=1 clamps draft safely to 0 (never SIGABRT)");
 
-    // Case C: FastApply reserved context (`-ub 128`, `n_outputs_max = 33`, `n_outputs_max_per_seq = 33`)
-    const int32_t d_fa = task_params::clamp_prediction_draft_len(
-            /*n_draft_max=*/ 4096, /*n_ubatch=*/ 128, /*n_outputs_max=*/ 33, /*n_outputs_max_per_seq=*/ 33);
-    CHECK(d_fa == 32 && (1 + d_fa) <= 33 && (1 + d_fa) <= 128,
-          "FastApply reserved n_outputs_max=33 allows full 32-token draft safely");
+    // Case C: FastApply reserved context (`-ub 128`, `n_outputs_max = 128`, `n_outputs_max_per_seq = 128`)
+    const int32_t d_fa128 = task_params::clamp_prediction_draft_len(
+            /*n_draft_max=*/ 4096, /*n_ubatch=*/ 128, /*n_outputs_max=*/ 128, /*n_outputs_max_per_seq=*/ 128);
+    CHECK(d_fa128 == 127 && (1 + d_fa128) <= 128,
+          "FastApply reserved n_outputs_max=128 with -ub 128 allows 127-token draft safely");
+
+    // Case C2: FastApply wide ubatch (`-ub 512`, `n_outputs_max = 129`, `n_outputs_max_per_seq = 129`)
+    const int32_t d_fa129 = task_params::clamp_prediction_draft_len(
+            /*n_draft_max=*/ 4096, /*n_ubatch=*/ 512, /*n_outputs_max=*/ 129, /*n_outputs_max_per_seq=*/ 129);
+    CHECK(d_fa129 == 128 && (1 + d_fa129) <= 129 && (1 + d_fa129) <= 512,
+          "FastApply reserved n_outputs_max=129 with -ub 512 allows full 128-token draft safely");
 
     // Case D: Small `-ub 16` overrides larger `n_outputs_max = 64`
     const int32_t d_ub = task_params::clamp_prediction_draft_len(
@@ -627,9 +739,138 @@ static void test_prediction_n_outputs_max_clamping() {
 
     // Case E: Multi-slot remaining batch output budget (`outputs_budget_rem = 5`)
     const int32_t d_multi = task_params::clamp_prediction_draft_len(
-            /*n_draft_max=*/ 32, /*n_ubatch=*/ 128, /*n_outputs_max=*/ 33, /*n_outputs_max_per_seq=*/ 33,
+            /*n_draft_max=*/ 32, /*n_ubatch=*/ 128, /*n_outputs_max=*/ 129, /*n_outputs_max_per_seq=*/ 129,
             /*outputs_budget_rem=*/ 5);
     CHECK(d_multi == 5, "multi-slot output budget strictly caps draft length to remaining budget");
+}
+
+// 7. Parallel multi-slot sampling determinism + OpenAI `n > 1` (G=8) task fan-out parsing
+static void test_parallel_sampling_determinism_and_n_fanout() {
+    std::printf("--- [7] Parallel multi-slot sampling determinism & OpenAI n=8 RLVR fan-out ---\n");
+
+    // (A) OpenAI `n` / `n_cmpl` parsing & G=8 child fan-out verification
+    CHECK(task_params::parse_n_completions(json::object()) == 1, "default n == 1");
+    CHECK(task_params::parse_n_completions(json{{"n", 8}}) == 8, "OpenAI n=8 parsed cleanly");
+    CHECK(task_params::parse_n_completions(json{{"n_cmpl", 16}}) == 16, "n_cmpl=16 parsed cleanly");
+    bool threw_zero = false;
+    try { task_params::parse_n_completions(json{{"n", 0}}); } catch (const std::invalid_argument &) { threw_zero = true; }
+    CHECK(threw_zero, "n=0 rejected cleanly");
+    bool threw_neg = false;
+    try { task_params::parse_n_completions(json{{"n", -3}}); } catch (const std::invalid_argument &) { threw_neg = true; }
+    CHECK(threw_neg, "negative n rejected cleanly");
+
+    server_task parent(SERVER_TASK_TYPE_COMPLETION);
+    parent.id                   = 100;
+    parent.index                = 0;
+    parent.params.n_cmpl        = 8;
+    parent.params.sampling.seed = 42;
+    parent.tokens               = server_tokens(llama_tokens{ 1, 2, 3, 4, 5 }, false);
+    for (int j = 0; j < parent.params.n_cmpl - 1; ++j) {
+        parent.add_child(parent.id, 101 + j);
+    }
+    CHECK(parent.is_parent() && parent.child_tasks.size() == 7u, "n=8 creates 7 child tasks under parent");
+    for (size_t j = 0; j < parent.child_tasks.size(); ++j) {
+        const auto & c = parent.child_tasks[j];
+        CHECK(c.is_child() && c.id_parent == parent.id, "child references parent id");
+        CHECK(c.index == j + 1u, "child choice index is strictly 1..7");
+        CHECK(c.params.sampling.seed == 42u + static_cast<uint32_t>(j + 1u),
+              "child gets independent RNG seed = seed + k");
+        CHECK(c.tokens.size() == parent.tokens.size(), "child shares identical prompt token prefix");
+    }
+
+    // (B) Parallel threadpool multi-slot sampling determinism vs serial sampling
+    const std::filesystem::path vocab_path =
+            std::filesystem::path(__FILE__).parent_path().parent_path() / "models" / "ggml-vocab-llama-bpe.gguf";
+    CHECK(std::filesystem::exists(vocab_path), "ggml-vocab-llama-bpe.gguf exists");
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(vocab_path.string().c_str(), mparams);
+    CHECK(model != nullptr, "vocab-only model loaded for parallel sampling determinism test");
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int32_t n_vocab     = llama_vocab_n_tokens(vocab);
+    CHECK(n_vocab > 1000, "vocab has > 1000 tokens");
+
+    constexpr size_t kSlots = 16;
+    constexpr int    kSteps = 8;
+
+    std::vector<common_sampler *> ser_smpls(kSlots, nullptr);
+    std::vector<common_sampler *> par_smpls(kSlots, nullptr);
+    std::vector<bool>             pure_greedy(kSlots, false);
+    std::vector<std::vector<llama_token_data>> ser_scratch(kSlots);
+    std::vector<std::vector<llama_token_data>> par_scratch(kSlots);
+
+    for (size_t s = 0; s < kSlots; ++s) {
+        common_params_sampling sp;
+        if (s < 4) {
+            sp.temp = 0.0f; // pure greedy fast path (0 copies of n_vocab)
+        } else {
+            sp.temp  = 0.85f;
+            sp.top_k = 40;
+            sp.top_p = 0.95f;
+            sp.min_p = 0.05f;
+            sp.seed  = 1000u + static_cast<uint32_t>(s);
+        }
+        pure_greedy[s] = server_sampling_is_pure_greedy(sp);
+        ser_smpls[s]   = common_sampler_init(model, sp);
+        par_smpls[s]   = common_sampler_init(model, sp);
+        CHECK(ser_smpls[s] != nullptr && par_smpls[s] != nullptr, "paired samplers initialized");
+    }
+    CHECK(pure_greedy[0] && !pure_greedy[4], "pure_greedy classifier distinguishes greedy vs stochastic");
+
+    // Pre-generate realistic logit rows for kSlots
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> dist(0.0f, 3.0f);
+    std::vector<std::vector<float>> logits(kSlots, std::vector<float>(static_cast<size_t>(n_vocab)));
+    for (size_t s = 0; s < kSlots; ++s) {
+        for (int32_t v = 0; v < n_vocab; ++v) {
+            logits[s][static_cast<size_t>(v)] = dist(rng);
+        }
+    }
+
+    server_parallel_sampler_pool pool(4);
+    int total_matched = 0;
+    int total_checked = 0;
+
+    for (int step = 0; step < kSteps; ++step) {
+        // Perturb a few top logits each step so distributions vary
+        for (size_t s = 0; s < kSlots; ++s) {
+            logits[s][static_cast<size_t>((step * 97 + s * 31) % static_cast<size_t>(n_vocab))] += 6.0f;
+        }
+
+        std::vector<llama_token> ser_ids(kSlots, LLAMA_TOKEN_NULL);
+        std::vector<llama_token> par_ids(kSlots, LLAMA_TOKEN_NULL);
+
+        for (size_t s = 0; s < kSlots; ++s) {
+            ser_ids[s] = server_sample_logits_direct(
+                    ser_smpls[s], logits[s].data(), n_vocab, pure_greedy[s], ser_scratch[s]);
+        }
+
+        pool.parallel_for(kSlots, [&](size_t s) {
+            par_ids[s] = server_sample_logits_direct(
+                    par_smpls[s], logits[s].data(), n_vocab, pure_greedy[s], par_scratch[s]);
+        });
+
+        for (size_t s = 0; s < kSlots; ++s) {
+            ++total_checked;
+            if (par_ids[s] == ser_ids[s] && ser_ids[s] != LLAMA_TOKEN_NULL) {
+                ++total_matched;
+            }
+            common_sampler_accept(ser_smpls[s], ser_ids[s], true);
+            common_sampler_accept(par_smpls[s], par_ids[s], true);
+        }
+    }
+
+    std::printf("  Parallel sampling determinism: %d/%d exact token matches across %zu slots x %d steps (workers=%zu)\n",
+                total_matched, total_checked, kSlots, kSteps, pool.active_workers());
+    CHECK(total_matched == total_checked, "parallel threadpool sampling matches serial sampling bit-for-bit");
+    CHECK(pool.active_workers() >= 2, "reusable worker threadpool spawned persistent workers");
+
+    for (size_t s = 0; s < kSlots; ++s) {
+        common_sampler_free(ser_smpls[s]);
+        common_sampler_free(par_smpls[s]);
+    }
+    llama_model_free(model);
 }
 #endif
 
@@ -638,10 +879,12 @@ int main() {
     test_multisource_priority_and_cls_ingest();
     test_fastapply_lossless_verification();
     test_fastapply_deltanet_rollback_and_adaptive_cursor();
+    test_fastapply_600tok_fenced_edit_128win();
     test_spmoe_cascade_controller();
 #ifdef TEST_WITH_SERVER
     test_prediction_content_dos_caps();
     test_prediction_n_outputs_max_clamping();
+    test_parallel_sampling_determinism_and_n_fanout();
 #endif
 
     std::printf("\n=== test-suffix-fastapply: %d passed, %d failed ===\n", g_pass, g_fail);

@@ -151,12 +151,12 @@ static common_speculative_output_limits server_output_limits(const common_params
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
 
     // Always reserve enough output capacity for OpenAI `prediction.content` (FastApply) drafting
-    // up to 32 draft tokens (+1 anchor = 33 outputs) bounded by n_ubatch and n_batch, even when
+    // up to 128 draft tokens (+1 anchor = 129 outputs) bounded by n_ubatch and n_batch, even when
     // the server is launched without `--spec-type` or with small `--spec-draft-n-max` (e.g. MTP=2).
     const int32_t ubatch_eff = params.n_ubatch > 0
             ? std::min<int32_t>(params.n_ubatch, params.n_batch)
             : params.n_batch;
-    const int32_t fastapply_per_seq = std::min<int32_t>(ubatch_eff, 33);
+    const int32_t fastapply_per_seq = std::min<int32_t>(ubatch_eff, 129);
     result.per_seq = std::min<int32_t>(params.n_batch, std::max<int32_t>(result.per_seq, fastapply_per_seq));
     result.total   = std::min<int32_t>(params.n_batch, std::max<int32_t>(result.total, result.per_seq));
 
@@ -449,6 +449,7 @@ struct server_slot {
     bool               spec_draft_from_prediction = false;
     bool               ctx_tgt_can_seq_rm         = false;
     bool               ctx_tgt_can_ckpt_rollback  = false;
+    bool               spec_ckpt_full_flags       = false;
     int32_t            pred_accepted_tokens       = 0;
     int32_t            pred_rejected_tokens       = 0;
     size_t             pred_replay_orig_draft     = 0;
@@ -456,6 +457,10 @@ struct server_slot {
     uint64_t           ff_tokens_injected         = 0;
     uint64_t           ff_jumps                   = 0;
     bool               llg_grammar_cache_hit      = false;
+    // Batched rollout sampling telemetry & thread-local reusable scratch buffer (zero per-step allocs)
+    int32_t            n_batch_slots_max          = 1;
+    int64_t            t_sampling_us              = 0;
+    std::vector<llama_token_data> sample_cur_buf;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -713,6 +718,7 @@ struct server_slot {
         }
         suffix_draft_active        = false;
         spec_draft_from_prediction = false;
+        spec_ckpt_full_flags       = false;
         pred_accepted_tokens       = 0;
         pred_rejected_tokens       = 0;
         pred_replay_orig_draft     = 0;
@@ -720,6 +726,8 @@ struct server_slot {
         ff_tokens_injected         = 0;
         ff_jumps                   = 0;
         llg_grammar_cache_hit      = false;
+        n_batch_slots_max          = 1;
+        t_sampling_us              = 0;
         if (suffix_tree) {
             llama_suffix_tree_clear_source(suffix_tree.get(), LLAMA_SUFFIX_SRC_PREDICTION);
             llama_suffix_tree_clear_source(suffix_tree.get(), LLAMA_SUFFIX_SRC_PROMPT);
@@ -1351,7 +1359,7 @@ struct server_slot {
         other.shares_cells = true;
     }
 
-    bool copy_state_to(server_slot & other, bool tp = false) const {
+    bool copy_state_to(server_slot & other, bool tp = false) {
 
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
 
@@ -1360,11 +1368,13 @@ struct server_slot {
             llama_memory_t m = llama_get_memory(ctx_tgt);
             if (!llama_memory_seq_cp_prefix(m, id, other.id, llama_memory_seq_pos_max(m, id) + 1)) {
                 return false;
-                return true;
-    }
+            }
         } else {
             mem.seq_cp(id, other.id, -1, -1);
         }
+
+        shares_cells       = true;
+        other.shares_cells = true;
 
         other.i_batch = i_batch;
 
@@ -1628,6 +1638,9 @@ private:
     std::unique_ptr<llama_spmoe_controller, void (*)(llama_spmoe_controller *)> spmoe_ctrl{
         nullptr, &llama_spmoe_controller_destroy
     };
+
+    // Reusable C++17 worker threadpool for parallel multi-slot sampling in batched decode
+    server_parallel_sampler_pool sample_pool;
 
     bool add_bos_token = true;
 
@@ -2301,7 +2314,15 @@ private:
 
         const bool tgt_can_ckpt_rollback =
                 (llama_get_memory(ctx_tgt) != nullptr) &&
-                (llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) > 0);
+                (llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) > 0 ||
+                 llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_NONE) > 0 ||
+                 params_base.n_ctx_checkpoints > 0);
+        SRV_INF("FastApply prediction rollback: seq_rm_type=%d, can_seq_rm=%d, can_ckpt_rollback=%d, n_outputs_max=%d, n_outputs_max_per_seq=%d\n",
+                (int) ctx_tgt_seq_rm_type,
+                (int) (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO),
+                (int) tgt_can_ckpt_rollback,
+                params_base.n_outputs_max,
+                params_base.n_outputs_max_per_seq);
 
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
@@ -3419,6 +3440,9 @@ private:
             use_backend_sampling &= !(params_base.inkling_exit_entropy > 0.0f && slots.size() == 1);
             use_backend_sampling &= !task.params.has_prediction;
             use_backend_sampling &= !task.params.llg_jump_forward;
+            // For n > 1 shared-prefix forks (G=8 RLVR rollouts), sibling slots sample independently
+            // from the shared prefill logit row using distinct RNG seeds (seed + k).
+            use_backend_sampling &= (task.params.n_cmpl <= 1);
 
             if (slot.smpl) {
                 // Gate GBNF rollback snapshotting strictly on speculative / FastApply tasks (0 clones otherwise).
@@ -3484,13 +3508,13 @@ private:
                 }
             }
             if (spec) {
+                // Keep FastApply prediction.content owned exclusively by slot.suffix_tree
+                // (up to 128-token adaptive window) so spec cleanly serves as edit-hunk fallback
+                // without conflicting prediction cursors or MoE K-cap throttling.
                 common_speculative_clear_prediction(spec.get(), slot.id);
                 if (!task.params.cls_prefix_tokens.empty()) {
                     llama_tokens cls_toks(task.params.cls_prefix_tokens.begin(), task.params.cls_prefix_tokens.end());
                     common_speculative_seed_cls_spans(spec.get(), slot.id, cls_toks);
-                }
-                if (task.params.has_prediction && !task.params.prediction_tokens.empty()) {
-                    common_speculative_seed_prediction(spec.get(), slot.id, task.params.prediction_tokens);
                 }
             }
 
@@ -3941,6 +3965,8 @@ private:
         res->llg_ff_tokens_injected     = slot.ff_tokens_injected;
         res->llg_ff_jumps               = slot.ff_jumps;
         res->llg_grammar_cache_hit      = slot.llg_grammar_cache_hit;
+        res->n_batch_slots              = slot.n_batch_slots_max;
+        res->sampling_ms                = (double) slot.t_sampling_us / 1000.0;
         res->has_new_line               = slot.has_new_line;
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
@@ -6478,6 +6504,84 @@ private:
 
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
+        std::vector<server_slot *> pred_drafted;
+
+        const int32_t ctx_out_max     = params_base.n_outputs_max > 0 ? params_base.n_outputs_max : (int32_t) llama_n_batch(ctx_tgt);
+        const int32_t ctx_out_per_seq = params_base.n_outputs_max_per_seq > 0 ? params_base.n_outputs_max_per_seq : ctx_out_max;
+        const int32_t ctx_ubatch      = (int32_t) llama_n_ubatch(ctx_tgt);
+
+        auto try_fastapply_prediction_draft = [&](server_slot & slot, int32_t max_budget_rem, bool allow_non_pred_fallback) -> bool {
+            if (!slot.spec_draft.empty()) {
+                return false;
+            }
+            slot.suffix_draft_active        = false;
+            slot.spec_draft_from_prediction = false;
+            if (!slot.can_prediction_speculate() || !slot.suffix_tree || !slot.ff_batch_tokens.empty()) {
+                return false;
+            }
+
+            const int32_t batch_rem_cap = std::max<int32_t>(0, batch.n_tokens_alloc - batch.size() - 1);
+            const int32_t k_cap = std::min<int32_t>({
+                    LLAMA_SUFFIX_MAX_DRAFT_TOKENS,
+                    batch_rem_cap,
+                    task_params::clamp_prediction_draft_len(
+                            slot.get_n_draft_max(),
+                            ctx_ubatch, ctx_out_max, ctx_out_per_seq, max_budget_rem)
+            });
+            if (k_cap <= 0) {
+                return false;
+            }
+
+            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+            llama_suffix_tree_sync_source(
+                    slot.suffix_tree.get(),
+                    LLAMA_SUFFIX_SRC_PROMPT,
+                    slot.spec_prompt.data(),
+                    slot.spec_prompt.size());
+
+            const size_t tail_n  = std::min<size_t>(slot.spec_prompt.size(), 64u);
+            const size_t start_i = slot.spec_prompt.size() - tail_n;
+            int32_t ctx_buf[65];
+            for (size_t j = 0; j < tail_n; ++j) {
+                ctx_buf[j] = slot.spec_prompt[start_i + j];
+            }
+            ctx_buf[tail_n] = slot.sampled;
+
+            llama_suffix_match smatch{};
+            if (!llama_suffix_tree_lookup(slot.suffix_tree.get(), ctx_buf, tail_n + 1u, k_cap, &smatch)) {
+                return false;
+            }
+            if (smatch.n_draft <= 0) {
+                return false;
+            }
+
+            const bool from_pred = (smatch.source == LLAMA_SUFFIX_SRC_PREDICTION);
+            if (!from_pred) {
+                if (!allow_non_pred_fallback || smatch.match_len < 2 || smatch.confidence < 0.65f) {
+                    return false;
+                }
+            } else if (smatch.confidence < 0.50f) {
+                return false;
+            }
+
+            int32_t k_emit = std::min<int32_t>(smatch.n_draft, from_pred ? k_cap : std::min<int32_t>(k_cap, 32));
+            if (k_emit <= 0) {
+                return false;
+            }
+
+            slot.spec_ckpt.update_pos(
+                    slot.prompt.n_tokens(),
+                    llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+            slot.spec_draft.assign(smatch.draft_tokens, smatch.draft_tokens + k_emit);
+            slot.spec_draft_q.clear();
+            slot.spec_tree.clear();
+            slot.suffix_last_match          = smatch;
+            slot.suffix_draft_active        = true;
+            slot.spec_draft_from_prediction = from_pred;
+            pred_drafted.push_back(&slot);
+            return true;
+        };
 
         batch_zaya_sf_nv = 0;
         batch_tidar_slot = nullptr;
@@ -6633,10 +6737,6 @@ private:
                                           ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int32_t ctx_out_max     = params_base.n_outputs_max > 0 ? params_base.n_outputs_max : (int32_t) llama_n_batch(ctx_tgt);
-                const int32_t ctx_out_per_seq = params_base.n_outputs_max_per_seq > 0 ? params_base.n_outputs_max_per_seq : ctx_out_max;
-                const int32_t ctx_ubatch      = (int32_t) llama_n_ubatch(ctx_tgt);
-
                 const int n_draft_max = slot.ff_batch_tokens.empty() ? slot.get_n_draft_max() : 0;
                 if (dsv4_spec_off) {
                     slot.zaya_sf_pending_draft.clear();
@@ -6644,7 +6744,7 @@ private:
                 int n_draft_eff = dsv4_spec_off ? 0 : task_params::clamp_prediction_draft_len(
                         n_draft_max, ctx_ubatch, ctx_out_max, ctx_out_per_seq);
                 if (slot.task && slot.task->params.has_prediction) {
-                    n_draft_eff = std::min<int32_t>(n_draft_eff, 32);
+                    n_draft_eff = std::min<int32_t>(n_draft_eff, LLAMA_SUFFIX_MAX_DRAFT_TOKENS);
                 }
                 if (n_draft_eff > 0 && common_speculative_is_zaya_sf(spec.get())) {
                     int n_busy = 0;
@@ -6838,6 +6938,10 @@ private:
                         if (use_ckpt_tgt) {
                             GGML_ASSERT(!slot.spec_ckpt.empty());
                         }
+                    } else if (slot.can_prediction_speculate() &&
+                               try_fastapply_prediction_draft(slot, /*max_budget_rem=*/ -1, /*allow_non_pred_fallback=*/ false)) {
+                        // Locked FastApply prediction draft emitted directly (up to 128 tokens);
+                        // if unlocked (e.g. inside an edit hunk), falls through cleanly to `spec`.
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
@@ -6881,16 +6985,27 @@ private:
 
         // Compute safe total output budget across all generating slots in this batch so
         // llama_context::output_reserve() can never exceed cparams.n_outputs_max.
-        const int32_t ctx_out_max     = params_base.n_outputs_max > 0 ? params_base.n_outputs_max : (int32_t) llama_n_batch(ctx_tgt);
-        const int32_t ctx_out_per_seq = params_base.n_outputs_max_per_seq > 0 ? params_base.n_outputs_max_per_seq : ctx_out_max;
-        const int32_t ctx_ubatch      = (int32_t) llama_n_ubatch(ctx_tgt);
         int32_t outputs_budget_rem    = std::max<int32_t>(0, ctx_out_max - (int32_t) generating.size());
-        // Deduct any existing replay drafts already reserved in generating slots
+        // Deduct any existing replay drafts already reserved in generating slots (excluding newly pred_drafted)
         iterate(generating, [&](server_slot & slot) {
-            if (!slot.spec_draft.empty()) {
+            if (!slot.spec_draft.empty() &&
+                std::find(pred_drafted.begin(), pred_drafted.end(), &slot) == pred_drafted.end()) {
                 outputs_budget_rem = std::max<int32_t>(0, outputs_budget_rem - (int32_t) slot.spec_draft.size());
             }
         });
+
+        // Clamp newly produced FastApply prediction drafts against remaining multi-slot output budget
+        for (server_slot * sp : pred_drafted) {
+            if (!sp->spec_draft.empty()) {
+                const int32_t safe_len = task_params::clamp_prediction_draft_len(
+                        (int32_t) sp->spec_draft.size(),
+                        ctx_ubatch, ctx_out_max, ctx_out_per_seq, outputs_budget_rem);
+                if ((int32_t) sp->spec_draft.size() > safe_len) {
+                    sp->spec_draft.resize((size_t) safe_len);
+                }
+                outputs_budget_rem = std::max<int32_t>(0, outputs_budget_rem - (int32_t) sp->spec_draft.size());
+            }
+        }
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
@@ -6914,6 +7029,13 @@ private:
             }
         }
 
+        // Include FastApply prediction drafts in checkpointing & draft telemetry
+        for (server_slot * sp : pred_drafted) {
+            if (!sp->spec_draft.empty()) {
+                drafting.push_back(sp);
+            }
+        }
+
         // FastApply prediction-only CPU SuffixDecoding when no external `spec` context is loaded
         if (!spec) {
             iterate(generating, [&](server_slot & slot) {
@@ -6921,70 +7043,10 @@ private:
                     // Checkpoint replay in progress: preserve spec_draft_from_prediction & suffix state.
                     return;
                 }
-                slot.suffix_draft_active        = false;
-                slot.spec_draft_from_prediction = false;
-                if (!slot.can_prediction_speculate() || !slot.suffix_tree || !slot.ff_batch_tokens.empty()) {
-                    return;
+                if (try_fastapply_prediction_draft(slot, outputs_budget_rem, /*allow_non_pred_fallback=*/ true)) {
+                    outputs_budget_rem = std::max<int32_t>(0, outputs_budget_rem - (int32_t) slot.spec_draft.size());
+                    drafting.push_back(&slot);
                 }
-
-                const int32_t k_cap = std::min<int32_t>(
-                        32,
-                        task_params::clamp_prediction_draft_len(
-                                slot.get_n_draft_max(),
-                                ctx_ubatch, ctx_out_max, ctx_out_per_seq, outputs_budget_rem));
-                if (k_cap <= 0) {
-                    return;
-                }
-
-                slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
-                llama_suffix_tree_sync_source(
-                        slot.suffix_tree.get(),
-                        LLAMA_SUFFIX_SRC_PROMPT,
-                        slot.spec_prompt.data(),
-                        slot.spec_prompt.size());
-
-                const size_t tail_n  = std::min<size_t>(slot.spec_prompt.size(), 64u);
-                const size_t start_i = slot.spec_prompt.size() - tail_n;
-                int32_t ctx_buf[65];
-                for (size_t j = 0; j < tail_n; ++j) {
-                    ctx_buf[j] = slot.spec_prompt[start_i + j];
-                }
-                ctx_buf[tail_n] = slot.sampled;
-
-                llama_suffix_match smatch{};
-                if (!llama_suffix_tree_lookup(slot.suffix_tree.get(), ctx_buf, tail_n + 1u, k_cap, &smatch)) {
-                    return;
-                }
-                if (smatch.source != LLAMA_SUFFIX_SRC_PREDICTION || smatch.n_draft <= 0 || smatch.confidence < 0.55f) {
-                    return;
-                }
-
-                int32_t k_emit = std::min<int32_t>(smatch.n_draft, k_cap);
-                if (spmoe_ctrl) {
-                    const llama_spmoe_decision dec = llama_spmoe_select_k(
-                            spmoe_ctrl.get(), k_emit, /*draft_cost_ratio=*/ 0.01f,
-                            smatch.token_probs, smatch.n_draft);
-                    if (dec.optimal_k >= 1) {
-                        k_emit = std::min<int32_t>(k_emit, dec.optimal_k);
-                    }
-                }
-                k_emit = std::min<int32_t>(k_emit, k_cap);
-                if (k_emit <= 0) {
-                    return;
-                }
-
-                slot.spec_ckpt.update_pos(
-                        slot.prompt.n_tokens(),
-                        llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
-                        llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
-                slot.spec_draft.assign(smatch.draft_tokens, smatch.draft_tokens + k_emit);
-                slot.spec_draft_q.clear();
-                slot.spec_tree.clear();
-                slot.suffix_last_match          = smatch;
-                slot.suffix_draft_active        = true;
-                slot.spec_draft_from_prediction = true;
-                outputs_budget_rem              = std::max<int32_t>(0, outputs_budget_rem - k_emit);
-                drafting.push_back(&slot);
             });
         }
 
@@ -7023,7 +7085,12 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
+                    slot.spec_ckpt_full_flags = false;
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    if (ckpt.data_tgt.empty() && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+                        slot.spec_ckpt_full_flags = true;
+                        ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                    }
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -8275,6 +8342,17 @@ private:
             return true;
         };
 
+        struct pending_sample_item {
+            server_slot * slot         = nullptr;
+            int           tok_idx      = -1;
+            const float * logits       = nullptr;
+            llama_token   sampled      = LLAMA_TOKEN_NULL;
+            bool          can_parallel = false;
+            bool          pure_greedy  = false;
+        };
+        std::vector<pending_sample_item> pending_samples;
+        pending_samples.reserve(slots.size());
+
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
@@ -8359,101 +8437,160 @@ private:
                 return; // sample using speculative decoding
             }
 
-            // shifted according to the current sub-batch
-            const int tok_idx = slot.i_batch - off;
+            pending_samples.push_back({ &slot, slot.i_batch - off, nullptr, LLAMA_TOKEN_NULL, false, false });
+        });
 
-            llama_token id;
-            {
-                scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
-            }
+        // Parallel multi-slot sampling across reusable C++17 threadpool when >= 4 slots decode concurrently.
+        if (!pending_samples.empty()) {
+            const int32_t n_batch_slots_step = (int32_t) pending_samples.size();
+            const int32_t n_vocab_tgt        = llama_vocab_n_tokens(vocab);
 
-            slot.i_batch = -1;
+            // Synchronize GPU compute ONCE on main thread before any worker reads host logits.
+            llama_synchronize(ctx_tgt);
 
-            common_sampler_accept(slot.smpl.get(), id, true);
+            const int64_t t_samp_start = ggml_time_us();
 
-            // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
-            const int64_t t_now = ggml_time_us();
-
-            if (slot.zaya_sf_bs1_step) {
-                slot.zaya_sf_bs1_step = false;
-                if (slot.zaya_bs1_steps >= 2) {
-                    const double step_tps = 1e6 / (double) std::max<int64_t>(1, t_now - t_zaya_step_start);
-                    slot.zaya_bs1_ema_tps = (slot.zaya_bs1_steps == 2)
-                        ? step_tps
-                        : (0.25 * step_tps + 0.75 * slot.zaya_bs1_ema_tps);
-                }
-                slot.zaya_bs1_steps++;
-                if (slot.zaya_sf_bypass) {
-                    if (--slot.zaya_sf_bypass_rem <= 0) {
-                        slot.zaya_sf_bypass  = false;
-                        slot.zaya_sf_steps   = 0;
-                        slot.zaya_sf_ema_tps = 0.0;
+            if (pending_samples.size() >= 4 && n_vocab_tgt > 0) {
+                std::vector<size_t> par_indices;
+                par_indices.reserve(pending_samples.size());
+                for (size_t pi = 0; pi < pending_samples.size(); ++pi) {
+                    auto & item = pending_samples[pi];
+                    const auto & sp = item.slot->task->params.sampling;
+                    const llama_token backend_id = llama_get_sampled_token_ith(item.slot->ctx_tgt, item.tok_idx);
+                    if (backend_id != LLAMA_TOKEN_NULL && sp.n_probs == 0) {
+                        item.sampled = backend_id;
+                        continue;
+                    }
+                    const bool has_grammar = !common_grammar_value(sp.grammar).empty();
+                    const bool needs_post_probs = (sp.n_probs > 0 && item.slot->task->params.post_sampling_probs);
+                    if (backend_id == LLAMA_TOKEN_NULL && !has_grammar && !sp.reasoning_control && !needs_post_probs) {
+                        item.logits = llama_get_logits_ith(item.slot->ctx_tgt, item.tok_idx);
+                        if (item.logits != nullptr) {
+                            item.can_parallel = true;
+                            item.pure_greedy  = server_sampling_is_pure_greedy(sp);
+                            par_indices.push_back(pi);
+                        }
                     }
                 }
-            }
-            if (slot.zaya_sf_n_canvas > 0) {
-                const int32_t sf_nv = slot.zaya_sf_n_verify;
-                const int32_t sf_nc = slot.zaya_sf_n_canvas;
-                const int32_t sf_k  = slot.zaya_sf_draft_len;
-                slot.zaya_sf_n_verify = 0;
-                slot.zaya_sf_n_canvas = 0;
-                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
-                slot.zaya_sf_pending_draft = common_speculative_zaya_sf_draft_from_canvas(
-                    spec.get(), slot.task->params.speculative, sf_nv, sf_nc, 0, id, sf_k, slot.id);
-            }
-            if (slot.tidar_n_verify > 0) {
-                const int32_t   t_nv = slot.tidar_n_verify;
-                const llama_pos t_p0 = slot.tidar_pos0;
-                auto t_blocks = std::move(slot.tidar_blocks);
-                slot.tidar_n_verify = 0;
-                slot.tidar_parents.clear();
-                slot.tidar_blocks.clear();
-                const int32_t keep_node = slot.tidar_verify_rows.empty() ? 0 : slot.tidar_verify_rows[0];
-                slot.tidar_verify_rows.clear();
-                const bool ok_c = llama_commit_spec_tree(slot.ctx_tgt, slot.id, &keep_node, 1, t_p0);
-                GGML_ASSERT(ok_c && "llama_commit_spec_tree (tidar V=1) failed");
-                slot.tidar_pending_draft = common_speculative_tidar_extract_draft(
-                        spec.get(), params_base.speculative, t_nv, 0, id, t_blocks, slot.id);
+
+                if (par_indices.size() >= 4) {
+                    sample_pool.parallel_for(par_indices.size(), [&](size_t work_i) {
+                        auto & item = pending_samples[par_indices[work_i]];
+                        item.sampled = server_sample_logits_direct(
+                                item.slot->smpl.get(),
+                                item.logits,
+                                n_vocab_tgt,
+                                item.pure_greedy,
+                                item.slot->sample_cur_buf);
+                    });
+                }
             }
 
-            slot.stats.n_gen += 1;
-
-            if (slot.stats.n_gen == 1) {
-                slot.stats.update_prompt_last();
-                slot.t_print_last = t_now;
-                slot.n_gen_last = 0;
+            // Fallback serial sample for < 4 parallelizable slots or slots with grammar/reasoning_control/post_probs
+            for (auto & item : pending_samples) {
+                if (item.sampled == LLAMA_TOKEN_NULL) {
+                    item.sampled = common_sampler_sample(item.slot->smpl.get(), item.slot->ctx_tgt, item.tok_idx);
+                }
             }
 
-            slot.stats.update_gen_last();
+            const int64_t t_samp_us = ggml_time_us() - t_samp_start;
+            t_sampl += t_samp_us;
+            n_sampl += (int64_t) pending_samples.size();
 
-            completion_token_output result;
-            result.tok          = id;
-            result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-            result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
+            // Post-sample commit on main thread in deterministic slot order
+            const int64_t t_now = ggml_time_us();
+            for (auto & item : pending_samples) {
+                server_slot & slot    = *item.slot;
+                const int     tok_idx = item.tok_idx;
+                const llama_token id  = item.sampled;
 
-            if (slot.task->params.sampling.n_probs > 0) {
-                populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+                slot.n_batch_slots_max = std::max<int32_t>(slot.n_batch_slots_max, n_batch_slots_step);
+                slot.t_sampling_us    += t_samp_us;
+
+                slot.i_batch = -1;
+
+                common_sampler_accept(slot.smpl.get(), id, true);
+
+                if (slot.zaya_sf_bs1_step) {
+                    slot.zaya_sf_bs1_step = false;
+                    if (slot.zaya_bs1_steps >= 2) {
+                        const double step_tps = 1e6 / (double) std::max<int64_t>(1, t_now - t_zaya_step_start);
+                        slot.zaya_bs1_ema_tps = (slot.zaya_bs1_steps == 2)
+                            ? step_tps
+                            : (0.25 * step_tps + 0.75 * slot.zaya_bs1_ema_tps);
+                    }
+                    slot.zaya_bs1_steps++;
+                    if (slot.zaya_sf_bypass) {
+                        if (--slot.zaya_sf_bypass_rem <= 0) {
+                            slot.zaya_sf_bypass  = false;
+                            slot.zaya_sf_steps   = 0;
+                            slot.zaya_sf_ema_tps = 0.0;
+                        }
+                    }
+                }
+                if (slot.zaya_sf_n_canvas > 0) {
+                    const int32_t sf_nv = slot.zaya_sf_n_verify;
+                    const int32_t sf_nc = slot.zaya_sf_n_canvas;
+                    const int32_t sf_k  = slot.zaya_sf_draft_len;
+                    slot.zaya_sf_n_verify = 0;
+                    slot.zaya_sf_n_canvas = 0;
+                    slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                    slot.zaya_sf_pending_draft = common_speculative_zaya_sf_draft_from_canvas(
+                        spec.get(), slot.task->params.speculative, sf_nv, sf_nc, 0, id, sf_k, slot.id);
+                }
+                if (slot.tidar_n_verify > 0) {
+                    const int32_t   t_nv = slot.tidar_n_verify;
+                    const llama_pos t_p0 = slot.tidar_pos0;
+                    auto t_blocks = std::move(slot.tidar_blocks);
+                    slot.tidar_n_verify = 0;
+                    slot.tidar_parents.clear();
+                    slot.tidar_blocks.clear();
+                    const int32_t keep_node = slot.tidar_verify_rows.empty() ? 0 : slot.tidar_verify_rows[0];
+                    slot.tidar_verify_rows.clear();
+                    const bool ok_c = llama_commit_spec_tree(slot.ctx_tgt, slot.id, &keep_node, 1, t_p0);
+                    GGML_ASSERT(ok_c && "llama_commit_spec_tree (tidar V=1) failed");
+                    slot.tidar_pending_draft = common_speculative_tidar_extract_draft(
+                            spec.get(), params_base.speculative, t_nv, 0, id, t_blocks, slot.id);
+                }
+
+                slot.stats.n_gen += 1;
+
+                if (slot.stats.n_gen == 1) {
+                    slot.stats.update_prompt_last();
+                    slot.t_print_last = t_now;
+                    slot.n_gen_last = 0;
+                }
+
+                slot.stats.update_gen_last();
+
+                completion_token_output result;
+                result.tok          = id;
+                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
+
+                if (slot.task->params.sampling.n_probs > 0) {
+                    populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+                }
+
+                if (!process_token(result, slot)) {
+                    // release slot because of stop condition
+                    slot.print_timings();
+                    send_final_response(slot);
+                    slot.release();
+
+                    continue;
+                }
+
+                if (slot.suffix_tree) {
+                    llama_suffix_tree_append(slot.suffix_tree.get(), LLAMA_SUFFIX_SRC_HISTORY, &id, 1);
+                }
+                if (!try_llg_jump_forward(slot)) {
+                    continue;
+                }
+
+                slot.print_timings_tg();
             }
-
-            if (!process_token(result, slot)) {
-                // release slot because of stop condition
-                slot.print_timings();
-                send_final_response(slot);
-                slot.release();
-
-                return;
-            }
-
-            if (slot.suffix_tree) {
-                llama_suffix_tree_append(slot.suffix_tree.get(), LLAMA_SUFFIX_SRC_HISTORY, &id, 1);
-            }
-            if (!try_llg_jump_forward(slot)) {
-                return;
-            }
-
-            slot.print_timings_tg();
-        });
+        }
 
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
@@ -8954,7 +9091,10 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        const llama_state_seq_flags ckpt_flags = slot.spec_ckpt_full_flags
+                                ? LLAMA_STATE_SEQ_FLAGS_NONE
+                                : LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, ckpt_flags));
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
@@ -8976,7 +9116,8 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                if (spec) {
+                const bool was_slot_suffix_draft = slot.suffix_draft_active;
+                if (spec && !was_slot_suffix_draft) {
                     common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
                 }
                 if (slot.suffix_draft_active && slot.suffix_tree) {
@@ -9020,7 +9161,9 @@ private:
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {
-                const int32_t cap_pos = spec ? common_speculative_n_max(spec.get()) : 64;
+                const int32_t cap_pos = spec
+                        ? std::max<int32_t>(common_speculative_n_max(spec.get()), LLAMA_SUFFIX_MAX_DRAFT_TOKENS)
+                        : LLAMA_SUFFIX_MAX_DRAFT_TOKENS;
                 n_accepted_per_pos.resize((size_t) std::max<int32_t>(cap_pos, (int32_t) n_accepted), 0);
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
@@ -9624,8 +9767,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.oaicompat_cmpl_id = completion_id;
             task.params.oaicompat_model   = meta->model_name;
 
-            // prepare child tasks
+            // prepare child tasks (zero-copy prefix fork via llama_memory_seq_cp for OpenAI n > 1 / G=8 RLVR rollouts)
             if (task.params.n_cmpl > 1) {
+                if (task.params.n_cmpl > params.n_parallel) {
+                    throw std::invalid_argument(string_format(
+                            "requested n=%d exceeds server parallel slot capacity (--parallel %d)",
+                            task.params.n_cmpl, params.n_parallel));
+                }
                 int n_children = task.params.n_cmpl - 1;
                 for (int j = 0; j < n_children; j++) {
                     task.add_child(task.id, rd.get_new_id());
@@ -9664,18 +9812,37 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             } else if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT || res_type == TASK_RESPONSE_TYPE_OAI_CMPL) {
                 // if multiple results in OAI format, we need to re-format them
                 json & usage   = arr[0]["usage"];
-                json & choices = arr[0]["choices"];
-                for (size_t i = 1; i < arr.size(); i++) {
-                    choices.push_back(std::move(arr[i]["choices"][0]));
+                std::vector<json> sorted_choices;
+                sorted_choices.reserve(arr.size());
+                for (size_t i = 0; i < arr.size(); i++) {
+                    sorted_choices.push_back(std::move(arr[i]["choices"][0]));
                 }
+                std::sort(sorted_choices.begin(), sorted_choices.end(), [](const json & a, const json & b) {
+                    return a.value("index", 0) < b.value("index", 0);
+                });
+                json choices = json::array();
+                for (auto & ch : sorted_choices) {
+                    choices.push_back(std::move(ch));
+                }
+                arr[0]["choices"] = std::move(choices);
 
                 // OAI counts generated tokens across all choices
                 int64_t n_completion_tokens = 0;
+                int32_t max_batch_slots     = 1;
+                double  max_sampling_ms     = 0.0;
                 for (auto & item : arr) {
                     n_completion_tokens += item["usage"]["completion_tokens"].get<int64_t>();
+                    if (item.contains("timings") && item["timings"].is_object()) {
+                        max_batch_slots = std::max<int32_t>(max_batch_slots, item["timings"].value("n_batch_slots", 1));
+                        max_sampling_ms = std::max<double>(max_sampling_ms, item["timings"].value("sampling_ms", 0.0));
+                    }
                 }
                 usage["completion_tokens"] = n_completion_tokens;
                 usage["total_tokens"]      = usage["prompt_tokens"].get<int64_t>() + n_completion_tokens;
+                if (arr[0].contains("timings") && arr[0]["timings"].is_object()) {
+                    arr[0]["timings"]["n_batch_slots"] = max_batch_slots;
+                    arr[0]["timings"]["sampling_ms"]   = max_sampling_ms;
+                }
 
                 res->ok(arr[0]);
             } else {
@@ -10343,7 +10510,18 @@ void server_routes::init_routes() {
     this->post_completions = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files; // dummy
-        const json body = json::parse(req.body);
+        json body = json::parse(req.body);
+        bool        has_pred_req  = false;
+        std::string pred_text_req;
+        std::string pred_err_req;
+        if (!task_params::parse_prediction_field(body, has_pred_req, pred_text_req, pred_err_req)) {
+            res->error(format_error_response(pred_err_req, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (has_pred_req) {
+            body["__llama_has_prediction"]     = true;
+            body["__llama_prediction_content"] = std::move(pred_text_req);
+        }
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -10355,7 +10533,18 @@ void server_routes::init_routes() {
     this->post_completions_oai = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files; // dummy
-        const json body = json::parse(req.body);
+        json body = json::parse(req.body);
+        bool        has_pred_req  = false;
+        std::string pred_text_req;
+        std::string pred_err_req;
+        if (!task_params::parse_prediction_field(body, has_pred_req, pred_text_req, pred_err_req)) {
+            res->error(format_error_response(pred_err_req, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (has_pred_req) {
+            body["__llama_has_prediction"]     = true;
+            body["__llama_prediction_content"] = std::move(pred_text_req);
+        }
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,

@@ -229,14 +229,16 @@ struct llama_suffix_tree {
     // FastApply sequential cursor hint & adaptive draft window into PREDICTION tier
     uint64_t pred_cursor            = 0u;
     bool     pred_cursor_valid      = false;
-    int32_t  pred_draft_window      = 8;
+    bool     pred_locked            = false;
+    int32_t  pred_draft_window      = 16;
     int32_t  pred_full_streak       = 0;
     int32_t  pred_divergence_streak = 0;
 
     void reset_prediction_tracking() {
         pred_cursor            = sources[3].base_pos;
         pred_cursor_valid      = (sources[3].live_size() > 0u);
-        pred_draft_window      = 8;
+        pred_locked            = false;
+        pred_draft_window      = 16;
         pred_full_streak       = 0;
         pred_divergence_streak = 0;
     }
@@ -291,9 +293,6 @@ struct llama_suffix_tree {
         const int32_t max_m    = std::max<int32_t>(min_m, cfg.max_match_len);
         const int32_t max_step = std::max<int32_t>(1, cfg.max_chain_steps);
         int32_t       k_cap    = std::min<int32_t>(max_draft, LLAMA_SUFFIX_MAX_DRAFT_TOKENS);
-        if (src_idx == 3) {
-            k_cap = std::min<int32_t>(k_cap, std::max<int32_t>(2, pred_draft_window));
-        }
 
         // During repeated 0-accept divergences inside an edit hunk, require a stronger suffix anchor
         // so stray 1-2 token boilerplate matches ("\n", indentation, "self.") don't over-draft.
@@ -302,8 +301,10 @@ struct llama_suffix_tree {
         candidate_occ alive[kMaxAlive];
         int32_t n_alive = 0;
 
-        // FastApply O(1) sequential cursor check for PREDICTION tier.
-        // Probes exact cursor plus +1 (post full-accept bonus token) and -1 (no-bonus step).
+        // FastApply PREDICTION cursor tracking:
+        //  1) O(1) exact cursor probes {pred_cursor, pred_cursor + 1, pred_cursor - 1}
+        //  2) Sliding-window anchor search over [-16, +256] around pred_cursor
+        //  3) Multi-order suffix hash-chain full fallback if lost across a large edit
         if (src_idx == 3 && pred_cursor_valid && pred_cursor <= src.total_pushed) {
             const uint64_t base = src.base_pos;
             // Start-of-file lock: when cursor == base_pos and first token matches pred[0].
@@ -311,7 +312,7 @@ struct llama_suffix_tree {
                 src.total_pushed > base + 1u &&
                 src.at_global(base) == ctx_toks[n_ctx - 1u]) {
                 alive[n_alive++] = { base + 1u, 1 };
-                k_cap = std::min<int32_t>(k_cap, 8); // conservative initial probe to confirm lock-on
+                k_cap = std::min<int32_t>(k_cap, 16); // probe to confirm start-of-file lock
             } else {
                 const uint64_t probes[3] = {
                     pred_cursor,
@@ -344,11 +345,73 @@ struct llama_suffix_tree {
                     alive[n_alive++] = { best_cpos, best_cml };
                 }
             }
+
+            // Sliding-window anchor matching over [-16, +256] tokens around pred_cursor
+            // to immediately re-lock after markdown fences or localized edit hunks.
+            if (n_alive == 0 && n_ctx >= 2u && src.total_pushed > base + 2u) {
+                const int32_t  last_tok = ctx_toks[n_ctx - 1u];
+                const int32_t  prev_tok = ctx_toks[n_ctx - 2u];
+                const uint64_t win_lo   = std::max<uint64_t>(
+                        base + 2u,
+                        (pred_cursor > base + 16u) ? (pred_cursor - 16u) : (base + 2u));
+                const uint64_t win_hi   = std::min<uint64_t>(
+                        src.total_pushed - 1u,
+                        pred_cursor + 256u);
+
+                uint64_t best_wpos   = 0u;
+                int32_t  best_wml    = 0;
+                int32_t  n_anchor_2  = 0;
+                for (uint64_t cpos = win_lo; cpos <= win_hi; ++cpos) {
+                    if (src.at_global(cpos - 1u) != last_tok ||
+                        src.at_global(cpos - 2u) != prev_tok) {
+                        continue;
+                    }
+                    ++n_anchor_2;
+                    const uint64_t avail_src = cpos - base;
+                    const int32_t  limit     = static_cast<int32_t>(
+                            std::min<uint64_t>(static_cast<uint64_t>(max_m),
+                            std::min<uint64_t>(avail_src, static_cast<uint64_t>(n_ctx))));
+                    int32_t ml = 2;
+                    while (ml < limit &&
+                           src.at_global(cpos - 1u - static_cast<uint64_t>(ml)) ==
+                           ctx_toks[n_ctx - 1u - static_cast<size_t>(ml)]) {
+                        ++ml;
+                    }
+                    bool take = false;
+                    if (ml > best_wml) {
+                        take = true;
+                    } else if (ml == best_wml && best_wml > 0) {
+                        const bool cur_fwd  = (cpos >= pred_cursor);
+                        const bool best_fwd = (best_wpos >= pred_cursor);
+                        if (cur_fwd != best_fwd) {
+                            take = cur_fwd;
+                        } else {
+                            const uint64_t dc = (cpos >= pred_cursor) ? (cpos - pred_cursor) : (pred_cursor - cpos);
+                            const uint64_t db = (best_wpos >= pred_cursor) ? (best_wpos - pred_cursor) : (pred_cursor - best_wpos);
+                            take = (dc < db);
+                        }
+                    }
+                    if (take) {
+                        best_wml  = ml;
+                        best_wpos = cpos;
+                    }
+                }
+                // Accept >= 3-token match unconditionally; accept 2-token match when unambiguous
+                // (unique in the [-16, +256] window) or outside active divergence streaks.
+                const bool ok_win_match =
+                        (best_wml >= 3) ||
+                        (best_wml >= 2 && (pred_divergence_streak == 0 || n_anchor_2 == 1));
+                if (ok_win_match) {
+                    alive[n_alive++] = { best_wpos, best_wml };
+                }
+            }
         }
 
-        // Compressed multi-order suffix chain lookup (longest order first).
+        // Compressed multi-order suffix chain lookup (longest order first) -- full scan fallback if lost.
         if (n_alive == 0) {
-            const int32_t eff_min_ml = (src_idx == 3) ? std::max<int32_t>(min_m, pred_min_ml) : min_m;
+            const int32_t eff_min_ml = (src_idx == 3)
+                    ? std::max<int32_t>(min_m, (pred_cursor > src.base_pos) ? std::max<int32_t>(pred_min_ml, 3) : pred_min_ml)
+                    : min_m;
             for (int o = 0; o < kNumOrders && n_alive == 0; ++o) {
                 const int32_t n = kOrders[static_cast<size_t>(o)];
                 if (n < min_m || static_cast<size_t>(n) > n_ctx || static_cast<uint64_t>(n) >= src.live_size()) {
@@ -436,8 +499,23 @@ struct llama_suffix_tree {
         }
 
         // For PREDICTION with an active cursor or a strictly longer best match, lock continuation
-        // onto the best cursor-aligned occurrence so duplicate boilerplate elsewhere in the file
-        // cannot dilute continuation votes.
+        // onto the best cursor-aligned occurrence and size the draft window adaptively:
+        //   - strong verified suffix (match_len >= 16) immediately jumps to >= 64 tokens
+        //   - medium re-lock (match_len >= 4) immediately resumes at >= 32 tokens
+        //   - fresh unambiguous lock (match_len >= 2, no divergence streak) resumes at >= 32 tokens
+        //   - steady locked spans ramp fast 16/32 -> 48/96 -> 128 on full accepts
+        if (src_idx == 3) {
+            int32_t eff_win = std::max<int32_t>(2, pred_draft_window);
+            if (best_ml == 1) {
+                eff_win = std::min<int32_t>(eff_win, 16);
+            } else if (best_ml >= 16 && pred_divergence_streak == 0 && eff_win < 64) {
+                eff_win = 64;
+            } else if (best_ml >= 2 && pred_divergence_streak == 0 && eff_win < 32) {
+                eff_win = 32;
+            }
+            k_cap = std::min<int32_t>(k_cap, eff_win);
+        }
+
         candidate_occ cur_set[kMaxAlive];
         candidate_occ nxt_set[kMaxAlive];
         int32_t cur_n = 0;
@@ -453,8 +531,10 @@ struct llama_suffix_tree {
         const int lb = len_bucket_of(best_ml);
         const float prior_p = beta_a[src_idx][lb] / (beta_a[src_idx][lb] + beta_b[src_idx][lb]);
 
-        int32_t n_draft = 0;
-        float   conf_sum = 0.0f;
+        int32_t n_draft      = 0;
+        float   conf_sum     = 0.0f;
+        int32_t conf_count   = 0;
+        constexpr int32_t kConfHorizon = 16;
 
         for (int32_t pos = 0; pos < k_cap && cur_n > 0; ++pos) {
             int32_t win_tok = 0;
@@ -494,7 +574,12 @@ struct llama_suffix_tree {
 
             out.draft_tokens[n_draft] = win_tok;
             out.token_probs[n_draft]  = p_tok;
-            conf_sum += p_tok;
+            // Compute overall match confidence over the leading horizon (<= 16 tokens) so wide
+            // 64-128 token draft windows never artificially dilute PROMPT/REPO_CLS confidence.
+            if (pos < kConfHorizon) {
+                conf_sum += p_tok;
+                ++conf_count;
+            }
             ++n_draft;
 
             int32_t nxt_n = 0;
@@ -516,7 +601,7 @@ struct llama_suffix_tree {
 
         const float len_factor = 1.0f - std::exp(-0.40f * static_cast<float>(best_ml));
         const float first_p    = out.token_probs[0];
-        const float mean_p     = conf_sum / static_cast<float>(n_draft);
+        const float mean_p     = conf_count > 0 ? (conf_sum / static_cast<float>(conf_count)) : first_p;
         float conf = std::clamp(0.60f * first_p + 0.40f * mean_p, 0.05f, 0.995f);
         conf = std::clamp(conf * (0.55f + 0.45f * len_factor), 0.05f, 0.995f);
 
@@ -524,6 +609,11 @@ struct llama_suffix_tree {
             // Calibrated structural prior for aligned FastApply continuations (disabled during edit recovery)
             const float pred_floor = (best_ml >= 4) ? 0.90f : (best_ml >= 3 ? 0.84f : (best_ml >= 2 ? 0.76f : 0.62f));
             conf = std::max(conf, pred_floor);
+        } else if (src_idx >= 1 && n_alive == 1 && best_ml >= 2) {
+            // Unique exact match in PROMPT / REPO_CLS (100% agreement) has higher reliability than
+            // ambiguous multi-occurrence n-grams (e.g. matching a markdown code fence from the prompt).
+            const float uniq_floor = (best_ml >= 4) ? 0.82f : (best_ml >= 3 ? 0.74f : 0.66f);
+            conf = std::max(conf, uniq_floor);
         }
 
         out.n_draft     = n_draft;
@@ -669,17 +759,21 @@ bool llama_suffix_tree_lookup(
         if (!has_best || cand.score > best.score) {
             best     = cand;
             has_best = true;
-            // Fast short-circuit when PREDICTION hits a strong multi-token match (zero extra probes).
-            if (s == 3 && cand.match_len >= 4) {
+            // Fast short-circuit when PREDICTION is locked onto a matching line (>= 2 tokens,
+            // or start-of-file probe) so duplicate original file lines in PROMPT cannot hijack it.
+            if (s == 3 && (cand.match_len >= 2 ||
+                           (cand.match_len == 1 && tree->pred_cursor == tree->sources[3].base_pos))) {
                 break;
             }
         }
     }
 
     if (!has_best) {
+        tree->pred_locked = false;
         return false;
     }
 
+    tree->pred_locked = (best.source == LLAMA_SUFFIX_SRC_PREDICTION && best.match_len >= 2);
     *out_match = best;
     ++tree->hits;
     switch (best.source) {
@@ -734,23 +828,34 @@ void llama_suffix_tree_observe(
 
         if (full_accept) {
             tree->pred_divergence_streak = 0;
+            tree->pred_locked            = true;
             ++tree->pred_full_streak;
-            // Smooth ramp: once a conservative probe (2..4) achieves 100% accept + bonus,
-            // ramp 4 -> 16 -> 32 -> 64 (capped by caller max_draft).
-            int32_t next_w = (tree->pred_draft_window <= 4)
-                    ? 16
-                    : (tree->pred_draft_window * 2);
+            // Fast FastApply ramp on full accepts: 16 -> 48 -> 96 -> 128 (capped by caller max_draft).
+            // Use the actual drafted span as a floor so 32-tok re-locks jump straight to 96 -> 128.
+            const int32_t cur_w = std::max<int32_t>(tree->pred_draft_window, last_match->n_draft);
+            int32_t next_w = 16;
+            if (cur_w < 16) {
+                next_w = 16;
+            } else if (cur_w < 32) {
+                next_w = 48;
+            } else if (cur_w < 64) {
+                next_w = 96;
+            } else {
+                next_w = LLAMA_SUFFIX_MAX_DRAFT_TOKENS;
+            }
             tree->pred_draft_window = std::min<int32_t>(LLAMA_SUFFIX_MAX_DRAFT_TOKENS, next_w);
         } else {
-            // Immediate shrink on divergence / edit hunk to keep acceptance >90%
+            // Immediate shrink on divergence / edit hunk to keep acceptance high and avoid over-drafting
             tree->pred_full_streak = 0;
+            tree->pred_locked      = false;
             if (acc == 0) {
                 ++tree->pred_divergence_streak;
-                tree->pred_draft_window = 2;
+                tree->pred_draft_window = (tree->pred_divergence_streak >= 2) ? 2 : 4;
             } else {
-                // Partial accept means we hit the start of an edit hunk from a valid span:
-                // shrink probe window to 4 without raising min_ml until a 0-accept miss occurs.
-                tree->pred_draft_window = 4;
+                // Partial accept means we hit the exact start of an edit hunk from a valid span:
+                // drop cleanly to 4 without raising min_ml until a 0-accept miss occurs.
+                tree->pred_divergence_streak = 0;
+                tree->pred_draft_window      = 4;
             }
         }
     }
@@ -792,6 +897,10 @@ int32_t llama_suffix_tree_pred_cursor(const struct llama_suffix_tree * tree) {
         return -1;
     }
     return static_cast<int32_t>(tree->pred_cursor - tree->sources[3].base_pos);
+}
+
+bool llama_suffix_tree_pred_locked(const struct llama_suffix_tree * tree) {
+    return tree != nullptr && tree->pred_locked;
 }
 
 } // extern "C"

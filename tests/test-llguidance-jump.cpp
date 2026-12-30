@@ -732,6 +732,111 @@ static void test_grammar_lru_cache_speedup() {
     llama_model_free(model);
 }
 
+// 7. Clean JSON termination: after root '}' / ']' / scalar completes, disallow trailing '\t' / ' ' / '\n'
+//    whitespace padding and transition immediately to EOG-only acceptance!
+static void test_clean_json_termination_no_trailing_whitespace() {
+    std::printf("--- [7] Clean JSON termination: EOG-only after closing '}' (no trailing '\\t' padding) ---\n");
+
+    llama_token eos = 0;
+    auto vocab = build_test_vocab(eos);
+    // Add explicit whitespace & brace+whitespace tokens that models (e.g. Qwen4) otherwise pad with
+    const llama_token tok_tab      = static_cast<llama_token>(vocab.size()); vocab.push_back("\t");
+    const llama_token tok_tab2     = static_cast<llama_token>(vocab.size()); vocab.push_back("\t\t");
+    const llama_token tok_nl       = static_cast<llama_token>(vocab.size()); vocab.push_back("\n");
+    const llama_token tok_cr       = static_cast<llama_token>(vocab.size()); vocab.push_back("\r");
+    const llama_token tok_sp2      = static_cast<llama_token>(vocab.size()); vocab.push_back("  ");
+    const llama_token tok_brace_tb = static_cast<llama_token>(vocab.size()); vocab.push_back("}\t");
+    const llama_token tok_brace_nl = static_cast<llama_token>(vocab.size()); vocab.push_back("}\n");
+    const llama_token tok_brace_sp = static_cast<llama_token>(vocab.size()); vocab.push_back("} ");
+    const llama_token tok_space    = find_tok(vocab, " ");
+
+    const std::string obj_schema = R"({
+        "type": "object",
+        "properties": {
+            "ok": { "type": "boolean" }
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+    })";
+
+    llama_sampler * smpl = llama_sampler_init_llg_from_pieces(vocab, eos, "json_schema", obj_schema.c_str());
+    CHECK(smpl != nullptr, "llg sampler initialized for clean EOS test");
+
+    // Advance to just before closing '}' (`{"ok":true`)
+    const auto hdr = llama_sampler_llg_compute_ff_tokens(smpl, 32);
+    CHECK(detok(vocab, hdr) == "{\"ok\":", "header matches");
+    for (llama_token t : hdr) {
+        llama_sampler_accept(smpl, t);
+    }
+    llama_sampler_accept(smpl, find_tok(vocab, "true"));
+
+    // Right before '}': exact '}' must be allowed, while '}\t', '}\n', '} ' must be masked out!
+    const auto pre_close = compute_allowed_mask(smpl, vocab.size());
+    CHECK(pre_close[static_cast<size_t>(find_tok(vocab, "}"))], "exact closing '}' allowed");
+    CHECK(!pre_close[static_cast<size_t>(tok_brace_tb)], "combined '}\\t' token disallowed");
+    CHECK(!pre_close[static_cast<size_t>(tok_brace_nl)], "combined '}\\n' token disallowed");
+    CHECK(!pre_close[static_cast<size_t>(tok_brace_sp)], "combined '} ' token disallowed");
+
+    // Accept closing '}' -> state must transition directly to EOG-only!
+    llama_sampler_accept(smpl, find_tok(vocab, "}"));
+    const auto post_close = compute_allowed_mask(smpl, vocab.size());
+    CHECK(post_close[static_cast<size_t>(eos)], "EOS allowed immediately after root '}'");
+    CHECK(!post_close[static_cast<size_t>(tok_tab)],   "trailing '\\t' strictly disallowed after root '}'");
+    CHECK(!post_close[static_cast<size_t>(tok_tab2)],  "trailing '\\t\\t' strictly disallowed after root '}'");
+    CHECK(!post_close[static_cast<size_t>(tok_nl)],    "trailing '\\n' strictly disallowed after root '}'");
+    CHECK(!post_close[static_cast<size_t>(tok_cr)],    "trailing '\\r' strictly disallowed after root '}'");
+    CHECK(!post_close[static_cast<size_t>(tok_space)], "trailing ' ' strictly disallowed after root '}'");
+    CHECK(!post_close[static_cast<size_t>(tok_sp2)],   "trailing '  ' strictly disallowed after root '}'");
+
+    // Count total allowed tokens after '}': MUST be strictly 1 (EOG only)!
+    int n_allowed = 0;
+    for (bool b : post_close) {
+        if (b) ++n_allowed;
+    }
+    CHECK(n_allowed == 1, "strictly EOG-only (1 token allowed) after root JSON object completes");
+    llama_sampler_free(smpl);
+
+    // Also verify on real BPE vocab with fleet_status schema
+    const std::filesystem::path vocab_path =
+            std::filesystem::path(__FILE__).parent_path().parent_path() / "models" / "ggml-vocab-llama-bpe.gguf";
+    if (std::filesystem::exists(vocab_path)) {
+        llama_model_params mparams = llama_model_default_params();
+        mparams.vocab_only = true;
+        llama_model * model = llama_model_load_from_file(vocab_path.string().c_str(), mparams);
+        CHECK(model != nullptr, "vocab-only model loaded for real-vocab clean EOS test");
+        const llama_vocab * rvocab = llama_model_get_vocab(model);
+        llama_sampler * rsmpl = llama_sampler_init_llg(rvocab, "json_schema", obj_schema.c_str());
+        CHECK(rsmpl != nullptr, "real-vocab llg sampler created");
+
+        const auto toks = common_tokenize(rvocab, "{\"ok\":true}", false, false);
+        for (llama_token t : toks) {
+            llama_sampler_accept(rsmpl, t);
+        }
+
+        // Check every whitespace piece is masked out and EOG is allowed
+        for (const char * ws : { "\t", " ", "\n", "\r\n", "\t\t" }) {
+            const auto wt = common_tokenize(rvocab, ws, false, false);
+            for (llama_token t : wt) {
+                llama_token_data td = { t, 0.0f, 0.0f };
+                llama_token_data_array arr = { &td, 1, -1, false };
+                llama_sampler_apply(rsmpl, &arr);
+                CHECK(!std::isfinite(td.logit) || td.logit <= -1e20f,
+                      "real BPE whitespace token masked out after closing '}'");
+            }
+        }
+        llama_token reos = llama_vocab_eot(rvocab);
+        if (reos == LLAMA_TOKEN_NULL) reos = llama_vocab_eos(rvocab);
+        llama_token_data td_e = { reos, 0.0f, 0.0f };
+        llama_token_data_array arr_e = { &td_e, 1, -1, false };
+        llama_sampler_apply(rsmpl, &arr_e);
+        CHECK(std::isfinite(td_e.logit) && td_e.logit > -1e20f,
+              "real BPE EOG token allowed immediately after closing '}'");
+
+        llama_sampler_free(rsmpl);
+        llama_model_free(model);
+    }
+}
+
 int main() {
     test_jump_forward_and_batch_equivalence();
     test_speculative_rollback_exact_mask();
@@ -739,6 +844,7 @@ int main() {
     test_common_sampler_gbnf_rollback_ring_and_gating();
     test_array_schema_jump_forward_speedup_and_rollback();
     test_grammar_lru_cache_speedup();
+    test_clean_json_termination_no_trailing_whitespace();
 
     std::printf("\n=== test-llguidance-jump: %d passed, %d failed ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

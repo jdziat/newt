@@ -4,10 +4,16 @@
 #include "llama.h"
 #include "sampling.h"
 
-#include <string>
-#include <unordered_set>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <list>
 #include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -188,7 +194,57 @@ struct task_params {
             int32_t n_outputs_max,
             int32_t n_outputs_max_per_seq,
             int32_t outputs_budget_rem = -1);
+
+    // Parse & validate OpenAI `n` / `n_cmpl` parallel completion count (>= 1).
+    static int32_t parse_n_completions(const json & body, int32_t default_n = 1);
 };
+
+// Reusable C++17 worker threadpool for parallel multi-slot sampling in batched decode
+// (eliminates 15-25 ms/step serial CPU sampling stalls at 16-64 concurrent rollout slots).
+class server_parallel_sampler_pool {
+public:
+    explicit server_parallel_sampler_pool(size_t max_threads = 0);
+    ~server_parallel_sampler_pool();
+
+    server_parallel_sampler_pool(const server_parallel_sampler_pool &) = delete;
+    server_parallel_sampler_pool & operator=(const server_parallel_sampler_pool &) = delete;
+
+    // Execute `fn(i)` for `i in [0, n_items)` across reusable worker threads + caller thread.
+    // Thread-safe for caller; each item must touch only thread-local sampler state.
+    void parallel_for(size_t n_items, const std::function<void(size_t)> & fn);
+
+    size_t max_workers() const { return max_workers_; }
+    size_t active_workers() const { return workers_.size(); }
+
+private:
+    void ensure_started(size_t target_workers);
+    void worker_loop();
+
+    size_t                         max_workers_ = 0;
+    std::vector<std::thread>       workers_;
+    std::mutex                     mu_;
+    std::condition_variable        cv_work_;
+    std::condition_variable        cv_done_;
+    const std::function<void(size_t)> * cur_fn_ = nullptr;
+    size_t                         cur_n_       = 0;
+    std::atomic<size_t>            next_idx_{0};
+    size_t                         generation_  = 0;
+    size_t                         pending_     = 0;
+    bool                           stop_        = false;
+};
+
+// Helper: check if sampling params are strictly pure greedy argmax (zero n_vocab copy fast path).
+bool server_sampling_is_pure_greedy(const common_params_sampling & sp);
+
+// Helper: sample directly from pre-synchronized read-only host logits into thread-local `scratch`
+// without calling `llama_synchronize(ctx)` inside worker threads. Bit-for-bit identical to
+// `common_sampler_sample()` when grammar, reasoning_control, and backend sampling are inactive.
+llama_token server_sample_logits_direct(
+        common_sampler                * smpl,
+        const float                   * logits,
+        int32_t                         n_vocab,
+        bool                            is_pure_greedy,
+        std::vector<llama_token_data> & scratch);
 
 // struct for tracking the state of a task (e.g., for streaming)
 struct task_result_state {
@@ -421,6 +477,7 @@ struct server_task {
 
         copy.id        = id_child;
         copy.id_parent = id_parent;
+        copy.index     = index + child_tasks.size() + 1;
         copy.params    = params;
         copy.type      = type;
         copy.tokens    = tokens.clone();
@@ -528,6 +585,8 @@ struct server_task_result_cmpl_final : server_task_result {
     uint64_t llg_ff_tokens_injected    = 0;
     uint64_t llg_ff_jumps              = 0;
     bool     llg_grammar_cache_hit     = false;
+    int32_t  n_batch_slots             = 1;
+    double   sampling_ms               = 0.0;
     bool has_new_line;
     std::string stopping_word;
     stop_type stop = STOP_TYPE_NONE;
