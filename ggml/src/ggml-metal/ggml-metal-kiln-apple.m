@@ -1059,8 +1059,8 @@ bool ggml_metal_dspark_megakernel_walk_encode(
     if (bid_f_rnn.metal != NULL && n_embd > 0u)                                   flags |= 4u;
     if (bid_conf_proj.metal != NULL && bid_conf_inp.metal != NULL && n_embd > 0u) flags |= 8u;
     if (bid_d2t.metal != NULL)                                                    flags |= 16u;
-    if (bid_joint_proj_b.metal != NULL)                                           flags |= 32u;
-    if (bid_conf_proj_b.metal != NULL)                                            flags |= 64u;
+    if ((flags & 2u) && bid_joint_proj_b.metal != NULL)                           flags |= 32u;
+    if ((flags & 8u) && bid_conf_proj_b.metal != NULL)                            flags |= 64u;
 
     struct ggml_metal_dspark_mega_kargs args = {
         n_blocks, n_steps, n_vocab, n_vocab_in,

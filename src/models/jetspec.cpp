@@ -777,7 +777,7 @@ bool llama_jetspec_train_step(
         float   kl_u = 0.0f;
         float   kl_r = 0.0f;
 
-        // Build target sparse distribution delta: dL/dlogit_v = (p_model[v] - p_target[v]) / K
+        // Refined-logit top-K KL gradient: dL/dlogit_ref = (1 + w_ref) * (p_ref - p_target_topk) / K
         std::vector<float> d_logit(static_cast<size_t>(V));
         for (int32_t v = 0; v < V; ++v) {
             d_logit[static_cast<size_t>(v)] = (p_ref[static_cast<size_t>(v)] * (1.0f + w_ref)) * inv_k;

@@ -151,8 +151,18 @@ static bool extract_live_teacher_samples(
         toks.resize((size_t)(-n_tok));
         n_tok = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), toks.data(), (int32_t) toks.size(), true, false);
     }
-    toks.resize((size_t) std::max<int32_t>(0, n_tok));
+    if (n_tok <= 0) {
+        std::fprintf(stderr, "stage5-jetspec: tokenization failed (rc=%d)\n", n_tok);
+        llama_free(ctx);
+        llama_model_free(model);
+        return false;
+    }
+    toks.resize((size_t) n_tok);
     const int32_t usable = std::min<int32_t>((int32_t) toks.size(), (int32_t) cparams.n_ctx - 1);
+    if ((int32_t) toks.size() > usable) {
+        std::fprintf(stderr, "stage5-jetspec: truncating corpus from %zu to %d tokens (n_ctx=%u)\n",
+                     toks.size(), usable, cparams.n_ctx);
+    }
     if (usable <= cfg.block_size + 2) {
         std::fprintf(stderr, "stage5-jetspec: corpus too short (%d tokens) for block_size=%d\n", usable, cfg.block_size);
         llama_free(ctx);
