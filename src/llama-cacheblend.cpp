@@ -23,6 +23,7 @@ float sanitize_blend_ratio(float r) {
 float fallback_token_divergence(
         const llama_cacheblend_chunk_input & ch,
         uint32_t                                  local_idx,
+        uint32_t                                  token_offset,
         uint32_t                                  n_tok,
         int64_t                                   rope_delta) {
     const float boundary_dist = static_cast<float>(std::min(local_idx, n_tok > 0 ? (n_tok - 1u - local_idx) : 0u));
@@ -32,8 +33,9 @@ float fallback_token_divergence(
             : 0.25f;
 
     uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(local_idx) * 0x9e3779b97f4a7c15ULL);
-    if (local_idx < ch.tokens.size()) {
-        h ^= static_cast<uint64_t>(static_cast<uint32_t>(ch.tokens[local_idx])) * 0xbf58476d1ce4e5b9ULL;
+    const size_t src_idx = static_cast<size_t>(token_offset) + local_idx;
+    if (src_idx < ch.tokens.size()) {
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(ch.tokens[src_idx])) * 0xbf58476d1ce4e5b9ULL;
     } else {
         for (unsigned char c : ch.context_id) {
             h ^= c;
@@ -52,23 +54,71 @@ float fallback_token_divergence(
 float resolve_token_divergence(
         const llama_cacheblend_chunk_input & ch,
         uint32_t                                  local_idx,
+        uint32_t                                  token_offset,
+        uint32_t                                  orig_n_tok,
         uint32_t                                  n_tok,
         uint32_t                                  kpool_size,
         int64_t                                   rope_delta) {
     if (!ch.hkv_divergence_scores.empty()) {
+        const size_t src_idx = static_cast<size_t>(token_offset) + local_idx;
+        if (ch.hkv_divergence_scores.size() == orig_n_tok && src_idx < ch.hkv_divergence_scores.size()) {
+            const float v = ch.hkv_divergence_scores[src_idx];
+            return std::isfinite(v) ? v : 0.0f;
+        }
         if (ch.hkv_divergence_scores.size() == n_tok) {
             const float v = ch.hkv_divergence_scores[local_idx];
             return std::isfinite(v) ? v : 0.0f;
         }
         const uint32_t eff_kp = std::max<uint32_t>(1, kpool_size);
-        const size_t pool_rel = std::min(ch.hkv_divergence_scores.size() - 1u, static_cast<size_t>(local_idx / eff_kp));
+        const size_t pool_rel = std::min(ch.hkv_divergence_scores.size() - 1u, static_cast<size_t>(src_idx / eff_kp));
         const float v = ch.hkv_divergence_scores[pool_rel];
         return std::isfinite(v) ? v : 0.0f;
     }
-    return fallback_token_divergence(ch, local_idx, n_tok, rope_delta);
+    return fallback_token_divergence(ch, local_idx, token_offset, n_tok, rope_delta);
+}
+
+// Compute how many redundant leading __deltanet_primer_64__ tokens should be stripped from chunk `ci > 0`.
+uint32_t compute_primer_strip_len(
+        const llama_cacheblend_chunk_input & ch0,
+        const llama_cacheblend_chunk_input & ch,
+        uint32_t                                  orig_n_tok,
+        uint32_t                                  kpool_size) {
+    if (orig_n_tok <= 1u) {
+        return 0u;
+    }
+    if (ch.leading_primer_tokens > 0u) {
+        return std::min<uint32_t>(ch.leading_primer_tokens, orig_n_tok - 1u);
+    }
+    if (!llama_cacheblend_is_primer_span(ch.label)) {
+        return 0u;
+    }
+    const uint32_t max_primer = std::max<uint32_t>(256u, std::max<uint32_t>(1u, kpool_size) * 2u);
+    if (!ch0.tokens.empty() && !ch.tokens.empty()) {
+        const size_t limit = std::min<size_t>({
+            static_cast<size_t>(max_primer),
+            ch0.tokens.size(),
+            ch.tokens.size() > 1u ? (ch.tokens.size() - 1u) : 0u,
+            static_cast<size_t>(orig_n_tok - 1u),
+        });
+        size_t cpl = 0;
+        while (cpl < limit && ch0.tokens[cpl] == ch.tokens[cpl]) {
+            ++cpl;
+        }
+        if (cpl >= 16u) {
+            return static_cast<uint32_t>(cpl);
+        }
+    }
+    if (ch0.leading_primer_tokens > 0u && ch0.leading_primer_tokens < orig_n_tok) {
+        return ch0.leading_primer_tokens;
+    }
+    return 0u;
 }
 
 } // namespace
+
+bool llama_cacheblend_is_primer_span(const std::string & path) {
+    return path == "__deltanet_primer_64__";
+}
 
 bool llama_cacheblend_build_plan(
         const std::vector<llama_cacheblend_chunk_input> & chunks,
@@ -102,18 +152,27 @@ bool llama_cacheblend_build_plan(
         float    score;
     };
 
+    std::vector<uint32_t> orig_counts(chunks.size(), 0u);
+    std::vector<uint32_t> strip_counts(chunks.size(), 0u);
+
     uint64_t total_tok_u64 = 0;
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
         const auto & ch = chunks[ci];
-        const uint32_t n_tok = ch.n_tokens > 0 ? ch.n_tokens : static_cast<uint32_t>(ch.tokens.size());
-        if (n_tok == 0) {
+        const uint32_t orig_n = ch.n_tokens > 0 ? ch.n_tokens : static_cast<uint32_t>(ch.tokens.size());
+        if (orig_n == 0) {
             err = "cacheblend: chunk " + std::to_string(ci) + " has zero tokens";
             return false;
         }
+        const uint32_t strip_n = (ci > 0)
+                ? compute_primer_strip_len(chunks[0], ch, orig_n, cfg.kpool_size)
+                : 0u;
+        const uint32_t n_tok = orig_n - strip_n;
         if (n_tok > max_tokens || total_tok_u64 > static_cast<uint64_t>(max_tokens) - n_tok) {
             err = "cacheblend: composed token count exceeds hard limit (" + std::to_string(max_tokens) + ")";
             return false;
         }
+        orig_counts[ci]  = orig_n;
+        strip_counts[ci] = strip_n;
         total_tok_u64 += n_tok;
     }
 
@@ -124,20 +183,25 @@ bool llama_cacheblend_build_plan(
     uint32_t cur_pos = 0;
     bool prefix_intact = true;
     uint32_t deltanet_prefix_reuse = 0;
+    uint32_t total_primer_stripped = 0;
 
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
         const auto & ch = chunks[ci];
-        const uint32_t n_tok = ch.n_tokens > 0 ? ch.n_tokens : static_cast<uint32_t>(ch.tokens.size());
+        const uint32_t orig_n  = orig_counts[ci];
+        const uint32_t strip_n = strip_counts[ci];
+        const uint32_t n_tok   = orig_n - strip_n;
+        total_primer_stripped += strip_n;
 
         llama_cacheblend_chunk_plan cp;
-        cp.context_id    = ch.context_id;
-        cp.label         = ch.label.empty() ? ch.context_id : ch.label;
-        cp.old_start_pos = ch.old_start_pos;
-        cp.new_start_pos = cur_pos;
-        cp.rope_delta_pos = static_cast<int64_t>(cp.new_start_pos) - static_cast<int64_t>(cp.old_start_pos);
-        cp.n_tokens      = n_tok;
+        cp.context_id             = ch.context_id;
+        cp.label                  = ch.label.empty() ? ch.context_id : ch.label;
+        cp.old_start_pos          = ch.old_start_pos + strip_n;
+        cp.new_start_pos          = cur_pos;
+        cp.rope_delta_pos         = static_cast<int64_t>(cp.new_start_pos) - static_cast<int64_t>(cp.old_start_pos);
+        cp.n_tokens               = n_tok;
+        cp.primer_tokens_stripped = strip_n;
 
-        if (prefix_intact && cp.rope_delta_pos == 0) {
+        if (prefix_intact && cp.rope_delta_pos == 0 && strip_n == 0) {
             cp.exact_prefix_match = true;
             deltanet_prefix_reuse += n_tok;
         } else {
@@ -193,7 +257,7 @@ bool llama_cacheblend_build_plan(
         // cross-chunk recomputation unless it is the only chunk with explicit divergence.
         if (!cp.exact_prefix_match) {
             for (uint32_t j = 0; j < n_tok; ++j) {
-                const float div = resolve_token_divergence(ch, j, n_tok, cfg.kpool_size, cp.rope_delta_pos);
+                const float div = resolve_token_divergence(ch, j, strip_n, orig_n, n_tok, cfg.kpool_size, cp.rope_delta_pos);
                 candidates.push_back({ static_cast<uint32_t>(ci), cur_pos + j, div });
             }
         }
@@ -204,6 +268,7 @@ bool llama_cacheblend_build_plan(
 
     out_plan.total_tokens                 = total_tokens;
     out_plan.chunks_stitched              = static_cast<uint32_t>(chunks.size());
+    out_plan.primer_tokens_stripped       = total_primer_stripped;
     out_plan.deltanet_prefix_reuse_tokens = deltanet_prefix_reuse;
     out_plan.deltanet_tail_tokens         = cfg.is_hybrid_deltanet
             ? (total_tokens > deltanet_prefix_reuse ? (total_tokens - deltanet_prefix_reuse) : 0u)
@@ -233,6 +298,10 @@ bool llama_cacheblend_build_plan(
         }
         for (auto & cp : out_plan.chunks) {
             std::sort(cp.recompute_positions.begin(), cp.recompute_positions.end());
+            if (cfg.is_hybrid_deltanet && !cp.exact_prefix_match) {
+                const uint32_t rec_n = static_cast<uint32_t>(cp.recompute_positions.size());
+                cp.deltanet_only_refresh_tokens = (cp.n_tokens > rec_n) ? (cp.n_tokens - rec_n) : 0u;
+            }
         }
     }
 
@@ -240,19 +309,22 @@ bool llama_cacheblend_build_plan(
     out_plan.recompute_ratio  = total_tokens > 0
             ? static_cast<float>(n_select) / static_cast<float>(total_tokens)
             : 0.0f;
+    out_plan.deltanet_only_refresh_tokens = (cfg.is_hybrid_deltanet && out_plan.deltanet_tail_tokens > n_select)
+            ? (out_plan.deltanet_tail_tokens - n_select)
+            : 0u;
 
     // Analytical TTFT speedup vs full quadratic prefill:
     //   Full prefill work = 1.0
     //   CacheBlend work   = recompute_ratio + RoPE/gather overhead (0.015)
-    //                       + O(N) DeltaNet linear chunkwise tail refresh (0.035 * tail_frac)
+    //                       + O(N) DeltaNet-only linear chunkwise state refresh (0.035 * deltanet_only_frac)
     if (out_plan.recompute_tokens == 0 && out_plan.deltanet_tail_tokens == 0) {
         out_plan.estimated_ttft_speedup = 20.0;
     } else {
-        const double tail_frac = total_tokens > 0
-                ? static_cast<double>(out_plan.deltanet_tail_tokens) / static_cast<double>(total_tokens)
+        const double dn_only_frac = total_tokens > 0
+                ? static_cast<double>(out_plan.deltanet_only_refresh_tokens) / static_cast<double>(total_tokens)
                 : 0.0;
         const double rope_overhead = 0.015;
-        const double deltanet_linear_overhead = cfg.is_hybrid_deltanet ? (0.035 * tail_frac) : 0.0;
+        const double deltanet_linear_overhead = cfg.is_hybrid_deltanet ? (0.035 * dn_only_frac) : 0.0;
         const double eff_work = std::min(1.0, static_cast<double>(out_plan.recompute_ratio) + rope_overhead + deltanet_linear_overhead);
         out_plan.estimated_ttft_speedup = (eff_work > 1e-6) ? std::min(20.0, 1.0 / eff_work) : 20.0;
     }
@@ -278,11 +350,19 @@ bool llama_cacheblend_compose(
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
         const auto & ch = chunks[ci];
         const auto & cp = out_res.plan.chunks[ci];
-        if (ch.tokens.size() == cp.n_tokens) {
-            out_res.composed_tokens.insert(out_res.composed_tokens.end(), ch.tokens.begin(), ch.tokens.end());
-        } else if (!ch.tokens.empty()) {
-            const size_t copy_n = std::min<size_t>(ch.tokens.size(), cp.n_tokens);
-            out_res.composed_tokens.insert(out_res.composed_tokens.end(), ch.tokens.begin(), ch.tokens.begin() + static_cast<std::ptrdiff_t>(copy_n));
+        const size_t strip_off = std::min<size_t>(cp.primer_tokens_stripped, ch.tokens.size());
+        const size_t avail     = ch.tokens.size() - strip_off;
+        if (avail == cp.n_tokens) {
+            out_res.composed_tokens.insert(
+                    out_res.composed_tokens.end(),
+                    ch.tokens.begin() + static_cast<std::ptrdiff_t>(strip_off),
+                    ch.tokens.end());
+        } else if (avail > 0) {
+            const size_t copy_n = std::min<size_t>(avail, cp.n_tokens);
+            out_res.composed_tokens.insert(
+                    out_res.composed_tokens.end(),
+                    ch.tokens.begin() + static_cast<std::ptrdiff_t>(strip_off),
+                    ch.tokens.begin() + static_cast<std::ptrdiff_t>(strip_off + copy_n));
             if (copy_n < cp.n_tokens) {
                 out_res.composed_tokens.insert(out_res.composed_tokens.end(), cp.n_tokens - copy_n, 0);
             }

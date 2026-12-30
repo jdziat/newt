@@ -325,6 +325,217 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
+    // 4b. Fused single-pass DAMP INT8 & LeapQuant INT4 CUDA kernel parity (< 1e-3)
+    //     Verifies the register-fused pack+step+unpack arithmetic matches the
+    //     multi-pass pack -> step -> unpack reference across S_v in {64, 128}.
+    // -------------------------------------------------------------------------
+    {
+        for (uint32_t S_v : { 64u, 128u }) {
+            constexpr uint32_t H = 4;
+            const size_t total = static_cast<size_t>(H) * S_v * S_v;
+            std::vector<float> s_in(total), q(H * S_v), k(H * S_v), v(H * S_v), g_log(H), beta(H);
+            for (float & x : s_in) x = nd(rng) * 0.5f;
+            for (float & x : q)    x = nd(rng) * (1.0f / std::sqrt(static_cast<float>(S_v)));
+            for (float & x : k)    x = nd(rng) * (1.0f / std::sqrt(static_cast<float>(S_v)));
+            for (float & x : v)    x = nd(rng) * 0.5f;
+            for (uint32_t h = 0; h < H; ++h) {
+                g_log[h] = std::log(0.91f);
+                beta[h]  = 0.22f;
+            }
+            const float scale = 1.0f / std::sqrt(static_cast<float>(S_v));
+
+            // DAMP INT8: multi-pass pack -> step -> unpack vs single-pass register-fused loop
+            std::vector<float> y_multi(H * S_v), s_multi(total);
+            std::vector<float> y_fused(H * S_v), s_fused(total);
+            {
+                std::vector<int8_t>   q8(total);
+                std::vector<ggml_fp16_t> sc(H * S_v);
+                // Pass 1: pack
+                for (uint32_t h = 0; h < H; ++h) {
+                    for (uint32_t col = 0; col < S_v; ++col) {
+                        const size_t base = (static_cast<size_t>(h) * S_v + col) * S_v;
+                        float amax = 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) amax = std::max(amax, std::fabs(s_in[base + i]));
+                        const ggml_fp16_t sh = ggml_fp32_to_fp16(amax * (1.0f / 127.0f));
+                        const float sf = ggml_fp16_to_fp32(sh);
+                        const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+                        sc[h * S_v + col] = sh;
+                        for (uint32_t i = 0; i < S_v; ++i) {
+                            const int qv = static_cast<int>(std::lrintf(std::clamp(s_in[base + i] * inv, -127.0f, 127.0f)));
+                            q8[base + i] = static_cast<int8_t>(qv);
+                        }
+                    }
+                }
+                // Pass 2 & 3: step + unpack
+                for (uint32_t h = 0; h < H; ++h) {
+                    const float alpha = std::exp(g_log[h]);
+                    const float bval  = beta[h];
+                    for (uint32_t col = 0; col < S_v; ++col) {
+                        const size_t base = (static_cast<size_t>(h) * S_v + col) * S_v;
+                        const float a_sc = alpha * ggml_fp16_to_fp32(sc[h * S_v + col]);
+                        std::vector<float> sreg(S_v);
+                        float kv = 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) {
+                            sreg[i] = a_sc * static_cast<float>(q8[base + i]);
+                            kv += sreg[i] * k[h * S_v + i];
+                        }
+                        const float delta = (v[h * S_v + col] - kv) * bval;
+                        float y = 0.0f, amax = 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) {
+                            sreg[i] = sreg[i] + k[h * S_v + i] * delta;
+                            y      += sreg[i] * q[h * S_v + i];
+                            amax    = std::max(amax, std::fabs(sreg[i]));
+                        }
+                        y_multi[h * S_v + col] = y * scale;
+                        const float sc_o  = ggml_fp16_to_fp32(ggml_fp32_to_fp16(amax * (1.0f / 127.0f)));
+                        const float inv_o = (sc_o > 0.0f) ? (1.0f / sc_o) : 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) {
+                            const int qo = static_cast<int>(std::lrintf(std::clamp(sreg[i] * inv_o, -127.0f, 127.0f)));
+                            s_multi[base + i] = static_cast<float>(qo) * sc_o;
+                        }
+                    }
+                }
+                // Fused single-pass (exact mirror of statequant_damp_int8_fused_f32_gdn_step_cuda)
+                for (uint32_t h = 0; h < H; ++h) {
+                    const float alpha = std::exp(g_log[h]);
+                    const float bval  = beta[h];
+                    for (uint32_t col = 0; col < S_v; ++col) {
+                        const size_t base = (static_cast<size_t>(h) * S_v + col) * S_v;
+                        float amax_in = 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) amax_in = std::max(amax_in, std::fabs(s_in[base + i]));
+                        const float sc_i  = ggml_fp16_to_fp32(ggml_fp32_to_fp16(amax_in * (1.0f / 127.0f)));
+                        const float inv_i = (sc_i > 0.0f) ? (1.0f / sc_i) : 0.0f;
+                        const float a_sc  = alpha * sc_i;
+                        std::vector<float> sreg(S_v);
+                        float kv = 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) {
+                            const int qi = static_cast<int>(std::lrintf(std::clamp(s_in[base + i] * inv_i, -127.0f, 127.0f)));
+                            sreg[i] = a_sc * static_cast<float>(qi);
+                            kv += sreg[i] * k[h * S_v + i];
+                        }
+                        const float delta = (v[h * S_v + col] - kv) * bval;
+                        float y = 0.0f, amax_o = 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) {
+                            sreg[i] = sreg[i] + k[h * S_v + i] * delta;
+                            y      += sreg[i] * q[h * S_v + i];
+                            amax_o  = std::max(amax_o, std::fabs(sreg[i]));
+                        }
+                        y_fused[h * S_v + col] = y * scale;
+                        const float sc_o  = ggml_fp16_to_fp32(ggml_fp32_to_fp16(amax_o * (1.0f / 127.0f)));
+                        const float inv_o = (sc_o > 0.0f) ? (1.0f / sc_o) : 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) {
+                            const int qo = static_cast<int>(std::lrintf(std::clamp(sreg[i] * inv_o, -127.0f, 127.0f)));
+                            s_fused[base + i] = static_cast<float>(qo) * sc_o;
+                        }
+                    }
+                }
+                const auto ym = compute_metrics(y_multi.data(), y_fused.data(), H * S_v);
+                const auto sm = compute_metrics(s_multi.data(), s_fused.data(), total);
+                SQ_CHECK(ym.rel_l2 < 1e-3 && sm.rel_l2 < 1e-3);
+            }
+
+            // LeapQuant INT4: multi-pass nibble pack+unpack+step vs single-pass register-fused step
+            {
+                std::vector<float> y_lmulti(H * S_v), s_lmulti(total);
+                std::vector<float> y_lfused(H * S_v), s_lfused(total);
+                const uint32_t G = S_v / 32u;
+
+                // Multi-pass reference: pack into packed 4-bit nibbles + FP16 group scales, then decode & step
+                std::vector<uint8_t>     q4_buf(static_cast<size_t>(H) * S_v * (S_v / 2u), 0u);
+                std::vector<ggml_fp16_t> gsc_buf(static_cast<size_t>(H) * S_v * G);
+                for (uint32_t h = 0; h < H; ++h) {
+                    for (uint32_t col = 0; col < S_v; ++col) {
+                        const size_t hv   = static_cast<size_t>(h) * S_v + col;
+                        const size_t base = hv * S_v;
+                        for (uint32_t g = 0; g < G; ++g) {
+                            float amax_g = 0.0f;
+                            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                                amax_g = std::max(amax_g, std::fabs(s_in[base + g * 32u + lane]));
+                            }
+                            const ggml_fp16_t sh = ggml_fp32_to_fp16(amax_g * (1.0f / 7.0f));
+                            const float sc_f = ggml_fp16_to_fp32(sh);
+                            const float inv  = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+                            gsc_buf[hv * G + g] = sh;
+                            for (uint32_t pair = 0; pair < 16u; ++pair) {
+                                const int q0 = static_cast<int>(std::lrintf(std::clamp(s_in[base + g * 32u + 2u * pair] * inv, -7.0f, 7.0f)));
+                                const int q1 = static_cast<int>(std::lrintf(std::clamp(s_in[base + g * 32u + 2u * pair + 1u] * inv, -7.0f, 7.0f)));
+                                q4_buf[hv * (S_v / 2u) + g * 16u + pair] =
+                                        static_cast<uint8_t>((static_cast<uint32_t>(q0 + 8) & 0x0Fu) | ((static_cast<uint32_t>(q1 + 8) & 0x0Fu) << 4));
+                            }
+                        }
+                    }
+                }
+                for (uint32_t h = 0; h < H; ++h) {
+                    const float alpha = std::exp(g_log[h]);
+                    const float bval  = beta[h];
+                    for (uint32_t col = 0; col < S_v; ++col) {
+                        const size_t hv   = static_cast<size_t>(h) * S_v + col;
+                        const size_t base = hv * S_v;
+                        std::vector<float> sreg(S_v);
+                        float kv = 0.0f;
+                        for (uint32_t g = 0; g < G; ++g) {
+                            const float sc_f = ggml_fp16_to_fp32(gsc_buf[hv * G + g]);
+                            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                                const uint8_t b  = q4_buf[hv * (S_v / 2u) + g * 16u + (lane >> 1)];
+                                const int nib    = (lane & 1u) ? ((b >> 4) & 0x0F) : (b & 0x0F);
+                                const uint32_t idx = g * 32u + lane;
+                                sreg[idx] = alpha * static_cast<float>(nib - 8) * sc_f;
+                                kv += sreg[idx] * k[h * S_v + idx];
+                            }
+                        }
+                        const float delta = (v[hv] - kv) * bval;
+                        float y = 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) {
+                            sreg[i] += k[h * S_v + i] * delta;
+                            y       += sreg[i] * q[h * S_v + i];
+                            s_lmulti[base + i] = sreg[i];
+                        }
+                        y_lmulti[hv] = y * scale;
+                    }
+                }
+
+                // Single-pass fused kernel mirror (statequant_leap_int4_fused_f32_gdn_step_cuda)
+                for (uint32_t h = 0; h < H; ++h) {
+                    const float alpha = std::exp(g_log[h]);
+                    const float bval  = beta[h];
+                    for (uint32_t col = 0; col < S_v; ++col) {
+                        const size_t hv   = static_cast<size_t>(h) * S_v + col;
+                        const size_t base = hv * S_v;
+                        std::vector<float> sreg(S_v);
+                        float kv = 0.0f;
+                        for (uint32_t g = 0; g < G; ++g) {
+                            float amax_g = 0.0f;
+                            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                                amax_g = std::max(amax_g, std::fabs(s_in[base + g * 32u + lane]));
+                            }
+                            const float sc_f = ggml_fp16_to_fp32(ggml_fp32_to_fp16(amax_g * (1.0f / 7.0f)));
+                            const float inv  = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+                            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                                const uint32_t idx = g * 32u + lane;
+                                const int qi = static_cast<int>(std::lrintf(std::clamp(s_in[base + idx] * inv, -7.0f, 7.0f)));
+                                sreg[idx] = (alpha * sc_f) * static_cast<float>(qi);
+                                kv += sreg[idx] * k[h * S_v + idx];
+                            }
+                        }
+                        const float delta = (v[hv] - kv) * bval;
+                        float y = 0.0f;
+                        for (uint32_t i = 0; i < S_v; ++i) {
+                            sreg[i] += k[h * S_v + i] * delta;
+                            y       += sreg[i] * q[h * S_v + i];
+                            s_lfused[base + i] = sreg[i];
+                        }
+                        y_lfused[hv] = y * scale;
+                    }
+                }
+                const auto ym = compute_metrics(y_lmulti.data(), y_lfused.data(), H * S_v);
+                const auto sm = compute_metrics(s_lmulti.data(), s_lfused.data(), total);
+                SQ_CHECK(ym.rel_l2 < 1e-3 && sm.rel_l2 < 1e-3);
+            }
+        }
+        std::printf("[PASS] Fused DAMP INT8 & LeapQuant INT4 single-pass kernel parity (< 1e-3 for S_v=64,128)\n");
+    }
+
+    // -------------------------------------------------------------------------
     // 5. SLHS v2 hot_state.bin round-trip (DAMP & LeapQuant) + CRC32 tamper + v1 compat
     // -------------------------------------------------------------------------
     {

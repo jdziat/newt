@@ -1676,6 +1676,604 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     return &ggml_backend_cuda_buffer_types[device];
 }
 
+// cuda split buffer (multi-GPU -sm row tensor parallelism, including GGML_TYPE_PQ4_2)
+
+static int64_t ggml_cuda_split_row_rounding(const ggml_tensor * tensor) {
+    // Align row splits to 128 rows for PQ4_2 (QK_PQ4_2 = 128) and Blackwell MMQ tiles,
+    // falling back to 64 rows on compact matrices.
+    const int64_t nrows = ggml_nrows(tensor);
+    return (nrows >= 256) ? 128 : 64;
+}
+
+static void ggml_cuda_get_row_split(
+        int64_t * row_low,
+        int64_t * row_high,
+        const ggml_tensor * tensor,
+        const std::array<float, GGML_CUDA_MAX_DEVICES> & tensor_split,
+        int id) {
+    const int64_t nrows    = ggml_nrows(tensor);
+    const int64_t rounding = ggml_cuda_split_row_rounding(tensor);
+    const int     n_dev    = ggml_backend_cuda_get_device_count();
+
+    *row_low = (id == 0) ? 0 : static_cast<int64_t>(nrows * tensor_split[id]);
+    *row_low -= *row_low % rounding;
+    if (*row_low > nrows) {
+        *row_low = nrows;
+    }
+
+    if (id == n_dev - 1) {
+        *row_high = nrows;
+    } else {
+        *row_high = static_cast<int64_t>(nrows * tensor_split[id + 1]);
+        *row_high -= *row_high % rounding;
+        if (*row_high > nrows) {
+            *row_high = nrows;
+        }
+    }
+    if (*row_high < *row_low) {
+        *row_high = *row_low;
+    }
+}
+
+static size_t ggml_cuda_nbytes_split(const struct ggml_tensor * tensor, int64_t nrows_split) {
+    static_assert(GGML_MAX_DIMS == 4, "GGML_MAX_DIMS is not 4 - update this function");
+    return static_cast<size_t>(nrows_split) * ggml_row_size(tensor->type, tensor->ne[0]);
+}
+
+static size_t ggml_cuda_split_row_padding_bytes(const struct ggml_tensor * tensor) {
+    const int64_t ne0 = tensor->ne[0];
+    if (!ggml_is_quantized(tensor->type) || (ne0 % MATRIX_ROW_PADDING) == 0) {
+        return 0;
+    }
+    // MATRIX_ROW_PADDING (512) is an exact multiple of QK_PQ4_2 (128) and all ggml quant block sizes.
+    const int64_t pad_elems = MATRIX_ROW_PADDING - (ne0 % MATRIX_ROW_PADDING);
+    const int64_t blck      = ggml_blck_size(tensor->type);
+    const int64_t aligned   = ((pad_elems + blck - 1) / blck) * blck;
+    return ggml_row_size(tensor->type, aligned);
+}
+
+struct ggml_backend_cuda_split_buffer_type_context {
+    int main_device;
+    std::array<float, GGML_CUDA_MAX_DEVICES> tensor_split;
+    std::string name;
+};
+
+struct ggml_backend_cuda_split_buffer_context {
+    ~ggml_backend_cuda_split_buffer_context() {
+        for (ggml_tensor_extra_gpu * extra : tensor_extras) {
+            for (int id = 0; id < GGML_CUDA_MAX_DEVICES; ++id) {
+                if (extra->data_device[id] != nullptr || extra->events[id][0] != nullptr) {
+                    ggml_cuda_set_device(id);
+                }
+                for (int64_t is = 0; is < GGML_CUDA_MAX_STREAMS; ++is) {
+                    if (extra->events[id][is] != nullptr) {
+                        CUDA_CHECK(cudaEventDestroy(extra->events[id][is]));
+                    }
+                }
+                if (extra->data_device[id] != nullptr) {
+                    CUDA_CHECK(cudaFree(extra->data_device[id]));
+                }
+            }
+            delete extra;
+        }
+    }
+
+    std::vector<ggml_tensor_extra_gpu *> tensor_extras;
+};
+
+static void ggml_backend_cuda_split_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_backend_cuda_split_buffer_context * ctx = (ggml_backend_cuda_split_buffer_context *) buffer->context;
+    delete ctx;
+}
+
+static void * ggml_backend_cuda_split_buffer_get_base(ggml_backend_buffer_t buffer) {
+    // Device pointers are stored in tensor->extra; this dummy non-null base is never dereferenced.
+    GGML_UNUSED(buffer);
+    return (void *) 0x1000;
+}
+
+static enum ggml_status ggml_backend_cuda_split_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+    GGML_ASSERT(tensor->view_src == nullptr);
+    GGML_ASSERT(ggml_is_contiguous(tensor) && "split buffers only supported for contiguous tensors");
+
+    ggml_backend_cuda_split_buffer_context * ctx = (ggml_backend_cuda_split_buffer_context *) buffer->context;
+    ggml_backend_cuda_split_buffer_type_context * buft_ctx = (ggml_backend_cuda_split_buffer_type_context *) buffer->buft->context;
+
+    const size_t pad_bytes = ggml_cuda_split_row_padding_bytes(tensor);
+
+    ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
+    ctx->tensor_extras.push_back(extra);
+
+    const int n_dev = ggml_backend_cuda_get_device_count();
+    for (int id = 0; id < n_dev; ++id) {
+        int64_t row_low = 0, row_high = 0;
+        ggml_cuda_get_row_split(&row_low, &row_high, tensor, buft_ctx->tensor_split, id);
+
+        const int64_t nrows_split = row_high - row_low;
+        if (nrows_split == 0) {
+            continue;
+        }
+
+        const size_t original_size = ggml_cuda_nbytes_split(tensor, nrows_split);
+        const size_t alloc_size    = original_size + pad_bytes;
+
+        ggml_cuda_set_device(id);
+        char * buf = nullptr;
+        cudaError_t err = ggml_cuda_device_malloc((void **) &buf, alloc_size, id);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d failed: %s\n",
+                    __func__, alloc_size / 1024.0 / 1024.0, id, cudaGetErrorString(err));
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+
+        if (alloc_size > original_size) {
+            CUDA_CHECK(cudaMemset(buf + original_size, 0, alloc_size - original_size));
+        }
+
+        extra->data_device[id] = buf;
+        for (int64_t is = 0; is < GGML_CUDA_MAX_STREAMS; ++is) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&extra->events[id][is], cudaEventDisableTiming));
+        }
+    }
+
+    // Ensure main_device has sync events even if it holds 0 rows (for src1-ready signaling)
+    const int main_dev = buft_ctx->main_device;
+    if (main_dev >= 0 && main_dev < n_dev && extra->events[main_dev][0] == nullptr) {
+        ggml_cuda_set_device(main_dev);
+        for (int64_t is = 0; is < GGML_CUDA_MAX_STREAMS; ++is) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&extra->events[main_dev][is], cudaEventDisableTiming));
+        }
+    }
+
+    tensor->extra = extra;
+    return GGML_STATUS_SUCCESS;
+}
+
+static void ggml_backend_cuda_split_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    GGML_ASSERT(ggml_is_contiguous(tensor) && "split buffers only supported for contiguous tensors");
+    if (size == 0) {
+        return;
+    }
+
+    ggml_backend_cuda_split_buffer_type_context * buft_ctx = (ggml_backend_cuda_split_buffer_type_context *) buffer->buft->context;
+    const size_t nb1 = tensor->nb[1];
+    ggml_tensor_extra_gpu * extra = (ggml_tensor_extra_gpu *) tensor->extra;
+
+    const int n_dev = ggml_backend_cuda_get_device_count();
+    for (int id = 0; id < n_dev; ++id) {
+        int64_t row_low = 0, row_high = 0;
+        ggml_cuda_get_row_split(&row_low, &row_high, tensor, buft_ctx->tensor_split, id);
+
+        const int64_t nrows_split = row_high - row_low;
+        if (nrows_split == 0) {
+            continue;
+        }
+
+        const size_t dev_begin = static_cast<size_t>(row_low) * nb1;
+        const size_t dev_size  = ggml_cuda_nbytes_split(tensor, nrows_split);
+        const size_t dev_end   = dev_begin + dev_size;
+        const size_t req_begin = offset;
+        const size_t req_end   = offset + size;
+
+        const size_t cp_begin  = std::max(dev_begin, req_begin);
+        const size_t cp_end    = std::min(dev_end, req_end);
+        if (cp_end <= cp_begin) {
+            continue;
+        }
+
+        ggml_cuda_set_device(id);
+        char * dst_dev       = static_cast<char *>(extra->data_device[id]) + (cp_begin - dev_begin);
+        const char * src_hst = static_cast<const char *>(data) + (cp_begin - req_begin);
+        CUDA_CHECK(cudaMemcpyAsync(dst_dev, src_hst, cp_end - cp_begin, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    }
+
+    for (int id = 0; id < n_dev; ++id) {
+        if (extra->data_device[id] != nullptr) {
+            ggml_cuda_set_device(id);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+    }
+}
+
+static void ggml_backend_cuda_split_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    GGML_ASSERT(ggml_is_contiguous(tensor) && "split buffers only supported for contiguous tensors");
+    if (size == 0) {
+        return;
+    }
+
+    ggml_backend_cuda_split_buffer_type_context * buft_ctx = (ggml_backend_cuda_split_buffer_type_context *) buffer->buft->context;
+    const size_t nb1 = tensor->nb[1];
+    ggml_tensor_extra_gpu * extra = (ggml_tensor_extra_gpu *) tensor->extra;
+
+    const int n_dev = ggml_backend_cuda_get_device_count();
+    for (int id = 0; id < n_dev; ++id) {
+        int64_t row_low = 0, row_high = 0;
+        ggml_cuda_get_row_split(&row_low, &row_high, tensor, buft_ctx->tensor_split, id);
+
+        const int64_t nrows_split = row_high - row_low;
+        if (nrows_split == 0) {
+            continue;
+        }
+
+        const size_t dev_begin = static_cast<size_t>(row_low) * nb1;
+        const size_t dev_size  = ggml_cuda_nbytes_split(tensor, nrows_split);
+        const size_t dev_end   = dev_begin + dev_size;
+        const size_t req_begin = offset;
+        const size_t req_end   = offset + size;
+
+        const size_t cp_begin  = std::max(dev_begin, req_begin);
+        const size_t cp_end    = std::min(dev_end, req_end);
+        if (cp_end <= cp_begin) {
+            continue;
+        }
+
+        ggml_cuda_set_device(id);
+        const char * src_dev = static_cast<const char *>(extra->data_device[id]) + (cp_begin - dev_begin);
+        char * dst_hst       = static_cast<char *>(data) + (cp_begin - req_begin);
+        CUDA_CHECK(cudaMemcpyAsync(dst_hst, src_dev, cp_end - cp_begin, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    }
+
+    for (int id = 0; id < n_dev; ++id) {
+        if (extra->data_device[id] != nullptr) {
+            ggml_cuda_set_device(id);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+    }
+}
+
+static void ggml_backend_cuda_split_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    GGML_UNUSED(buffer);
+    GGML_UNUSED(value);
+}
+
+static const ggml_backend_buffer_i ggml_backend_cuda_split_buffer_interface = {
+    /* .free_buffer     = */ ggml_backend_cuda_split_buffer_free_buffer,
+    /* .get_base        = */ ggml_backend_cuda_split_buffer_get_base,
+    /* .init_tensor     = */ ggml_backend_cuda_split_buffer_init_tensor,
+    /* .memset_tensor   = */ NULL,
+    /* .set_tensor      = */ ggml_backend_cuda_split_buffer_set_tensor,
+    /* .get_tensor      = */ ggml_backend_cuda_split_buffer_get_tensor,
+    /* .set_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ NULL,
+    /* .cpy_tensor      = */ NULL,
+    /* .clear           = */ ggml_backend_cuda_split_buffer_clear,
+    /* .reset           = */ NULL,
+    /* .set_tensor_n    = */ NULL,
+    /* .get_tensor_n    = */ NULL,
+    /* .cpy_tensor_n    = */ NULL,
+};
+
+static const char * ggml_backend_cuda_split_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+    ggml_backend_cuda_split_buffer_type_context * ctx = (ggml_backend_cuda_split_buffer_type_context *) buft->context;
+    return ctx->name.c_str();
+}
+
+static bool ggml_backend_buft_is_cuda_split(ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && buft->iface.get_name == ggml_backend_cuda_split_buffer_type_get_name;
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_split_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_cuda_split_buffer_context * ctx = new ggml_backend_cuda_split_buffer_context();
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_split_buffer_interface, ctx, size);
+}
+
+static size_t ggml_backend_cuda_split_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return 128;
+}
+
+static size_t ggml_backend_cuda_split_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    ggml_backend_cuda_split_buffer_type_context * ctx = (ggml_backend_cuda_split_buffer_type_context *) buft->context;
+    GGML_ASSERT(ggml_is_contiguous(tensor) && "split buffers only supported for contiguous tensors");
+
+    const size_t pad_bytes = ggml_cuda_split_row_padding_bytes(tensor);
+    size_t total_size = 0;
+
+    const int n_dev = ggml_backend_cuda_get_device_count();
+    for (int id = 0; id < n_dev; ++id) {
+        int64_t row_low = 0, row_high = 0;
+        ggml_cuda_get_row_split(&row_low, &row_high, tensor, ctx->tensor_split, id);
+
+        const int64_t nrows_split = row_high - row_low;
+        if (nrows_split == 0) {
+            continue;
+        }
+        total_size += ggml_cuda_nbytes_split(tensor, nrows_split) + pad_bytes;
+    }
+
+    return total_size;
+}
+
+static bool ggml_backend_cuda_split_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return false;
+}
+
+static const ggml_backend_buffer_type_i ggml_backend_cuda_split_buffer_type_interface = {
+    /* .get_name         = */ ggml_backend_cuda_split_buffer_type_get_name,
+    /* .alloc_buffer     = */ ggml_backend_cuda_split_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n   = */ NULL,
+    /* .get_alignment    = */ ggml_backend_cuda_split_buffer_type_get_alignment,
+    /* .get_max_size     = */ NULL,
+    /* .get_alloc_size   = */ ggml_backend_cuda_split_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n = */ NULL,
+    /* .is_host          = */ ggml_backend_cuda_split_buffer_type_is_host,
+};
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_split_buffer_type(int main_device, const float * tensor_split) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    const int n_dev = ggml_backend_cuda_get_device_count();
+    if (main_device < 0 || main_device >= n_dev) {
+        return nullptr;
+    }
+
+    std::array<float, GGML_CUDA_MAX_DEVICES> tensor_split_arr = {};
+    if (tensor_split == nullptr) {
+        tensor_split_arr = ggml_cuda_info().default_tensor_split;
+    } else {
+        float split_sum = 0.0f;
+        for (int i = 0; i < n_dev; ++i) {
+            tensor_split_arr[i] = split_sum;
+            split_sum += tensor_split[i];
+        }
+        if (split_sum > 0.0f) {
+            for (int i = 0; i < n_dev; ++i) {
+                tensor_split_arr[i] /= split_sum;
+            }
+        } else {
+            tensor_split_arr = ggml_cuda_info().default_tensor_split;
+        }
+    }
+
+    struct split_buft_entry {
+        int main_device;
+        std::array<float, GGML_CUDA_MAX_DEVICES> split;
+        std::unique_ptr<ggml_backend_buffer_type> buft;
+    };
+    static std::vector<split_buft_entry> buft_cache;
+
+    for (const auto & e : buft_cache) {
+        if (e.main_device == main_device && e.split == tensor_split_arr) {
+            return e.buft.get();
+        }
+    }
+
+    auto * ctx = new ggml_backend_cuda_split_buffer_type_context{
+        main_device,
+        tensor_split_arr,
+        GGML_CUDA_NAME + std::to_string(main_device) + "_Split",
+    };
+
+    auto buft = std::make_unique<ggml_backend_buffer_type>(ggml_backend_buffer_type{
+        /* .iface   = */ ggml_backend_cuda_split_buffer_type_interface,
+        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), main_device),
+        /* .context = */ ctx,
+    });
+    ggml_backend_buffer_type_t ptr = buft.get();
+    buft_cache.push_back({ main_device, tensor_split_arr, std::move(buft) });
+    return ptr;
+}
+
+// Multi-GPU row-split matrix multiplication supporting all CUDA weight formats including GGML_TYPE_PQ4_2.
+static void ggml_cuda_op_mul_mat_split(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(src0->buffer && ggml_backend_buft_is_cuda_split(src0->buffer->buft));
+    GGML_ASSERT(src0->ne[2] == 1 && src0->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    const auto * buft_ctx = (const ggml_backend_cuda_split_buffer_type_context *) src0->buffer->buft->context;
+    auto * extra          = (ggml_tensor_extra_gpu *) src0->extra;
+
+    const int saved_device    = ctx.device;
+    const int saved_stream_no = ctx.curr_stream_no;
+    const int n_dev           = ggml_backend_cuda_get_device_count();
+
+    int src1_dev = saved_device;
+    if (src1->buffer && ggml_backend_buft_is_cuda(src1->buffer->buft)) {
+        src1_dev = ((ggml_backend_cuda_buffer_context *) src1->buffer->context)->device;
+    }
+    int dst_dev = saved_device;
+    if (dst->buffer && ggml_backend_buft_is_cuda(dst->buffer->buft)) {
+        dst_dev = ((ggml_backend_cuda_buffer_context *) dst->buffer->context)->device;
+    }
+
+    const int src1_phys = ggml_cuda_get_physical_device(src1_dev);
+    const int dst_phys  = ggml_cuda_get_physical_device(dst_dev);
+
+    // Ensure src1 is contiguous before peer broadcasts; record event on src1_dev stream.
+    ctx.invalidate_q8_1_cache();
+    ggml_cuda_set_device(src1_dev);
+    cudaStream_t src1_stream = ctx.stream(src1_dev, saved_stream_no);
+
+    ggml_cuda_pool_alloc<char> src1_contig_alloc;
+    ggml_tensor src1_contig = *src1;
+    const size_t src1_nbytes = ggml_nbytes(src1);
+    if (!ggml_is_contiguous(src1)) {
+        src1_contig.data = src1_contig_alloc.alloc(ctx.pool(src1_dev), src1_nbytes);
+        src1_contig.nb[0] = ggml_type_size(src1->type);
+        src1_contig.nb[1] = src1_contig.nb[0] * (src1->ne[0] / ggml_blck_size(src1->type));
+        src1_contig.nb[2] = src1_contig.nb[1] * src1->ne[1];
+        src1_contig.nb[3] = src1_contig.nb[2] * src1->ne[2];
+        const int prev_dev = ctx.device;
+        ctx.device = src1_dev;
+        ggml_cuda_cpy(ctx, src1, &src1_contig);
+        ctx.device = prev_dev;
+    }
+
+    cudaEvent_t src1_ready_ev = extra->events[src1_dev][0];
+    if (src1_ready_ev == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&extra->events[src1_dev][0], cudaEventDisableTiming));
+        src1_ready_ev = extra->events[src1_dev][0];
+    }
+    CUDA_CHECK(cudaEventRecord(src1_ready_ev, src1_stream));
+
+    const int64_t ne01        = src0->ne[1];
+    const int64_t n_cols      = dst->ne[1] * dst->ne[2] * dst->ne[3];
+    const size_t  dst_elem_sz = ggml_type_size(dst->type);
+
+    struct split_dev_tmp {
+        ggml_cuda_pool_alloc<char> src1_buf;
+        ggml_cuda_pool_alloc<char> dst_buf;
+        ggml_cuda_pool_alloc<char> dst_stage_buf;
+        int64_t                    row_low     = 0;
+        int64_t                    nrows_split = 0;
+        bool                       used        = false;
+        bool                       needs_2d_scatter = false;
+    };
+    split_dev_tmp dev_tmp[GGML_CUDA_MAX_DEVICES];
+
+    for (int id = 0; id < n_dev; ++id) {
+        int64_t row_low = 0, row_high = 0;
+        ggml_cuda_get_row_split(&row_low, &row_high, src0, buft_ctx->tensor_split, id);
+        const int64_t nrows_split = row_high - row_low;
+        if (nrows_split == 0) {
+            continue;
+        }
+
+        dev_tmp[id].used        = true;
+        dev_tmp[id].row_low     = row_low;
+        dev_tmp[id].nrows_split = nrows_split;
+        ggml_cuda_set_device(id);
+        ctx.device         = id;
+        ctx.curr_stream_no = 0;
+        cudaStream_t stream_id = ctx.stream(id, 0);
+        const int    id_phys   = ggml_cuda_get_physical_device(id);
+
+        if (id != src1_dev || saved_stream_no != 0) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream_id, src1_ready_ev, 0));
+        }
+
+        ggml_tensor src1_dev_t = src1_contig;
+        if (id != src1_dev) {
+            src1_dev_t.data = dev_tmp[id].src1_buf.alloc(ctx.pool(id), src1_nbytes);
+            if (id_phys == src1_phys) {
+                CUDA_CHECK(cudaMemcpyAsync(src1_dev_t.data, src1_contig.data, src1_nbytes, cudaMemcpyDeviceToDevice, stream_id));
+            } else {
+#ifdef GGML_CUDA_NO_PEER_COPY
+                std::vector<char> htmp(src1_nbytes);
+                ggml_cuda_set_device(src1_dev);
+                CUDA_CHECK(cudaStreamSynchronize(src1_stream));
+                CUDA_CHECK(cudaMemcpy(htmp.data(), src1_contig.data, src1_nbytes, cudaMemcpyDeviceToHost));
+                ggml_cuda_set_device(id);
+                CUDA_CHECK(cudaMemcpyAsync(src1_dev_t.data, htmp.data(), src1_nbytes, cudaMemcpyHostToDevice, stream_id));
+                CUDA_CHECK(cudaStreamSynchronize(stream_id));
+#else
+                CUDA_CHECK(cudaMemcpyPeerAsync(src1_dev_t.data, id_phys, src1_contig.data, src1_phys, src1_nbytes, stream_id));
+#endif
+            }
+        }
+
+        ggml_tensor src0_slice = *src0;
+        src0_slice.ne[1] = nrows_split;
+        src0_slice.nb[2] = static_cast<size_t>(nrows_split) * src0->nb[1];
+        src0_slice.nb[3] = src0_slice.nb[2];
+        src0_slice.data  = extra->data_device[id];
+        src0_slice.extra = nullptr;
+
+        ggml_tensor dst_slice = *dst;
+        dst_slice.ne[0] = nrows_split;
+        dst_slice.nb[0] = dst_elem_sz;
+        dst_slice.nb[1] = static_cast<size_t>(nrows_split) * dst_elem_sz;
+        dst_slice.nb[2] = dst_slice.nb[1] * static_cast<size_t>(dst->ne[1]);
+        dst_slice.nb[3] = dst_slice.nb[2] * static_cast<size_t>(dst->ne[2]);
+        dst_slice.src[0] = &src0_slice;
+        dst_slice.src[1] = &src1_dev_t;
+
+        const bool direct_dst = (id == dst_dev && n_cols == 1);
+        const size_t dst_slice_bytes = static_cast<size_t>(nrows_split) * static_cast<size_t>(n_cols) * dst_elem_sz;
+        if (direct_dst) {
+            dst_slice.data = static_cast<char *>(dst->data) + static_cast<size_t>(row_low) * dst_elem_sz;
+        } else {
+            dst_slice.data = dev_tmp[id].dst_buf.alloc(ctx.pool(id), dst_slice_bytes);
+        }
+
+        src0_slice.buffer = nullptr;
+        ctx.invalidate_q8_1_cache();
+        ggml_cuda_op_mul_mat(ctx, &dst_slice);
+
+        if (!direct_dst) {
+            char * dst_target = static_cast<char *>(dst->data) + static_cast<size_t>(row_low) * dst_elem_sz;
+            if (n_cols == 1) {
+                if (id_phys == dst_phys) {
+                    CUDA_CHECK(cudaMemcpyAsync(dst_target, dst_slice.data, dst_slice_bytes, cudaMemcpyDeviceToDevice, stream_id));
+                } else {
+#ifdef GGML_CUDA_NO_PEER_COPY
+                    std::vector<char> htmp(dst_slice_bytes);
+                    CUDA_CHECK(cudaStreamSynchronize(stream_id));
+                    CUDA_CHECK(cudaMemcpy(htmp.data(), dst_slice.data, dst_slice_bytes, cudaMemcpyDeviceToHost));
+                    ggml_cuda_set_device(dst_dev);
+                    CUDA_CHECK(cudaMemcpy(dst_target, htmp.data(), dst_slice_bytes, cudaMemcpyHostToDevice));
+                    ggml_cuda_set_device(id);
+#else
+                    CUDA_CHECK(cudaMemcpyPeerAsync(dst_target, dst_phys, dst_slice.data, id_phys, dst_slice_bytes, stream_id));
+#endif
+                }
+            } else {
+                const size_t row_bytes = static_cast<size_t>(nrows_split) * dst_elem_sz;
+                const size_t dst_pitch = static_cast<size_t>(ne01) * dst_elem_sz;
+                if (id_phys == dst_phys) {
+                    CUDA_CHECK(cudaMemcpy2DAsync(
+                        dst_target, dst_pitch,
+                        dst_slice.data, row_bytes,
+                        row_bytes, static_cast<size_t>(n_cols),
+                        cudaMemcpyDeviceToDevice, stream_id));
+                } else {
+#ifdef GGML_CUDA_NO_PEER_COPY
+                    std::vector<char> htmp(dst_slice_bytes);
+                    CUDA_CHECK(cudaStreamSynchronize(stream_id));
+                    CUDA_CHECK(cudaMemcpy(htmp.data(), dst_slice.data, dst_slice_bytes, cudaMemcpyDeviceToHost));
+                    ggml_cuda_set_device(dst_dev);
+                    CUDA_CHECK(cudaMemcpy2D(
+                        dst_target, dst_pitch,
+                        htmp.data(), row_bytes,
+                        row_bytes, static_cast<size_t>(n_cols),
+                        cudaMemcpyHostToDevice));
+                    ggml_cuda_set_device(id);
+#else
+                    // Single contiguous peer DMA into dst_dev staging buffer, followed by D2D 2D scatter on dst_stream
+                    // (portable across CUDA, HIP, and MUSA with full NVLink/PCIe P2P bandwidth).
+                    char * stage_ptr = dev_tmp[id].dst_stage_buf.alloc(ctx.pool(dst_dev), dst_slice_bytes);
+                    CUDA_CHECK(cudaMemcpyPeerAsync(stage_ptr, dst_phys, dst_slice.data, id_phys, dst_slice_bytes, stream_id));
+                    dev_tmp[id].needs_2d_scatter = true;
+#endif
+                }
+            }
+        }
+
+        CUDA_CHECK(cudaEventRecord(extra->events[id][0], stream_id));
+    }
+
+    ggml_cuda_set_device(dst_dev);
+    cudaStream_t dst_stream = ctx.stream(dst_dev, saved_stream_no);
+    for (int id = 0; id < n_dev; ++id) {
+        if (!dev_tmp[id].used) {
+            continue;
+        }
+        CUDA_CHECK(cudaStreamWaitEvent(dst_stream, extra->events[id][0], 0));
+        if (dev_tmp[id].needs_2d_scatter) {
+            const size_t row_bytes = static_cast<size_t>(dev_tmp[id].nrows_split) * dst_elem_sz;
+            const size_t dst_pitch = static_cast<size_t>(ne01) * dst_elem_sz;
+            char * dst_target = static_cast<char *>(dst->data) + static_cast<size_t>(dev_tmp[id].row_low) * dst_elem_sz;
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                dst_target, dst_pitch,
+                dev_tmp[id].dst_stage_buf.get(), row_bytes,
+                row_bytes, static_cast<size_t>(n_cols),
+                cudaMemcpyDeviceToDevice, dst_stream));
+        }
+    }
+
+    ctx.device         = saved_device;
+    ctx.curr_stream_no = saved_stream_no;
+    ctx.invalidate_q8_1_cache();
+    ggml_cuda_set_device(saved_device);
+}
+
 // Communication context for multi-GPU AllReduce during tensor parallelism.
 //
 // Created once per meta backend instance.  Resources for the selected mode
@@ -2368,6 +2966,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_rms_norm_back(ctx, dst);
             break;
         case GGML_OP_MUL_MAT:
+            if (dst->src[0]->buffer && ggml_backend_buft_is_cuda_split(dst->src[0]->buffer->buft)) {
+                ggml_cuda_op_mul_mat_split(ctx, dst);
+            } else {
+                ggml_cuda_op_mul_mat(ctx, dst);
+            }
+            break;
         case GGML_OP_MUL_MAT_ID:
             ggml_cuda_op_mul_mat(ctx, dst);
             break;
@@ -2866,6 +3470,12 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             if (ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to 3D conv or DynaExq host-callback op\n", __func__);
             }
+        }
+
+        if (node->src[0] && node->src[0]->buffer && ggml_backend_buft_is_cuda_split(node->src[0]->buffer->buft)) {
+            // Split buffers execute across multiple devices/streams and cannot be captured in a single-device CUDA graph.
+            use_cuda_graph = false;
+            break;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -3495,7 +4105,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const bool is_dense = (t_gate->op == GGML_OP_MUL_MAT && t_up->op == GGML_OP_MUL_MAT);
                     if (!is_moe && !is_dense)                             continue;
                     if (!t_gate->src[0] || (t_gate->src[0]->type != GGML_TYPE_PQ4_1 && t_gate->src[0]->type != GGML_TYPE_PQ4_2)) continue;
+                    if (t_gate->src[0]->buffer && ggml_backend_buft_is_cuda_split(t_gate->src[0]->buffer->buft)) continue;
                     if (!t_up->src[0]   || t_up->src[0]->type   != t_gate->src[0]->type) continue;
+                    if (t_up->src[0]->buffer && ggml_backend_buft_is_cuda_split(t_up->src[0]->buffer->buft)) continue;
                     if (!t_gate->src[1] || t_gate->src[1] != t_up->src[1]) continue;
                     if (t_gate->src[1]->type != GGML_TYPE_F32)            continue;
                     if (t_gate->src[0]->ne[0] != t_up->src[0]->ne[0])     continue;
@@ -3646,6 +4258,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     ggml_tensor * n_q = cgraph->nodes[i];
                     if (n_q->op != GGML_OP_MUL_MAT)                              continue;
                     if (!n_q->src[0] || (n_q->src[0]->type != GGML_TYPE_PQ4_1 && n_q->src[0]->type != GGML_TYPE_PQ4_2)) continue;
+                    if (n_q->src[0]->buffer && ggml_backend_buft_is_cuda_split(n_q->src[0]->buffer->buft)) continue;
                     if (!n_q->src[1] || n_q->src[1]->type != GGML_TYPE_F32)      continue;
                     const int64_t nt_q = n_q->src[1]->ne[1];
                     if (nt_q < 1 || nt_q > 5)                                    continue;
@@ -3671,6 +4284,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         if (pq41_qkv_consumed[j])                                continue;
                         if (nn->op != GGML_OP_MUL_MAT)                           continue;
                         if (!nn->src[0] || nn->src[0]->type != n_q->src[0]->type) continue;
+                        if (nn->src[0]->buffer && ggml_backend_buft_is_cuda_split(nn->src[0]->buffer->buft)) continue;
                         if (nn->src[1] != n_q->src[1])                           continue;
                         if (nn->src[2])                                          continue;
                         if (nn->src[0]->ne[0] != n_q->src[0]->ne[0])             continue;
@@ -8763,7 +9377,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 }
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                bool node_uses_split = false;
+                for (int j = i; j < std::min(cgraph->n_nodes, i + 8) && !node_uses_split; ++j) {
+                    const ggml_tensor * cand = cgraph->nodes[j];
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (cand->src[s] && cand->src[s]->buffer && ggml_backend_buft_is_cuda_split(cand->src[s]->buffer->buft)) {
+                            node_uses_split = true;
+                            break;
+                        }
+                    }
+                }
+                int nodes_to_skip = (ggml_cuda_fusion_disabled() || node_uses_split) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -8891,6 +9515,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                               ggml_backend_buft_is_cuda_split(node->src[j]->buffer->buft) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
@@ -9874,6 +10499,15 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
+    // split buffers can only be used with GGML_OP_MUL_MAT
+    if (op->op != GGML_OP_MUL_MAT) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda_split(op->src[i]->buffer->buft)) {
+                return false;
+            }
+        }
+    }
+
     // check if all the sources are allocated on this device
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda(op->src[i]->buffer->buft)) {
@@ -9966,6 +10600,23 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
+                if (a->buffer && ggml_backend_buft_is_cuda_split(a->buffer->buft)) {
+                    if (op->op != GGML_OP_MUL_MAT || a->ne[2] > 1 || a->ne[3] > 1) {
+                        return false;
+                    }
+                    if (ggml_get_src_scale(op, 0) != nullptr) {
+                        return false;
+                    }
+                    ggml_backend_cuda_split_buffer_type_context * buft_ctx = (ggml_backend_cuda_split_buffer_type_context *) a->buffer->buft->context;
+                    int64_t row_low = 0, row_high = 0;
+                    ggml_cuda_get_row_split(&row_low, &row_high, a, buft_ctx->tensor_split, dev_ctx->device);
+                    if (row_low == row_high) {
+                        return false;
+                    }
+                }
+                if (b->buffer && ggml_backend_buft_is_cuda_split(b->buffer->buft)) {
+                    return false;
+                }
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }
@@ -10676,7 +11327,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
+    return (((ggml_backend_buft_is_cuda(buft) || ggml_backend_buft_is_cuda_split(buft)) && buft->device == dev) ||
+            (integrated && ggml_backend_buft_is_cuda_host(buft)));
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
@@ -10847,6 +11499,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
+        return (void *)ggml_backend_cuda_split_buffer_type;
     }
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {

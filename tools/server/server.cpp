@@ -1670,6 +1670,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
             j["recompute_tokens"]             = info.compose_telemetry.recompute_tokens;
             j["deltanet_prefix_reuse_tokens"] = info.compose_telemetry.deltanet_prefix_reuse_tokens;
             j["deltanet_tail_tokens"]         = info.compose_telemetry.deltanet_tail_tokens;
+            j["deltanet_only_refresh_tokens"] = info.compose_telemetry.deltanet_only_refresh_tokens;
+            j["primer_tokens_stripped"]       = info.compose_telemetry.primer_tokens_stripped;
             j["deltanet_chunkwise_refresh"]   = info.compose_telemetry.deltanet_chunkwise_refresh;
             j["epic_sinks_suppressed"]        = info.compose_telemetry.epic_sinks_suppressed;
             j["estimated_ttft_speedup"]       = info.compose_telemetry.estimated_ttft_speedup;
@@ -1749,19 +1751,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
                 res->data = safe_json_to_str(format_error_response("empty bundle payload", ERROR_TYPE_INVALID_REQUEST));
                 return res;
             }
-            if (req.body.size() > llama_cls_context_manager::kMaxContextBundleBytes) {
-                res->status = 413;
-                res->data = safe_json_to_str(format_error_response("context bundle exceeds 256 MiB hard cap", ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
-            std::string override_cid = req.get_param("context_id");
-            if (!override_cid.empty() && !is_safe_cls_id(override_cid)) {
-                res->status = 400;
-                res->data = safe_json_to_str(format_error_response("invalid context_id parameter", ERROR_TYPE_INVALID_REQUEST));
-                return res;
-            }
+            const size_t max_bundle_bytes = llama_cls_context_manager::max_bundle_bytes();
+            const size_t max_bundle_mb    = max_bundle_bytes >> 20;
 
-            std::string raw_bytes;
             bool is_json_envelope = false;
             for (const auto & [k, v] : req.headers) {
                 std::string kl = k;
@@ -1773,6 +1765,24 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
                     break;
                 }
             }
+            const size_t max_body_bytes = is_json_envelope
+                    ? (((max_bundle_bytes / 3u) + 1u) * 4u + (1ULL << 20))
+                    : max_bundle_bytes;
+            if (req.body.size() > max_body_bytes) {
+                res->status = 413;
+                res->data = safe_json_to_str(format_error_response(
+                        "context bundle exceeds " + std::to_string(max_bundle_mb) + " MiB cap",
+                        ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            std::string override_cid = req.get_param("context_id");
+            if (!override_cid.empty() && !is_safe_cls_id(override_cid)) {
+                res->status = 400;
+                res->data = safe_json_to_str(format_error_response("invalid context_id parameter", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            std::string raw_bytes;
             if (is_json_envelope) {
                 json body = json::parse_no_throw(req.body);
                 if (body.is_discarded() || !body.is_object() || !body.contains("bundle_b64") || !body.at("bundle_b64").is_string()) {
@@ -1795,9 +1805,11 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
                     res->data = safe_json_to_str(format_error_response("invalid base64 in 'bundle_b64'", ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
-                if (raw_bytes.size() > llama_cls_context_manager::kMaxContextBundleBytes) {
+                if (raw_bytes.size() > max_bundle_bytes) {
                     res->status = 413;
-                    res->data = safe_json_to_str(format_error_response("decoded bundle exceeds 256 MiB hard cap", ERROR_TYPE_INVALID_REQUEST));
+                    res->data = safe_json_to_str(format_error_response(
+                            "decoded bundle exceeds " + std::to_string(max_bundle_mb) + " MiB cap",
+                            ERROR_TYPE_INVALID_REQUEST));
                     return res;
                 }
             } else {

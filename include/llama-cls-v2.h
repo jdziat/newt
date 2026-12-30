@@ -178,6 +178,8 @@ struct llama_cls_compose_telemetry {
     float    recompute_ratio              = 0.0f;
     uint32_t deltanet_prefix_reuse_tokens = 0;
     uint32_t deltanet_tail_tokens         = 0;
+    uint32_t deltanet_only_refresh_tokens = 0;
+    uint32_t primer_tokens_stripped       = 0;
     bool     deltanet_chunkwise_refresh   = false;
     uint32_t epic_sinks_suppressed        = 0;
     double   estimated_ttft_speedup       = 1.0;
@@ -311,8 +313,10 @@ public:
     void                    set_kvzip_config(const llama_kvzip_config & cfg);
     llama_kvzip_config kvzip_config() const;
 
-    // Hybrid-CLS-v3: CRC32-checked binary context bundle export/import for P2P migration (hard cap <= 256 MiB).
-    static constexpr size_t kMaxContextBundleBytes = 256ULL << 20;
+    // Hybrid-CLS-v3: CRC32-checked binary context bundle export/import for P2P migration
+    // (default cap 1024 MiB = 1 GiB, configurable via LLAMA_MAX_BUNDLE_MB in [1, 4096]).
+    static constexpr size_t kMaxContextBundleBytes = 1024ULL << 20;
+    static size_t max_bundle_bytes();
     bool export_context_bundle(
             const std::string &    context_id,
             std::vector<uint8_t> & out_bundle,

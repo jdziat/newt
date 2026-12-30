@@ -30,11 +30,12 @@ struct llama_cacheblend_config {
 struct llama_cacheblend_chunk_input {
     std::string          context_id;
     std::string          label;
-    uint64_t             segment_id    = 0;
-    uint32_t             old_start_pos = 0;           // original token start position during prefill
-    uint32_t             n_tokens      = 0;           // token count (if 0, inferred from tokens.size())
-    uint32_t             pool_start    = 0;
-    uint32_t             pool_count    = 0;
+    uint64_t             segment_id            = 0;
+    uint32_t             old_start_pos         = 0;   // original token start position during prefill
+    uint32_t             n_tokens              = 0;   // token count (if 0, inferred from tokens.size())
+    uint32_t             pool_start            = 0;
+    uint32_t             pool_count            = 0;
+    uint32_t             leading_primer_tokens = 0;   // optional leading __deltanet_primer_64__ token length
     std::vector<int32_t> tokens;                      // optional exact token IDs
     std::vector<float>   hkv_divergence_scores;       // optional per-token or per-pool divergence scores
     std::vector<float>   boundary_attn_norms;         // optional leading-token attention-sink norms
@@ -43,13 +44,15 @@ struct llama_cacheblend_chunk_input {
 struct llama_cacheblend_chunk_plan {
     std::string           context_id;
     std::string           label;
-    uint32_t              old_start_pos      = 0;
-    uint32_t              new_start_pos      = 0;
-    int64_t               rope_delta_pos     = 0;     // new_start_pos - old_start_pos
-    uint32_t              n_tokens           = 0;
-    bool                  exact_prefix_match = false; // true iff contiguous prefix with zero RoPE shift
-    std::vector<uint32_t> epic_suppressed_positions;  // composed token offsets with EPIC sink suppression
-    std::vector<uint32_t> recompute_positions;        // composed token offsets selected for KV recompute
+    uint32_t              old_start_pos                = 0;
+    uint32_t              new_start_pos                = 0;
+    int64_t               rope_delta_pos               = 0;     // new_start_pos - old_start_pos
+    uint32_t              n_tokens                     = 0;
+    uint32_t              primer_tokens_stripped       = 0;     // duplicate leading primer tokens stripped (chunks 1..N-1)
+    uint32_t              deltanet_only_refresh_tokens = 0;     // tail tokens refreshed via O(N) DeltaNet-only state propagation
+    bool                  exact_prefix_match           = false; // true iff contiguous prefix with zero RoPE shift
+    std::vector<uint32_t> epic_suppressed_positions;            // composed token offsets with EPIC sink suppression
+    std::vector<uint32_t> recompute_positions;                  // composed token offsets selected for KV recompute
 };
 
 struct llama_cacheblend_plan {
@@ -61,10 +64,15 @@ struct llama_cacheblend_plan {
     uint32_t              epic_sinks_suppressed        = 0;
     uint32_t              deltanet_prefix_reuse_tokens = 0;
     uint32_t              deltanet_tail_tokens         = 0;
+    uint32_t              deltanet_only_refresh_tokens = 0;
+    uint32_t              primer_tokens_stripped       = 0;
     bool                  deltanet_chunkwise_refresh   = false;
     std::vector<uint32_t> deltanet_refresh_chunk_indices;
     double                estimated_ttft_speedup       = 1.0;
 };
+
+// Returns true if `path` identifies the synthetic DeltaNet 64-token static primer span.
+bool llama_cacheblend_is_primer_span(const std::string & path);
 
 struct llama_cacheblend_compose_result {
     llama_cacheblend_plan plan;

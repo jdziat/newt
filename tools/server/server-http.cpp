@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <memory>
@@ -352,9 +353,26 @@ bool server_http_context::init_listener(const common_params & params) {
         // for other error codes, we skip processing here because it's already done by res->error()
     });
 
-    // set timeouts and change hostname and port
+    // set timeouts, payload cap, and change hostname and port
     srv->set_read_timeout (params.timeout_read);
     srv->set_write_timeout(params.timeout_write);
+    {
+        // Allow large P2P CLS context bundle transfers (/v1/contexts/import) up to
+        // LLAMA_MAX_BUNDLE_MB (default 1024 MiB = 1 GiB) plus base64 JSON envelope headroom.
+        // Non-bundle endpoints still enforce their own tighter per-route limits.
+        size_t max_bundle_mb = 1024u;
+        if (const char * raw = std::getenv("LLAMA_MAX_BUNDLE_MB")) {
+            if (raw[0] != '\0') {
+                char * end = nullptr;
+                const unsigned long long parsed = std::strtoull(raw, &end, 10);
+                if (end && end != raw && *end == '\0' && parsed >= 1ULL) {
+                    max_bundle_mb = static_cast<size_t>(std::min<unsigned long long>(parsed, 4096ULL));
+                }
+            }
+        }
+        const size_t max_http_payload_bytes = ((max_bundle_mb * 4u) / 3u + 16u) << 20;
+        srv->set_payload_max_length(max_http_payload_bytes);
+    }
     srv->set_socket_options([reuse_port = params.reuse_port](const socket_t sock) {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
         if (reuse_port) {
