@@ -436,6 +436,21 @@ bool common_speculative_jetspec_draft_tree(
         float                          * out_unref_entropy = nullptr,
         float                          * out_ref_entropy   = nullptr);
 
+// Live single-layer / multi-layer shape-adaptive JetSpec++ dispatch helper:
+// Accepts `hidden_dim == d_draft` (prefused), `hidden_dim == n_fusion_layers * d_tgt` (raw concat),
+// OR `hidden_dim == d_tgt` (single target hidden state automatically tiled across `n_fusion_layers` slots).
+bool common_speculative_jetspec_draft_tree_from_embd(
+        common_speculative             * spec,
+        llama_seq_id                     seq_id,
+        llama_token                      id_last,
+        const float                    * hidden_in,
+        int32_t                          hidden_dim,
+        int32_t                          max_nodes,
+        common_speculative_verify_tree & out_tree,
+        std::vector<float>             * out_cum_probs     = nullptr,
+        float                          * out_unref_entropy = nullptr,
+        float                          * out_ref_entropy   = nullptr);
+
 bool common_speculative_jetspec_verify_tree_lossless(
         const common_speculative_verify_tree & tree,
         const float                          * target_logits_per_node,

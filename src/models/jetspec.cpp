@@ -13,11 +13,42 @@
 #include <queue>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
 
 // Keep all helpers strictly inside anonymous namespace for UNITY_BUILD safety in src/models/*.cpp.
+
+template <typename Fn>
+static inline void js_parallel_for(int64_t n, int64_t min_chunk, Fn && fn) {
+    if (n <= 0) {
+        return;
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    int64_t n_thr = (hw > 1u) ? static_cast<int64_t>(std::min<unsigned>(hw, 32u)) : 1;
+    if (min_chunk > 0) {
+        n_thr = std::min<int64_t>(n_thr, (n + min_chunk - 1) / min_chunk);
+    }
+    if (n_thr <= 1) {
+        fn(0, 0, n);
+        return;
+    }
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(n_thr - 1));
+    const int64_t chunk = (n + n_thr - 1) / n_thr;
+    for (int64_t t = 1; t < n_thr; ++t) {
+        const int64_t beg = t * chunk;
+        const int64_t end = std::min<int64_t>(n, beg + chunk);
+        if (beg < end) {
+            threads.emplace_back([&, t, beg, end]() { fn(t, beg, end); });
+        }
+    }
+    fn(0, 0, std::min<int64_t>(n, chunk));
+    for (auto & th : threads) {
+        th.join();
+    }
+}
 
 static inline float js_sigmoid(float x) {
     if (x >= 0.0f) {
@@ -40,42 +71,152 @@ static inline void js_rmsnorm(const float * x, const float * w, float * out, int
 }
 
 static inline void js_matvec(const float * W, const float * x, float * y, int32_t rows, int32_t cols, bool add = false) {
-    for (int32_t r = 0; r < rows; ++r) {
-        const float * wr = W + static_cast<size_t>(r) * static_cast<size_t>(cols);
-        float acc = add ? y[r] : 0.0f;
-        for (int32_t c = 0; c < cols; ++c) {
-            acc += wr[c] * x[c];
+    js_parallel_for(static_cast<int64_t>(rows), 512, [&](int64_t, int64_t beg, int64_t end) {
+        for (int64_t r = beg; r < end; ++r) {
+            const float * wr = W + static_cast<size_t>(r) * static_cast<size_t>(cols);
+            float acc = add ? y[r] : 0.0f;
+            for (int32_t c = 0; c < cols; ++c) {
+                acc += wr[c] * x[c];
+            }
+            y[r] = acc;
         }
-        y[r] = acc;
-    }
+    });
 }
 
 static inline float js_softmax_and_entropy(const float * logits, float * probs, int32_t n) {
     if (n <= 0) {
         return 0.0f;
     }
-    float max_l = logits[0];
-    for (int32_t i = 1; i < n; ++i) {
-        if (logits[i] > max_l) {
-            max_l = logits[i];
+    if (n < 8192) {
+        float max_l = logits[0];
+        for (int32_t i = 1; i < n; ++i) {
+            if (logits[i] > max_l) {
+                max_l = logits[i];
+            }
         }
+        double sum = 0.0;
+        for (int32_t i = 0; i < n; ++i) {
+            const float e = std::exp(logits[i] - max_l);
+            probs[i] = e;
+            sum += static_cast<double>(e);
+        }
+        const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+        double ent = 0.0;
+        for (int32_t i = 0; i < n; ++i) {
+            const float p = probs[i] * inv;
+            probs[i] = p;
+            if (p > 1e-12f) {
+                ent -= static_cast<double>(p) * std::log(static_cast<double>(p));
+            }
+        }
+        return static_cast<float>(ent);
     }
+
+    float max_tls[32];
+    for (int i = 0; i < 32; ++i) max_tls[i] = -std::numeric_limits<float>::infinity();
+    js_parallel_for(static_cast<int64_t>(n), 8192, [&](int64_t tid, int64_t beg, int64_t end) {
+        float lm = logits[beg];
+        for (int64_t i = beg + 1; i < end; ++i) {
+            if (logits[i] > lm) lm = logits[i];
+        }
+        max_tls[tid] = lm;
+    });
+    float max_l = max_tls[0];
+    for (int i = 1; i < 32; ++i) {
+        if (max_tls[i] > max_l) max_l = max_tls[i];
+    }
+
+    double sum_tls[32] = {};
+    js_parallel_for(static_cast<int64_t>(n), 8192, [&](int64_t tid, int64_t beg, int64_t end) {
+        double s = 0.0;
+        for (int64_t i = beg; i < end; ++i) {
+            const float e = std::exp(logits[i] - max_l);
+            probs[i] = e;
+            s += static_cast<double>(e);
+        }
+        sum_tls[tid] = s;
+    });
     double sum = 0.0;
-    for (int32_t i = 0; i < n; ++i) {
-        const float e = std::exp(logits[i] - max_l);
-        probs[i] = e;
-        sum += static_cast<double>(e);
-    }
+    for (int i = 0; i < 32; ++i) sum += sum_tls[i];
     const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
-    double ent = 0.0;
-    for (int32_t i = 0; i < n; ++i) {
-        const float p = probs[i] * inv;
-        probs[i] = p;
-        if (p > 1e-12f) {
-            ent -= static_cast<double>(p) * std::log(static_cast<double>(p));
+
+    double ent_tls[32] = {};
+    js_parallel_for(static_cast<int64_t>(n), 8192, [&](int64_t tid, int64_t beg, int64_t end) {
+        double e = 0.0;
+        for (int64_t i = beg; i < end; ++i) {
+            const float p = probs[i] * inv;
+            probs[i] = p;
+            if (p > 1e-12f) {
+                e -= static_cast<double>(p) * std::log(static_cast<double>(p));
+            }
         }
-    }
+        ent_tls[tid] = e;
+    });
+    double ent = 0.0;
+    for (int i = 0; i < 32; ++i) ent += ent_tls[i];
     return static_cast<float>(ent);
+}
+
+// Fast parallel top-M extraction over large vocabs (avoids O(V) pair copy + single-threaded partial_sort).
+static inline void js_topk_probs(
+        const float * probs,
+        int32_t       n,
+        int32_t       top_m,
+        std::vector<std::pair<float, int32_t>> & out_top) {
+    out_top.clear();
+    if (n <= 0 || top_m <= 0) {
+        return;
+    }
+    const int32_t m = std::min<int32_t>(top_m, n);
+    auto cmp = [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+    auto insert_top = [&](std::vector<std::pair<float, int32_t>> & buf, float val, int32_t idx) {
+        if (static_cast<int32_t>(buf.size()) < m) {
+            buf.emplace_back(val, idx);
+            if (static_cast<int32_t>(buf.size()) == m) {
+                std::sort(buf.begin(), buf.end(), cmp);
+            }
+            return;
+        }
+        const auto & last = buf.back();
+        if (val < last.first || (val == last.first && idx >= last.second)) {
+            return;
+        }
+        buf.back() = { val, idx };
+        for (int32_t j = m - 1; j > 0 && cmp(buf[static_cast<size_t>(j)], buf[static_cast<size_t>(j - 1)]); --j) {
+            std::swap(buf[static_cast<size_t>(j)], buf[static_cast<size_t>(j - 1)]);
+        }
+    };
+
+    if (n < 8192) {
+        out_top.reserve(static_cast<size_t>(m));
+        for (int32_t i = 0; i < n; ++i) {
+            insert_top(out_top, probs[i], i);
+        }
+        std::sort(out_top.begin(), out_top.end(), cmp);
+        return;
+    }
+
+    std::vector<std::pair<float, int32_t>> local[32];
+    js_parallel_for(static_cast<int64_t>(n), 8192, [&](int64_t tid, int64_t beg, int64_t end) {
+        auto & buf = local[tid];
+        buf.reserve(static_cast<size_t>(m));
+        for (int64_t i = beg; i < end; ++i) {
+            insert_top(buf, probs[i], static_cast<int32_t>(i));
+        }
+    });
+    std::vector<std::pair<float, int32_t>> merged;
+    merged.reserve(static_cast<size_t>(m) * 32u);
+    for (int t = 0; t < 32; ++t) {
+        merged.insert(merged.end(), local[t].begin(), local[t].end());
+    }
+    std::sort(merged.begin(), merged.end(), cmp);
+    if (static_cast<int32_t>(merged.size()) > m) {
+        merged.resize(static_cast<size_t>(m));
+    }
+    out_top = std::move(merged);
 }
 
 } // anonymous namespace
@@ -113,16 +254,18 @@ struct llama_jetspec_model {
             const float bc1 = 1.0f - std::pow(b1, static_cast<float>(step));
             const float bc2 = 1.0f - std::pow(b2, static_cast<float>(step));
             const size_t n = std::min(data.size(), grad.size());
-            for (size_t i = 0; i < n; ++i) {
-                float g = grad[i];
-                if (!std::isfinite(g)) continue;
-                g = std::clamp(g, -5.0f, 5.0f);
-                m[i] = b1 * m[i] + (1.0f - b1) * g;
-                v[i] = b2 * v[i] + (1.0f - b2) * g * g;
-                const float mh = m[i] / bc1;
-                const float vh = v[i] / bc2;
-                data[i] = data[i] * (1.0f - lr * wd) - lr * mh / (std::sqrt(vh) + eps);
-            }
+            js_parallel_for(static_cast<int64_t>(n), 65536, [&](int64_t, int64_t beg, int64_t end) {
+                for (int64_t i = beg; i < end; ++i) {
+                    float g = grad[static_cast<size_t>(i)];
+                    if (!std::isfinite(g)) continue;
+                    g = std::clamp(g, -5.0f, 5.0f);
+                    m[static_cast<size_t>(i)] = b1 * m[static_cast<size_t>(i)] + (1.0f - b1) * g;
+                    v[static_cast<size_t>(i)] = b2 * v[static_cast<size_t>(i)] + (1.0f - b2) * g * g;
+                    const float mh = m[static_cast<size_t>(i)] / bc1;
+                    const float vh = v[static_cast<size_t>(i)] / bc2;
+                    data[static_cast<size_t>(i)] = data[static_cast<size_t>(i)] * (1.0f - lr * wd) - lr * mh / (std::sqrt(vh) + eps);
+                }
+            });
         }
     };
 
@@ -460,7 +603,7 @@ bool llama_jetspec_draft_block(
     // Each pass extracts top-M probability-weighted soft embeddings from slot i-1's distribution,
     // projects via w_refine + refine_gate into slot i, and sharpens conditional block logits.
     const int32_t top_m = std::min<int32_t>(16, V);
-    std::vector<std::pair<float, int32_t>> top_buf(static_cast<size_t>(V));
+    std::vector<std::pair<float, int32_t>> top_buf;
     std::vector<float> soft_embd(static_cast<size_t>(K) * static_cast<size_t>(D));
     std::vector<float> delta(static_cast<size_t>(D));
     std::vector<float> H_next(H.size());
@@ -471,20 +614,16 @@ bool llama_jetspec_draft_block(
         for (int32_t i = 0; i < K; ++i) {
             const float * li = cur_logits.data() + static_cast<size_t>(i) * static_cast<size_t>(V);
             js_softmax_and_entropy(li, probs.data(), V);
-            for (int32_t v = 0; v < V; ++v) {
-                top_buf[static_cast<size_t>(v)] = { probs[static_cast<size_t>(v)], v };
-            }
-            std::partial_sort(top_buf.begin(), top_buf.begin() + top_m, top_buf.end(),
-                [](const auto & a, const auto & b) { return a.first > b.first; });
+            js_topk_probs(probs.data(), V, top_m, top_buf);
 
             float * se = soft_embd.data() + static_cast<size_t>(i) * static_cast<size_t>(D);
             std::fill(se, se + D, 0.0f);
             float mass = 0.0f;
-            for (int32_t m_idx = 0; m_idx < top_m; ++m_idx) {
+            for (int32_t m_idx = 0; m_idx < static_cast<int32_t>(top_buf.size()); ++m_idx) {
                 mass += top_buf[static_cast<size_t>(m_idx)].first;
             }
             const float inv_mass = (mass > 1e-8f) ? (1.0f / mass) : 0.0f;
-            for (int32_t m_idx = 0; m_idx < top_m; ++m_idx) {
+            for (int32_t m_idx = 0; m_idx < static_cast<int32_t>(top_buf.size()); ++m_idx) {
                 const float w = top_buf[static_cast<size_t>(m_idx)].first * inv_mass;
                 const int32_t tok = top_buf[static_cast<size_t>(m_idx)].second;
                 const float * te = model->tok_embd.data.data() + static_cast<size_t>(tok) * static_cast<size_t>(D);
@@ -515,9 +654,11 @@ bool llama_jetspec_draft_block(
                        model->out_norm.data.data(), normed.data(), D);
             float * li = cur_logits.data() + static_cast<size_t>(i) * static_cast<size_t>(V);
             js_matvec(model->lm_head.data.data(), normed.data(), li, V, D);
-            for (int32_t v = 0; v < V; ++v) {
-                li[v] *= sharpen;
-            }
+            js_parallel_for(static_cast<int64_t>(V), 16384, [&](int64_t, int64_t beg, int64_t end) {
+                for (int64_t v = beg; v < end; ++v) {
+                    li[v] *= sharpen;
+                }
+            });
             ent_sum += js_softmax_and_entropy(li, probs.data(), V);
         }
         ref_ent = ent_sum / static_cast<float>(K);
@@ -570,25 +711,18 @@ bool llama_jetspec_draft_tree(
         return false;
     }
 
-    // Extract top-B candidates per block slot (1..K).
+    // Extract top-B candidates per block slot (1..K) using parallel top-k extraction.
     const int32_t top_b = std::clamp<int32_t>(c.branch_top_k, 1, std::min<int32_t>(4, V));
     std::vector<float> probs(static_cast<size_t>(V));
-    std::vector<std::pair<float, int32_t>> cand(static_cast<size_t>(V));
+    std::vector<std::pair<float, int32_t>> cand;
     std::vector<std::vector<std::pair<int32_t, float>>> slot_top(static_cast<size_t>(K));
 
     for (int32_t s = 0; s < K; ++s) {
         js_softmax_and_entropy(logits_ref.data() + static_cast<size_t>(s) * static_cast<size_t>(V), probs.data(), V);
-        for (int32_t v = 0; v < V; ++v) {
-            cand[static_cast<size_t>(v)] = { probs[static_cast<size_t>(v)], v };
-        }
-        std::partial_sort(cand.begin(), cand.begin() + top_b, cand.end(),
-            [](const auto & a, const auto & b) {
-                if (a.first != b.first) return a.first > b.first;
-                return a.second < b.second;
-            });
-        slot_top[static_cast<size_t>(s)].reserve(static_cast<size_t>(top_b));
-        for (int32_t b = 0; b < top_b; ++b) {
-            slot_top[static_cast<size_t>(s)].emplace_back(cand[static_cast<size_t>(b)].second, cand[static_cast<size_t>(b)].first);
+        js_topk_probs(probs.data(), V, top_b, cand);
+        slot_top[static_cast<size_t>(s)].reserve(cand.size());
+        for (size_t b = 0; b < cand.size(); ++b) {
+            slot_top[static_cast<size_t>(s)].emplace_back(cand[b].second, cand[b].first);
         }
     }
 
@@ -814,14 +948,26 @@ bool llama_jetspec_train_step(
         js_rmsnorm(slot_h.data(), model->out_norm.data.data(), slot_norm.data(), D);
 
         std::fill(d_h.begin(), d_h.end(), 0.0f);
-        for (int32_t v = 0; v < V; ++v) {
-            const float dl = d_logit[static_cast<size_t>(v)];
-            if (std::fabs(dl) < 1e-9f) continue;
-            float * gl = grad_lm.data() + static_cast<size_t>(v) * static_cast<size_t>(D);
-            const float * wl = model->lm_head.data.data() + static_cast<size_t>(v) * static_cast<size_t>(D);
-            for (int32_t d = 0; d < D; ++d) {
-                gl[d] += dl * slot_norm[static_cast<size_t>(d)];
-                d_h[static_cast<size_t>(d)] += dl * wl[d];
+        std::vector<float> dh_tls[32];
+        js_parallel_for(static_cast<int64_t>(V), 2048, [&](int64_t tid, int64_t beg, int64_t end) {
+            auto & loc = dh_tls[tid];
+            loc.assign(static_cast<size_t>(D), 0.0f);
+            for (int64_t v = beg; v < end; ++v) {
+                const float dl = d_logit[static_cast<size_t>(v)];
+                if (std::fabs(dl) < 1e-9f) continue;
+                float * gl = grad_lm.data() + static_cast<size_t>(v) * static_cast<size_t>(D);
+                const float * wl = model->lm_head.data.data() + static_cast<size_t>(v) * static_cast<size_t>(D);
+                for (int32_t d = 0; d < D; ++d) {
+                    gl[d] += dl * slot_norm[static_cast<size_t>(d)];
+                    loc[static_cast<size_t>(d)] += dl * wl[d];
+                }
+            }
+        });
+        for (int t = 0; t < 32; ++t) {
+            if (!dh_tls[t].empty()) {
+                for (int32_t d = 0; d < D; ++d) {
+                    d_h[static_cast<size_t>(d)] += dh_tls[t][static_cast<size_t>(d)];
+                }
             }
         }
 

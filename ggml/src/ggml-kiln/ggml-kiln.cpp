@@ -686,6 +686,8 @@ struct kiln_kernel_table {
     int statequant_unpack_damp_int8_to_f32 = -1;
     int statequant_pack_f32_to_leap_int4   = -1;
     int dspark_mega_walk_f32               = -1;
+    int dspark_mega_step_partial_f32       = -1;
+    int dspark_mega_step_reduce_f32        = -1;
     int inkling_dsconv_f32             = -1;
     int inkling_mix_1k_f32             = -1;
     int inkling_wsum_sconv_bs1_f32     = -1;
@@ -1712,7 +1714,16 @@ static bool init_device_state_locked(kiln_device_state * state) {
                 is_prefill_gemm = false;
                 cur_kname.clear();
             }
-            if (in_kernel && is_inv && !emitted_inv) {
+            const bool need_kv_inv = (cur_kname == "set_rows_kv_compress_f32" ||
+                                      cur_kname == "dequant_kv_compress_f16" ||
+                                      cur_kname == "fattn_ggml_oscar2_d128_f32" ||
+                                      cur_kname == "fattn_ggml_tq_qjl_d128_f32" ||
+                                      cur_kname == "fattn_ggml_kv_d256_f32" ||
+                                      cur_kname == "fattn_ggml_kv_reduce_f32" ||
+                                      cur_kname == "kv_2kb_encode_rows_f32" ||
+                                      cur_kname == "set_rows_q8_0_f32" ||
+                                      cur_kname == "fattn_ggml_2kb_f32");
+            if (in_kernel && (is_inv || need_kv_inv) && !emitted_inv) {
                 size_t f = line.find_first_not_of(" \t");
                 if (f != std::string::npos && line[f] != '.' && line[f] != ';') {
                     out += "  buffer_gl0_inv\n  s_gl1_inv\n  s_dcache_inv\n";
@@ -2446,6 +2457,8 @@ static bool init_device_state_locked(kiln_device_state * state) {
     state->kernels.statequant_unpack_damp_int8_to_f32 = find_opt_k("statequant_unpack_damp_int8_to_f32");
     state->kernels.statequant_pack_f32_to_leap_int4   = find_opt_k("statequant_pack_f32_to_leap_int4");
     state->kernels.dspark_mega_walk_f32               = find_opt_k("dspark_mega_walk_f32");
+    state->kernels.dspark_mega_step_partial_f32       = find_opt_k("dspark_mega_step_partial_f32");
+    state->kernels.dspark_mega_step_reduce_f32        = find_opt_k("dspark_mega_step_reduce_f32");
 
     if (state->kernels.mul_mat_f32  < 0 || state->kernels.mul_mat_f16  < 0 ||
         state->kernels.mul_mat_bf16 < 0 || state->kernels.mul_mat_q8_0 < 0 ||
@@ -9328,7 +9341,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                                     (src1->ne[1] == 1 || fits_u32_size(src1->nb[1])) &&
                                     fits_u32_size(op->nb[2]);
                 kiln_gpu_buffer * bufs[3] = { bo0, bo1, bod };
-                int barrier = 1;
+                int barrier = 4;
                 for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3) {
                     if (can_3d) {
                         ggml_kiln::ka_set_rows_kv_compress_t ka = {};
@@ -9395,7 +9408,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                                     (src1->ne[1] == 1 || fits_u32_size(src1->nb[1])) &&
                                     fits_u32_size(op->nb[2]);
                 kiln_gpu_buffer * bufs[3] = { bo0, bo1, bod };
-                int barrier = 1;
+                int barrier = 4;
                 for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3) {
                     if (can_3d) {
                         ggml_kiln::ka_kv_2kb_encode_rows_t ka = {};
@@ -11887,7 +11900,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         rk.sinks_ne1  = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
                         kiln_gpu_buffer * rbufs[3] = { split_bo, bod, bosi };
                         rc = launch_async_locked(state, state->kernels.fattn_ggml_kv_reduce_f32,
-                                                 32u, H_Q, B, &rk, rbufs, bosi ? 3u : 2u, 2);
+                                                 32u, H_Q, B, &rk, rbufs, bosi ? 3u : 2u, 4);
                         return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
                     }
 
@@ -30354,14 +30367,36 @@ static int ggml_kiln_dspark_megakernel_walk(const void * raw_params) {
         return -11;
     }
 
-    // Per-call dynamic staging buffer holds only base_logits, anchor_tokens, and outputs;
+    // Multi-WG vocab-sharded 2-stage dispatch for large vocab (> 2048) saturates all CUs
+    // instead of running on a single CU.
+    const bool use_sharded =
+        (p->n_vocab > 2048) &&
+        (!state->is_gfx12 || p->n_blocks <= 65535) &&
+        state->kernels.dspark_mega_step_partial_f32 >= 0 &&
+        state->kernels.dspark_mega_step_reduce_f32 >= 0;
+    uint32_t grid_v = 1u;
+    uint32_t rows_per_wg = static_cast<uint32_t>(p->n_vocab);
+    if (use_sharded) {
+        const uint32_t max_shards = 128u;
+        const uint32_t want = (static_cast<uint32_t>(p->n_vocab) + 255u) / 256u;
+        grid_v = std::clamp<uint32_t>(want, 8u, max_shards);
+        rows_per_wg = ((static_cast<uint32_t>(p->n_vocab) + grid_v - 1u) / grid_v + 3u) & ~3u;
+        grid_v = (static_cast<uint32_t>(p->n_vocab) + rows_per_wg - 1u) / rows_per_wg;
+    }
+
+    const size_t sz_ctrl    = use_sharded ? ((size_t) p->n_blocks * 2u * sizeof(int32_t)) : 0u;
+    const size_t sz_partial = use_sharded ? ((size_t) p->n_blocks * (size_t) grid_v * 16u) : 0u;
+
+    // Per-call dynamic staging buffer holds only base_logits, anchor_tokens, tiny ctrl/partial scratch, and outputs;
     // W1/W2 stay persistently cached in dedicated GPU BOs across calls.
-    const size_t off_base   = 0u;
-    const size_t off_anchor = kiln_align256(off_base + sz_base);
-    const size_t off_otok   = kiln_align256(off_anchor + sz_anchor);
-    const size_t off_oprob  = kiln_align256(off_otok + sz_otok);
-    const size_t off_onst   = kiln_align256(off_oprob + sz_oprob);
-    const size_t total_sz   = kiln_align256(off_onst + sz_onst);
+    const size_t off_base    = 0u;
+    const size_t off_anchor  = kiln_align256(off_base + sz_base);
+    const size_t off_otok    = kiln_align256(off_anchor + sz_anchor);
+    const size_t off_oprob   = kiln_align256(off_otok + sz_otok);
+    const size_t off_onst    = kiln_align256(off_oprob + sz_oprob);
+    const size_t off_ctrl    = kiln_align256(off_onst + sz_onst);
+    const size_t off_partial = kiln_align256(off_ctrl + sz_ctrl);
+    const size_t total_sz    = kiln_align256(off_partial + sz_partial);
     if (total_sz == 0u || total_sz > kMaxDsparkMegaStageBytes) {
         return -11;
     }
@@ -30425,26 +30460,75 @@ static int ggml_kiln_dspark_megakernel_walk(const void * raw_params) {
     std::memcpy(base_p + off_base,   p->base_logits,   sz_base);
     std::memcpy(base_p + off_anchor, p->anchor_tokens, sz_anchor);
 
-    ggml_kiln::ka_dspark_mega_walk_t ka = {};
-    ka.base_logits_va = base_va + off_base;
-    ka.w1_va          = wslot.w1_va;
-    ka.w2_va          = wslot.w2_va;
-    ka.anchor_va      = base_va + off_anchor;
-    ka.out_tokens_va  = base_va + off_otok;
-    ka.out_probs_va   = base_va + off_oprob;
-    ka.out_n_steps_va = base_va + off_onst;
-    ka.n_steps        = static_cast<uint32_t>(p->n_steps);
-    ka.n_vocab        = static_cast<uint32_t>(p->n_vocab);
-    ka.rank           = static_cast<uint32_t>(p->rank);
-    ka.p_min          = p->p_min;
-    ka.n_vocab_in     = static_cast<uint32_t>(n_vocab_in_eff);
-    ka.pad0           = 0u;
-
     kiln_gpu_buffer * bufs[2] = { stage_bo, wslot.handle.bo };
-    if (launch_async_locked(state, state->kernels.dspark_mega_walk_f32,
-                            32u, static_cast<uint32_t>(p->n_blocks), 1u,
-                            &ka, bufs, 2u, 1, 1u) != 0) {
-        return -5;
+    const uint32_t wg_x = 32u;
+
+    if (use_sharded) {
+        auto * ctrl_p = reinterpret_cast<int32_t *>(base_p + off_ctrl);
+        auto * onst_p = reinterpret_cast<int32_t *>(base_p + off_onst);
+        for (int32_t b = 0; b < p->n_blocks; ++b) {
+            ctrl_p[b * 2 + 0] = p->anchor_tokens[b];
+            ctrl_p[b * 2 + 1] = 0;
+            onst_p[b]         = 0;
+        }
+        for (int32_t s = 0; s < p->n_steps; ++s) {
+            ggml_kiln::ka_dspark_mega_step_partial_t pka = {};
+            pka.base_logits_va = base_va + off_base;
+            pka.w1_va          = wslot.w1_va;
+            pka.w2_va          = wslot.w2_va;
+            pka.ctrl_va        = base_va + off_ctrl;
+            pka.partial_va     = base_va + off_partial;
+            pka.n_steps        = static_cast<uint32_t>(p->n_steps);
+            pka.n_vocab        = static_cast<uint32_t>(p->n_vocab);
+            pka.rank           = static_cast<uint32_t>(p->rank);
+            pka.n_vocab_in     = static_cast<uint32_t>(n_vocab_in_eff);
+            pka.step_idx       = static_cast<uint32_t>(s);
+            pka.grid_v         = grid_v;
+            pka.rows_per_wg    = rows_per_wg;
+            pka.pad0           = 0u;
+            if (launch_async_locked(state, state->kernels.dspark_mega_step_partial_f32,
+                                    wg_x, grid_v, static_cast<uint32_t>(p->n_blocks),
+                                    &pka, bufs, 2u, (s == 0) ? 1 : 2, 1u) != 0) {
+                return -5;
+            }
+
+            ggml_kiln::ka_dspark_mega_step_reduce_t rka = {};
+            rka.partial_va     = base_va + off_partial;
+            rka.ctrl_va        = base_va + off_ctrl;
+            rka.out_tokens_va  = base_va + off_otok;
+            rka.out_probs_va   = base_va + off_oprob;
+            rka.out_n_steps_va = base_va + off_onst;
+            rka.n_steps        = static_cast<uint32_t>(p->n_steps);
+            rka.step_idx       = static_cast<uint32_t>(s);
+            rka.grid_v         = grid_v;
+            rka.p_min          = p->p_min;
+            if (launch_async_locked(state, state->kernels.dspark_mega_step_reduce_f32,
+                                    wg_x, static_cast<uint32_t>(p->n_blocks), 1u,
+                                    &rka, bufs, 2u, 2, 1u) != 0) {
+                return -5;
+            }
+        }
+    } else {
+        ggml_kiln::ka_dspark_mega_walk_t ka = {};
+        ka.base_logits_va = base_va + off_base;
+        ka.w1_va          = wslot.w1_va;
+        ka.w2_va          = wslot.w2_va;
+        ka.anchor_va      = base_va + off_anchor;
+        ka.out_tokens_va  = base_va + off_otok;
+        ka.out_probs_va   = base_va + off_oprob;
+        ka.out_n_steps_va = base_va + off_onst;
+        ka.n_steps        = static_cast<uint32_t>(p->n_steps);
+        ka.n_vocab        = static_cast<uint32_t>(p->n_vocab);
+        ka.rank           = static_cast<uint32_t>(p->rank);
+        ka.p_min          = p->p_min;
+        ka.n_vocab_in     = static_cast<uint32_t>(n_vocab_in_eff);
+        ka.pad0           = 0u;
+
+        if (launch_async_locked(state, state->kernels.dspark_mega_walk_f32,
+                                wg_x, static_cast<uint32_t>(p->n_blocks), 1u,
+                                &ka, bufs, 2u, 1, 1u) != 0) {
+            return -5;
+        }
     }
     ensure_idle_locked(state);
 

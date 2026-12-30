@@ -58,6 +58,36 @@ struct alignas(8) ka_dspark_mega_walk_t {
     uint32_t pad0;           // 0x4c
 };
 static_assert(sizeof(ka_dspark_mega_walk_t) == 80, "ka_dspark_mega_walk_t size");
+struct alignas(8) ka_dspark_mega_step_partial_t {
+    uint64_t base_logits_va; // 0x00: [n_blocks, n_steps, n_vocab] F32
+    uint64_t w1_va;          // 0x08: [n_vocab_in, rank] F32
+    uint64_t w2_va;          // 0x10: [n_vocab, rank] F32
+    uint64_t ctrl_va;        // 0x18: [n_blocks, 2] I32 {prev_tok, stop_flag}
+    uint64_t partial_va;     // 0x20: [n_blocks, grid_v, 4] {max_f32, idx_i32, sum_f32, pad}
+    uint32_t n_steps;        // 0x28
+    uint32_t n_vocab;        // 0x2c
+    uint32_t rank;           // 0x30 (<= 256)
+    uint32_t n_vocab_in;     // 0x34 (bounds check for prev_tok)
+    uint32_t step_idx;       // 0x38 (0..n_steps-1)
+    uint32_t grid_v;         // 0x3c (vocab shard count)
+    uint32_t rows_per_wg;    // 0x40 (ceil(n_vocab / grid_v), multiple of 4)
+    uint32_t pad0;           // 0x44
+};
+static_assert(sizeof(ka_dspark_mega_step_partial_t) == 72, "ka_dspark_mega_step_partial_t size");
+
+struct alignas(8) ka_dspark_mega_step_reduce_t {
+    uint64_t partial_va;     // 0x00: [n_blocks, grid_v, 4] {max_f32, idx_i32, sum_f32, pad}
+    uint64_t ctrl_va;        // 0x08: [n_blocks, 2] I32 {prev_tok, stop_flag}
+    uint64_t out_tokens_va;  // 0x10: [n_blocks, n_steps] I32
+    uint64_t out_probs_va;   // 0x18: [n_blocks, n_steps] F32
+    uint64_t out_n_steps_va; // 0x20: [n_blocks] I32
+    uint32_t n_steps;        // 0x28
+    uint32_t step_idx;       // 0x2c
+    uint32_t grid_v;         // 0x30
+    float    p_min;          // 0x34
+};
+static_assert(sizeof(ka_dspark_mega_step_reduce_t) == 56, "ka_dspark_mega_step_reduce_t size");
+
 
 // Fast sampled content fingerprint over first, last, and up to 64 strided 32-bit words
 // for best-effort host buffer change detection; callers mutating weights in-place at
@@ -777,14 +807,820 @@ static inline void emit_dspark_mega_walk_kernel(std::string & out, bool is_gfx9)
     out += buf;
 }
 
+// =============================================================================
+// Stage 1 of Multi-WG Vocab-Sharded DSpark Megakernel: `dspark_mega_step_partial_f32`
+//   Grid: (grid_v, n_blocks, 1), WG: 32 (GFX11) / 64 (GFX9, lanes 0..31 active).
+//   Saturates all 40 CUs on Strix Halo / 304 CUs on MI325X by sharding the vocab
+//   rows of w2 across `grid_v` workgroups using the fast 4-row b128 coalesced
+//   dot-product path and reducing lanes 0..3 in LDS (only 2 strides: 2 and 1).
+//   LDS (1536 B):
+//     [0x000 .. 0x3FF] : markov[256] floats
+//     [0x400 .. 0x47F] : red_val[32] floats
+//     [0x480 .. 0x4FF] : red_idx[32] i32
+//     [0x500 .. 0x57F] : red_sum[32] floats
+// =============================================================================
+static inline void emit_dspark_mega_step_partial_kernel(std::string & out, bool is_gfx9) {
+    const char * s_ld4    = is_gfx9 ? "s_load_dwordx4"      : "s_load_b128";
+    const char * s_ld2    = is_gfx9 ? "s_load_dwordx2"      : "s_load_b64";
+    const char * g_ld32   = is_gfx9 ? "global_load_dword"   : "global_load_b32";
+    const char * g_ld128  = is_gfx9 ? "global_load_dwordx4" : "global_load_b128";
+    const char * g_st32   = is_gfx9 ? "global_store_dword"  : "global_store_b32";
+    const char * ds_st    = is_gfx9 ? "ds_write_b32"        : "ds_store_b32";
+    const char * ds_ld    = is_gfx9 ? "ds_read_b32"         : "ds_load_b32";
+    const char * ds_ld128 = is_gfx9 ? "ds_read_b128"        : "ds_load_b128";
+    const char * v_add    = is_gfx9 ? "v_add_u32_e32"       : "v_add_nc_u32_e32";
+    const char * vcc_nm   = is_gfx9 ? "vcc"                 : "vcc_lo";
+    const char * pfx      = is_gfx9 ? "g9"                  : "g11";
+    const char * va_sdst  = is_gfx9 ? "  s_nop 1\n"         : "  s_waitcnt_depctr depctr_va_sdst(0)\n";
+    const char * ex_wait  = is_gfx9 ? "  s_nop 1\n"         : "";
+    const char * save_ex  = is_gfx9 ? "s_and_saveexec_b64"  : "s_and_saveexec_b32";
+    const char * rest_ex  = is_gfx9 ? "s_mov_b64 exec,"     : "s_mov_b32 exec_lo,";
+    const char * ex_reg_a = is_gfx9 ? "s[44:45]"            : "s44";
+    const char * ex_reg_b = is_gfx9 ? "s[46:47]"            : "s46";
+
+    char buf[8192];
+    std::snprintf(buf, sizeof(buf),
+        ".kernel dspark_mega_step_partial_f32\n"
+        "  %s\n"
+        "  .workgroup_id x\n"
+        "  .workgroup_id y\n"
+        "  .vgprs 64\n"
+        "  .sgprs 64\n"
+        "  .lds 1536\n"
+        "  .kernarg_size 72\n"
+        "  .max_workgroup_size %d\n"
+        "  .arg by_value 0 72\n\n"
+        "  ; s2 = shard_id (0..grid_v-1), s3 = block_id (0..n_blocks-1)\n"
+        "  %s s[4:7],   s[0:1], 0x00   ; base_logits_va[4:5], w1_va[6:7]\n"
+        "  %s s[8:11],  s[0:1], 0x10   ; w2_va[8:9], ctrl_va[10:11]\n"
+        "  %s s[12:15], s[0:1], 0x20   ; partial_va[12:13], n_steps(14), n_vocab(15)\n"
+        "  %s s[16:19], s[0:1], 0x30   ; rank(16), n_vocab_in(17), step_idx(18), grid_v(19)\n"
+        "  %s s[20:21], s[0:1], 0x40   ; rows_per_wg(20), pad0(21)\n"
+        "  s_waitcnt lgkmcnt(0)\n\n",
+        is_gfx9 ? ".wave64" : ".wave32",
+        is_gfx9 ? 64 : 32,
+        s_ld4, s_ld4, s_ld4, s_ld4, s_ld2);
+    out += buf;
+
+    if (is_gfx9) {
+        out +=
+            "  ; Wave32-on-Wave64 lane mask (lanes 0..31 active)\n"
+            "  v_cmp_gt_u32_e32 vcc, 32, v0\n"
+            "  s_nop 1\n"
+            "  s_and_saveexec_b64 s[40:41], vcc\n"
+            "  s_nop 1\n\n";
+    }
+
+    // Read ctrl[blk] = {prev_tok, stop_flag}; early exit if stop_flag != 0
+    std::snprintf(buf, sizeof(buf),
+        "  v_lshlrev_b32_e32 v1, 2, v0        ; tid * 4\n"
+        "  v_mov_b32_e32 v47, 1\n"
+        "  s_lshl_b32 s22, s3, 3              ; blk * 8\n"
+        "  s_add_u32  s23, s22, 4             ; blk * 8 + 4\n"
+        "  v_mov_b32_e32 v2, s22\n"
+        "  v_mov_b32_e32 v5, s23\n"
+        "  %s v3, v2, s[10:11]                ; prev_tok\n"
+        "  %s v4, v5, s[10:11]                ; stop_flag\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_readfirstlane_b32 s31, v4\n"
+        "%s"
+        "  s_cmp_eq_u32 s31, 0\n"
+        "  s_cbranch_scc0 .Ldmp_%s_done\n"
+        "  v_readfirstlane_b32 s32, v3\n"
+        "%s"
+        "  s_cmp_lt_u32 s32, s17              ; unsigned check: prev_tok < n_vocab_in\n"
+        "  s_cbranch_scc1 .Ldmp_%s_prev_ok\n"
+        "  s_mov_b32 s32, 0\n"
+        ".Ldmp_%s_prev_ok:\n\n"
+        "  ; Compute shard range [s35=v_beg, s37=v_end)\n"
+        "  s_mul_i32  s35, s2, s20            ; v_beg = shard_id * rows_per_wg\n"
+        "  s_add_u32  s37, s35, s20           ; v_end = min(v_beg + rows_per_wg, n_vocab)\n"
+        "  s_cmp_lt_u32 s37, s15\n"
+        "  s_cselect_b32 s37, s37, s15\n"
+        "  ; Init per-lane online state: (v12=-FLT_MAX, v13=-1, v14=0.0f)\n"
+        "  v_mov_b32_e32 v12, 0xff7fffff\n"
+        "  v_mov_b32_e32 v13, -1\n"
+        "  v_mov_b32_e32 v14, 0\n"
+        "  s_cmp_lt_u32 s35, s37\n"
+        "  s_cbranch_scc0 .Ldmp_%s_store_part\n\n"
+        "  ; Exact 64-bit base_logits_va += (blk * n_steps + step_idx) * (n_vocab * 4)\n"
+        "  s_mul_i32    s24, s3, s14\n"
+        "  s_add_u32    s24, s24, s18\n"
+        "  s_lshl_b32   s27, s15, 2           ; n_vocab * 4\n"
+        "  s_mul_i32    s25, s24, s27\n"
+        "  s_mul_hi_u32 s26, s24, s27\n"
+        "  s_add_u32    s4, s4, s25\n"
+        "  s_addc_u32   s5, s5, s26\n\n"
+        "  ; Exact 64-bit w1_va += prev_tok * (rank * 4), cur_w2_va = w2_va + v_beg * (rank * 4)\n"
+        "  s_lshl_b32   s28, s16, 2           ; rank * 4\n"
+        "  s_mul_i32    s25, s32, s28\n"
+        "  s_mul_hi_u32 s26, s32, s28\n"
+        "  s_add_u32    s6, s6, s25\n"
+        "  s_addc_u32   s7, s7, s26\n"
+        "  s_mul_i32    s25, s35, s28\n"
+        "  s_mul_hi_u32 s26, s35, s28\n"
+        "  s_add_u32    s48, s8, s25\n"
+        "  s_addc_u32   s49, s9, s26\n\n"
+        "  ; Stage 1: Load w1[prev_tok, 0..rank-1] into LDS[0x000..]\n"
+        "  s_mov_b32 s34, 0\n"
+        ".Ldmp_%s_w1_loop:\n"
+        "  s_cmp_lt_u32 s34, s16\n"
+        "  s_cbranch_scc0 .Ldmp_%s_w1_done\n"
+        "  %s v8, s34, v0\n"
+        "  v_cmp_gt_u32_e32 %s, s16, v8\n"
+        "%s"
+        "  %s %s, %s\n"
+        "%s"
+        "  v_lshlrev_b32_e32 v9, 2, v8\n"
+        "  %s v11, v9, s[6:7]\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  %s v9, v11\n"
+        "  %s %s\n"
+        "%s"
+        "  s_add_u32 s34, s34, 32\n"
+        "  s_branch .Ldmp_%s_w1_loop\n"
+        ".Ldmp_%s_w1_done:\n"
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_barrier\n\n",
+        g_ld32, g_ld32,
+        va_sdst, pfx,
+        va_sdst, pfx, pfx, pfx,
+        pfx, pfx,
+        v_add, vcc_nm, va_sdst,
+        save_ex, ex_reg_a, vcc_nm, ex_wait,
+        g_ld32, ds_st,
+        rest_ex, ex_reg_a, ex_wait,
+        pfx, pfx);
+    out += buf;
+
+    // Stage 2: Fast 4-row b128 coalesced vocab scan across [v_beg, v_end)
+    std::snprintf(buf, sizeof(buf),
+        "  ; Fast 4-row b128 path when (rank & 3) == 0 and (v_end - v_beg) >= 4\n"
+        "  s_and_b32 s38, s16, 3\n"
+        "  s_cmp_eq_u32 s38, 0\n"
+        "  s_cbranch_scc0 .Ldmp_%s_tail_v_loop\n"
+        "  s_sub_u32 s38, s37, s35\n"
+        "  s_cmp_ge_u32 s38, 4\n"
+        "  s_cbranch_scc0 .Ldmp_%s_tail_v_loop\n"
+        "  s_sub_u32 s39, s37, 3              ; v_fast_limit = v_end - 3\n\n"
+        ".Ldmp_%s_v4_loop:\n"
+        "  s_cmp_lt_u32 s35, s39\n"
+        "  s_cbranch_scc0 .Ldmp_%s_tail_v_loop\n"
+        "  s_add_u32  s50, s48, s28\n"
+        "  s_addc_u32 s51, s49, 0\n"
+        "  s_add_u32  s52, s50, s28\n"
+        "  s_addc_u32 s53, s51, 0\n"
+        "  s_add_u32  s54, s52, s28\n"
+        "  s_addc_u32 s55, s53, 0\n"
+        "  v_mov_b32_e32 v16, 0\n"
+        "  v_mov_b32_e32 v17, 0\n"
+        "  v_mov_b32_e32 v18, 0\n"
+        "  v_mov_b32_e32 v19, 0\n"
+        "  s_mov_b32 s36, 0\n"
+        ".Ldmp_%s_r4_loop:\n"
+        "  s_cmp_lt_u32 s36, s16\n"
+        "  s_cbranch_scc0 .Ldmp_%s_r4_done\n"
+        "  %s v20, s36, v1\n"
+        "  v_cmp_gt_u32_e32 %s, s16, v20\n"
+        "%s"
+        "  %s %s, %s\n"
+        "%s"
+        "  v_lshlrev_b32_e32 v21, 2, v20\n"
+        "  %s v[24:27], v21\n"
+        "  %s v[28:31], v21, s[48:49]\n"
+        "  %s v[32:35], v21, s[50:51]\n"
+        "  %s v[36:39], v21, s[52:53]\n"
+        "  %s v[40:43], v21, s[54:55]\n"
+        "  s_waitcnt vmcnt(0) lgkmcnt(0)\n"
+        "  v_fma_f32 v16, v28, v24, v16\n"
+        "  v_fma_f32 v16, v29, v25, v16\n"
+        "  v_fma_f32 v16, v30, v26, v16\n"
+        "  v_fma_f32 v16, v31, v27, v16\n"
+        "  v_fma_f32 v17, v32, v24, v17\n"
+        "  v_fma_f32 v17, v33, v25, v17\n"
+        "  v_fma_f32 v17, v34, v26, v17\n"
+        "  v_fma_f32 v17, v35, v27, v17\n"
+        "  v_fma_f32 v18, v36, v24, v18\n"
+        "  v_fma_f32 v18, v37, v25, v18\n"
+        "  v_fma_f32 v18, v38, v26, v18\n"
+        "  v_fma_f32 v18, v39, v27, v18\n"
+        "  v_fma_f32 v19, v40, v24, v19\n"
+        "  v_fma_f32 v19, v41, v25, v19\n"
+        "  v_fma_f32 v19, v42, v26, v19\n"
+        "  v_fma_f32 v19, v43, v27, v19\n"
+        "  %s %s\n"
+        "%s"
+        "  s_add_u32 s36, s36, 128\n"
+        "  s_branch .Ldmp_%s_r4_loop\n"
+        ".Ldmp_%s_r4_done:\n",
+        pfx, pfx, pfx, pfx, pfx, pfx,
+        v_add, vcc_nm, va_sdst,
+        save_ex, ex_reg_a, vcc_nm, ex_wait,
+        ds_ld128, g_ld128, g_ld128, g_ld128, g_ld128,
+        rest_ex, ex_reg_a, ex_wait,
+        pfx, pfx);
+    out += buf;
+
+    const char * swz_offs[5] = { "0x401f", "0x201f", "0x101f", "0x081f", "0x041f" };
+    for (int k = 0; k < 5; ++k) {
+        std::snprintf(buf, sizeof(buf),
+            "  ds_swizzle_b32 v24, v16 offset:%s\n"
+            "  ds_swizzle_b32 v25, v17 offset:%s\n"
+            "  ds_swizzle_b32 v26, v18 offset:%s\n"
+            "  ds_swizzle_b32 v27, v19 offset:%s\n"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  v_add_f32_e32 v16, v16, v24\n"
+            "  v_add_f32_e32 v17, v17, v25\n"
+            "  v_add_f32_e32 v18, v18, v26\n"
+            "  v_add_f32_e32 v19, v19, v27\n",
+            swz_offs[k], swz_offs[k], swz_offs[k], swz_offs[k]);
+        out += buf;
+    }
+
+    std::snprintf(buf, sizeof(buf),
+        "  v_mov_b32_e32 v22, v16\n"
+        "  v_cmp_eq_u32_e32  %s, 1, v0\n"
+        "  v_cndmask_b32_e32 v22, v22, v17, %s\n"
+        "  v_cmp_eq_u32_e32  %s, 2, v0\n"
+        "  v_cndmask_b32_e32 v22, v22, v18, %s\n"
+        "  v_cmp_eq_u32_e32  %s, 3, v0\n"
+        "  v_cndmask_b32_e32 v22, v22, v19, %s\n"
+        "  v_cmp_gt_u32_e32  %s, 4, v0\n"
+        "%s"
+        "  %s %s, %s\n"
+        "%s"
+        "  %s v15, s35, v0\n"
+        "  v_lshlrev_b32_e32 v20, 2, v15\n"
+        "  %s v23, v20, s[4:5]\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_add_f32_e32 v23, v23, v22\n"
+        "  v_cmp_eq_i32_e32  %s, -1, v13\n"
+        "  v_cndmask_b32_e32 v48, 0, v47, %s\n"
+        "  v_max_f32_e32     v24, v12, v23\n"
+        "  v_cndmask_b32_e32 v24, v24, v23, %s\n"
+        "  v_sub_f32_e32 v25, v12, v24\n"
+        "  v_mul_f32_e32 v25, 0x3fb8aa3b, v25\n"
+        "  v_exp_f32_e32 v25, v25\n"
+        "%s"
+        "  v_sub_f32_e32 v26, v23, v24\n"
+        "  v_mul_f32_e32 v26, 0x3fb8aa3b, v26\n"
+        "  v_exp_f32_e32 v26, v26\n"
+        "%s"
+        "  v_fma_f32 v14, v14, v25, v26\n"
+        "  v_cmp_gt_f32_e32  %s, v23, v12\n"
+        "  v_cndmask_b32_e32 v46, 0, v47, %s\n"
+        "  v_or_b32_e32      v46, v46, v48\n"
+        "  v_cmp_ne_u32_e32  %s, 0, v46\n"
+        "  v_cndmask_b32_e32 v13, v13, v15, %s\n"
+        "  v_mov_b32_e32 v12, v24\n"
+        "  %s %s\n"
+        "%s"
+        "  s_add_u32  s48, s54, s28\n"
+        "  s_addc_u32 s49, s55, 0\n"
+        "  s_add_u32  s35, s35, 4\n"
+        "  s_branch .Ldmp_%s_v4_loop\n\n",
+        vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm,
+        vcc_nm, va_sdst,
+        save_ex, ex_reg_a, vcc_nm, ex_wait,
+        v_add, g_ld32,
+        vcc_nm, vcc_nm, vcc_nm,
+        is_gfx9 ? "  s_nop 0\n" : "",
+        is_gfx9 ? "  s_nop 0\n" : "",
+        vcc_nm, vcc_nm, vcc_nm, vcc_nm,
+        rest_ex, ex_reg_a, ex_wait,
+        pfx);
+    out += buf;
+
+    // Scalar tail loop for [s35, v_end)
+    std::snprintf(buf, sizeof(buf),
+        ".Ldmp_%s_tail_v_loop:\n"
+        "  s_cmp_lt_u32 s35, s37\n"
+        "  s_cbranch_scc0 .Ldmp_%s_v_done\n"
+        "  v_mov_b32_e32 v16, 0\n"
+        "  s_mov_b32 s36, 0\n"
+        ".Ldmp_%s_rt_loop:\n"
+        "  s_cmp_lt_u32 s36, s16\n"
+        "  s_cbranch_scc0 .Ldmp_%s_rt_done\n"
+        "  %s v20, s36, v0\n"
+        "  v_cmp_gt_u32_e32 %s, s16, v20\n"
+        "%s"
+        "  %s %s, %s\n"
+        "%s"
+        "  v_lshlrev_b32_e32 v21, 2, v20\n"
+        "  %s v24, v21\n"
+        "  %s v25, v21, s[48:49]\n"
+        "  s_waitcnt vmcnt(0) lgkmcnt(0)\n"
+        "  v_fma_f32 v16, v25, v24, v16\n"
+        "  %s %s\n"
+        "%s"
+        "  s_add_u32 s36, s36, 32\n"
+        "  s_branch .Ldmp_%s_rt_loop\n"
+        ".Ldmp_%s_rt_done:\n",
+        pfx, pfx, pfx, pfx,
+        v_add, vcc_nm, va_sdst,
+        save_ex, ex_reg_a, vcc_nm, ex_wait,
+        ds_ld, g_ld32,
+        rest_ex, ex_reg_a, ex_wait,
+        pfx, pfx);
+    out += buf;
+
+    for (int k = 0; k < 5; ++k) {
+        std::snprintf(buf, sizeof(buf),
+            "  ds_swizzle_b32 v24, v16 offset:%s\n"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  v_add_f32_e32 v16, v16, v24\n",
+            swz_offs[k]);
+        out += buf;
+    }
+
+    std::snprintf(buf, sizeof(buf),
+        "  v_cmp_eq_u32_e32 %s, 0, v0\n"
+        "%s"
+        "  %s %s, %s\n"
+        "%s"
+        "  v_mov_b32_e32 v15, s35\n"
+        "  v_lshlrev_b32_e32 v20, 2, v15\n"
+        "  %s v23, v20, s[4:5]\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_add_f32_e32 v23, v23, v16\n"
+        "  v_cmp_eq_i32_e32  %s, -1, v13\n"
+        "  v_cndmask_b32_e32 v48, 0, v47, %s\n"
+        "  v_max_f32_e32     v24, v12, v23\n"
+        "  v_cndmask_b32_e32 v24, v24, v23, %s\n"
+        "  v_sub_f32_e32 v25, v12, v24\n"
+        "  v_mul_f32_e32 v25, 0x3fb8aa3b, v25\n"
+        "  v_exp_f32_e32 v25, v25\n"
+        "%s"
+        "  v_sub_f32_e32 v26, v23, v24\n"
+        "  v_mul_f32_e32 v26, 0x3fb8aa3b, v26\n"
+        "  v_exp_f32_e32 v26, v26\n"
+        "%s"
+        "  v_fma_f32 v14, v14, v25, v26\n"
+        "  v_cmp_gt_f32_e32  %s, v23, v12\n"
+        "  v_cndmask_b32_e32 v46, 0, v47, %s\n"
+        "  v_or_b32_e32      v46, v46, v48\n"
+        "  v_cmp_ne_u32_e32  %s, 0, v46\n"
+        "  v_cndmask_b32_e32 v13, v13, v15, %s\n"
+        "  v_mov_b32_e32 v12, v24\n"
+        "  %s %s\n"
+        "%s"
+        "  s_add_u32  s48, s48, s28\n"
+        "  s_addc_u32 s49, s49, 0\n"
+        "  s_add_u32  s35, s35, 1\n"
+        "  s_branch .Ldmp_%s_tail_v_loop\n"
+        ".Ldmp_%s_v_done:\n\n"
+        "  ; Stage 3: Only lanes 0..3 hold non-empty (v12, v13, v14); reduce via 2 LDS steps (stride 2, 1)\n"
+        "  %s v30, 0x400, v1\n"
+        "  %s v31, 0x480, v1\n"
+        "  %s v32, 0x500, v1\n"
+        "  %s v30, v12\n"
+        "  %s v31, v13\n"
+        "  %s v32, v14\n"
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_barrier\n\n",
+        vcc_nm, va_sdst,
+        save_ex, ex_reg_a, vcc_nm, ex_wait,
+        g_ld32,
+        vcc_nm, vcc_nm, vcc_nm,
+        is_gfx9 ? "  s_nop 0\n" : "",
+        is_gfx9 ? "  s_nop 0\n" : "",
+        vcc_nm, vcc_nm, vcc_nm, vcc_nm,
+        rest_ex, ex_reg_a, ex_wait,
+        pfx, pfx,
+        v_add, v_add, v_add,
+        ds_st, ds_st, ds_st);
+    out += buf;
+
+    const int pstrides[2] = { 2, 1 };
+    for (int k = 0; k < 2; ++k) {
+        const int st = pstrides[k];
+        std::snprintf(buf, sizeof(buf),
+            "  %s v33, %d, v0\n"
+            "  v_and_b32_e32 v33, 31, v33\n"
+            "  v_lshlrev_b32_e32 v34, 2, v33\n"
+            "  %s v35, 0x400, v34\n"
+            "  %s v36, 0x480, v34\n"
+            "  %s v37, 0x500, v34\n"
+            "  %s v38, v35\n"
+            "  %s v39, v36\n"
+            "  %s v40, v37\n"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  s_barrier\n"
+            "  v_cmp_gt_u32_e32 %s, %d, v0\n"
+            "%s"
+            "  %s %s, %s\n"
+            "%s"
+            "  v_cmp_ne_i32_e32  %s, -1, v39\n"
+            "  v_cndmask_b32_e32 v50, 0, v47, %s\n"
+            "  v_cmp_eq_i32_e32  %s, -1, v13\n"
+            "  v_cndmask_b32_e32 v48, 0, v47, %s\n"
+            "  v_max_f32_e32     v24, v12, v38\n"
+            "  v_cndmask_b32_e32 v24, v24, v38, %s\n"
+            "  v_cmp_ne_u32_e32  %s, 0, v50\n"
+            "  v_cndmask_b32_e32 v24, v12, v24, %s\n"
+            "  v_sub_f32_e32 v25, v12, v24\n"
+            "  v_mul_f32_e32 v25, 0x3fb8aa3b, v25\n"
+            "  v_exp_f32_e32 v25, v25\n"
+            "%s"
+            "  v_sub_f32_e32 v26, v38, v24\n"
+            "  v_mul_f32_e32 v26, 0x3fb8aa3b, v26\n"
+            "  v_exp_f32_e32 v26, v26\n"
+            "%s"
+            "  v_mul_f32_e32 v14, v14, v25\n"
+            "  v_fma_f32     v14, v40, v26, v14\n"
+            "  v_cmp_gt_f32_e32  %s, v38, v12\n"
+            "  v_cndmask_b32_e32 v46, 0, v47, %s\n"
+            "  v_cmp_eq_f32_e32  %s, v38, v12\n"
+            "  v_cndmask_b32_e32 v49, 0, v47, %s\n"
+            "  v_cmp_lt_i32_e32  %s, v39, v13\n"
+            "  v_cndmask_b32_e32 v51, 0, v47, %s\n"
+            "  v_and_b32_e32     v49, v49, v51\n"
+            "  v_or_b32_e32      v46, v46, v49\n"
+            "  v_or_b32_e32      v46, v46, v48\n"
+            "  v_and_b32_e32     v46, v46, v50\n"
+            "  v_cmp_ne_u32_e32  %s, 0, v46\n"
+            "  v_cndmask_b32_e32 v13, v13, v39, %s\n"
+            "  v_mov_b32_e32 v12, v24\n"
+            "  %s v30, v12\n"
+            "  %s v31, v13\n"
+            "  %s v32, v14\n"
+            "  %s %s\n"
+            "%s"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  s_barrier\n",
+            v_add, st,
+            v_add, v_add, v_add,
+            ds_ld, ds_ld, ds_ld,
+            vcc_nm, st, va_sdst,
+            save_ex, ex_reg_b, vcc_nm, ex_wait,
+            vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm,
+            is_gfx9 ? "  s_nop 0\n" : "",
+            is_gfx9 ? "  s_nop 0\n" : "",
+            vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm,
+            ds_st, ds_st, ds_st,
+            rest_ex, ex_reg_b, ex_wait);
+        out += buf;
+    }
+
+    // Lane 0 writes (max, idx, sum) to partial_va + (blk * grid_v + shard_id) * 16
+    std::snprintf(buf, sizeof(buf),
+        ".Ldmp_%s_store_part:\n"
+        "  v_cmp_eq_u32_e32 %s, 0, v0\n"
+        "%s"
+        "  %s %s, %s\n"
+        "%s"
+        "  s_mul_i32  s38, s3, s19            ; blk * grid_v\n"
+        "  s_add_u32  s38, s38, s2            ; blk * grid_v + shard_id\n"
+        "  s_lshl_b32 s38, s38, 4             ; * 16 bytes\n"
+        "  s_add_u32  s39, s38, 4\n"
+        "  s_add_u32  s42, s38, 8\n"
+        "  v_mov_b32_e32 v44, s38\n"
+        "  v_mov_b32_e32 v45, s39\n"
+        "  v_mov_b32_e32 v46, s42\n"
+        "  %s v44, v12, s[12:13]              ; partial.max\n"
+        "  %s v45, v13, s[12:13]              ; partial.idx\n"
+        "  %s v46, v14, s[12:13]              ; partial.sum\n"
+        "  %s %s\n"
+        "%s"
+        ".Ldmp_%s_done:\n"
+        "%s"
+        "  s_endpgm\n"
+        ".end_kernel\n\n",
+        pfx,
+        vcc_nm, va_sdst,
+        save_ex, ex_reg_b, vcc_nm, ex_wait,
+        g_st32, g_st32, g_st32,
+        rest_ex, ex_reg_b, ex_wait,
+        pfx,
+        is_gfx9 ? "  s_waitcnt vmcnt(0)\n" : "  s_waitcnt_vscnt null, 0\n");
+    out += buf;
+}
+
+// =============================================================================
+// Stage 2 of Multi-WG Vocab-Sharded DSpark Megakernel: `dspark_mega_step_reduce_f32`
+//   Grid: (n_blocks, 1, 1), WG: 32 (GFX11) / 64 (GFX9, lanes 0..31 active).
+//   Reduces all `grid_v` shard partials with exact lowest-index tie-breaking,
+//   computes `max_prob = rcp(sum_exp)`, enforces `p_min` early stop, writes
+//   `out_tokens[blk, step]`, `out_probs[blk, step]`, `out_n_steps[blk]`, and
+//   updates GPU `ctrl[blk] = {next_prev_tok, stop_flag}` for the next step!
+//   LDS (384 B):
+//     [0x000 .. 0x07F] : red_val[32]
+//     [0x080 .. 0x0FF] : red_idx[32]
+//     [0x100 .. 0x17F] : red_sum[32]
+// =============================================================================
+static inline void emit_dspark_mega_step_reduce_kernel(std::string & out, bool is_gfx9) {
+    const char * s_ld4    = is_gfx9 ? "s_load_dwordx4"     : "s_load_b128";
+    const char * s_ld2    = is_gfx9 ? "s_load_dwordx2"     : "s_load_b64";
+    const char * g_ld32   = is_gfx9 ? "global_load_dword"  : "global_load_b32";
+    const char * g_st32   = is_gfx9 ? "global_store_dword" : "global_store_b32";
+    const char * ds_st    = is_gfx9 ? "ds_write_b32"       : "ds_store_b32";
+    const char * ds_ld    = is_gfx9 ? "ds_read_b32"        : "ds_load_b32";
+    const char * v_add    = is_gfx9 ? "v_add_u32_e32"      : "v_add_nc_u32_e32";
+    const char * vcc_nm   = is_gfx9 ? "vcc"                : "vcc_lo";
+    const char * pfx      = is_gfx9 ? "g9"                 : "g11";
+    const char * va_sdst  = is_gfx9 ? "  s_nop 1\n"        : "  s_waitcnt_depctr depctr_va_sdst(0)\n";
+    const char * ex_wait  = is_gfx9 ? "  s_nop 1\n"        : "";
+    const char * save_ex  = is_gfx9 ? "s_and_saveexec_b64" : "s_and_saveexec_b32";
+    const char * rest_ex  = is_gfx9 ? "s_mov_b64 exec,"    : "s_mov_b32 exec_lo,";
+    const char * ex_reg_a = is_gfx9 ? "s[44:45]"           : "s44";
+    const char * ex_reg_b = is_gfx9 ? "s[46:47]"           : "s46";
+    const char * ex_reg_c = is_gfx9 ? "s[56:57]"           : "s56";
+
+    char buf[8192];
+    std::snprintf(buf, sizeof(buf),
+        ".kernel dspark_mega_step_reduce_f32\n"
+        "  %s\n"
+        "  .workgroup_id x\n"
+        "  .vgprs 64\n"
+        "  .sgprs 64\n"
+        "  .lds 512\n"
+        "  .kernarg_size 56\n"
+        "  .max_workgroup_size %d\n"
+        "  .arg by_value 0 56\n\n"
+        "  ; s2 = block_id (0..n_blocks-1)\n"
+        "  %s s[4:7],   s[0:1], 0x00   ; partial_va[4:5], ctrl_va[6:7]\n"
+        "  %s s[8:11],  s[0:1], 0x10   ; out_tokens_va[8:9], out_probs_va[10:11]\n"
+        "  %s s[12:15], s[0:1], 0x20   ; out_n_steps_va[12:13], n_steps(14), step_idx(15)\n"
+        "  %s s[16:17], s[0:1], 0x30   ; grid_v(16), p_min(17)\n"
+        "  s_waitcnt lgkmcnt(0)\n\n",
+        is_gfx9 ? ".wave64" : ".wave32",
+        is_gfx9 ? 64 : 32,
+        s_ld4, s_ld4, s_ld4, s_ld2);
+    out += buf;
+
+    if (is_gfx9) {
+        out +=
+            "  ; Wave32-on-Wave64 lane mask (lanes 0..31 active)\n"
+            "  v_cmp_gt_u32_e32 vcc, 32, v0\n"
+            "  s_nop 1\n"
+            "  s_and_saveexec_b64 s[40:41], vcc\n"
+            "  s_nop 1\n\n";
+    }
+
+    // Check stop_flag = ctrl[blk*2 + 1]
+    std::snprintf(buf, sizeof(buf),
+        "  v_lshlrev_b32_e32 v1, 2, v0        ; tid * 4\n"
+        "  v_mov_b32_e32 v47, 1\n"
+        "  s_lshl_b32 s22, s2, 3              ; blk * 8 (ctrl_prev off)\n"
+        "  s_add_u32  s23, s22, 4             ; blk * 8 + 4 (ctrl_stop off)\n"
+        "  v_mov_b32_e32 v5, s23\n"
+        "  %s v4, v5, s[6:7]                  ; stop_flag\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_readfirstlane_b32 s31, v4\n"
+        "%s"
+        "  s_cmp_eq_u32 s31, 0\n"
+        "  s_cbranch_scc0 .Ldmr_%s_done\n\n"
+        "  ; Advance partial_va += blk * grid_v * 16\n"
+        "  s_mul_i32  s24, s2, s16\n"
+        "  s_lshl_b32 s25, s24, 4\n"
+        "  s_lshr_b32 s26, s24, 28\n"
+        "  s_add_u32  s4, s4, s25\n"
+        "  s_addc_u32 s5, s5, s26\n\n"
+        "  ; Per-lane loop over g = g_base + tid < grid_v\n"
+        "  v_mov_b32_e32 v12, 0xff7fffff\n"
+        "  v_mov_b32_e32 v13, -1\n"
+        "  v_mov_b32_e32 v14, 0\n"
+        "  s_mov_b32 s34, 0\n"
+        ".Ldmr_%s_g_loop:\n"
+        "  s_cmp_lt_u32 s34, s16\n"
+        "  s_cbranch_scc0 .Ldmr_%s_g_done\n"
+        "  %s v20, s34, v0\n"
+        "  v_cmp_gt_u32_e32 %s, s16, v20\n"
+        "%s"
+        "  %s %s, %s\n"
+        "%s"
+        "  v_lshlrev_b32_e32 v21, 4, v20      ; g * 16\n"
+        "  %s v22, 4, v21\n"
+        "  %s v23, 8, v21\n"
+        "  %s v38, v21, s[4:5]                ; peer_max\n"
+        "  %s v39, v22, s[4:5]                ; peer_idx\n"
+        "  %s v40, v23, s[4:5]                ; peer_sum\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_cmp_ne_i32_e32  %s, -1, v39\n"
+        "  v_cndmask_b32_e32 v50, 0, v47, %s\n"
+        "  v_cmp_eq_i32_e32  %s, -1, v13\n"
+        "  v_cndmask_b32_e32 v48, 0, v47, %s\n"
+        "  v_max_f32_e32     v24, v12, v38\n"
+        "  v_cndmask_b32_e32 v24, v24, v38, %s\n"
+        "  v_cmp_ne_u32_e32  %s, 0, v50\n"
+        "  v_cndmask_b32_e32 v24, v12, v24, %s\n"
+        "  v_sub_f32_e32 v25, v12, v24\n"
+        "  v_mul_f32_e32 v25, 0x3fb8aa3b, v25\n"
+        "  v_exp_f32_e32 v25, v25\n"
+        "%s"
+        "  v_sub_f32_e32 v26, v38, v24\n"
+        "  v_mul_f32_e32 v26, 0x3fb8aa3b, v26\n"
+        "  v_exp_f32_e32 v26, v26\n"
+        "%s"
+        "  v_mul_f32_e32 v14, v14, v25\n"
+        "  v_fma_f32     v14, v40, v26, v14\n"
+        "  v_cmp_gt_f32_e32  %s, v38, v12\n"
+        "  v_cndmask_b32_e32 v46, 0, v47, %s\n"
+        "  v_cmp_eq_f32_e32  %s, v38, v12\n"
+        "  v_cndmask_b32_e32 v49, 0, v47, %s\n"
+        "  v_cmp_lt_i32_e32  %s, v39, v13\n"
+        "  v_cndmask_b32_e32 v51, 0, v47, %s\n"
+        "  v_and_b32_e32     v49, v49, v51\n"
+        "  v_or_b32_e32      v46, v46, v49\n"
+        "  v_or_b32_e32      v46, v46, v48\n"
+        "  v_and_b32_e32     v46, v46, v50\n"
+        "  v_cmp_ne_u32_e32  %s, 0, v46\n"
+        "  v_cndmask_b32_e32 v13, v13, v39, %s\n"
+        "  v_mov_b32_e32 v12, v24\n"
+        "  %s %s\n"
+        "%s"
+        "  s_add_u32 s34, s34, 32\n"
+        "  s_branch .Ldmr_%s_g_loop\n"
+        ".Ldmr_%s_g_done:\n\n"
+        "  ; Store 32 lanes to LDS [0x000, 0x080, 0x100]\n"
+        "  v_mov_b32_e32 v30, v1\n"
+        "  %s v31, 0x080, v1\n"
+        "  %s v32, 0x100, v1\n"
+        "  %s v30, v12\n"
+        "  %s v31, v13\n"
+        "  %s v32, v14\n"
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_barrier\n\n",
+        g_ld32, va_sdst, pfx,
+        pfx, pfx,
+        v_add, vcc_nm, va_sdst,
+        save_ex, ex_reg_a, vcc_nm, ex_wait,
+        v_add, v_add,
+        g_ld32, g_ld32, g_ld32,
+        vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm,
+        is_gfx9 ? "  s_nop 0\n" : "",
+        is_gfx9 ? "  s_nop 0\n" : "",
+        vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm,
+        rest_ex, ex_reg_a, ex_wait,
+        pfx, pfx,
+        v_add, v_add,
+        ds_st, ds_st, ds_st);
+    out += buf;
+
+    // 5-step LDS butterfly reduction across 32 lanes
+    const int rstrides[5] = { 16, 8, 4, 2, 1 };
+    for (int k = 0; k < 5; ++k) {
+        const int st = rstrides[k];
+        std::snprintf(buf, sizeof(buf),
+            "  %s v33, %d, v0\n"
+            "  v_and_b32_e32 v33, 31, v33\n"
+            "  v_lshlrev_b32_e32 v34, 2, v33\n"
+            "  v_mov_b32_e32 v35, v34\n"
+            "  %s v36, 0x080, v34\n"
+            "  %s v37, 0x100, v34\n"
+            "  %s v38, v35\n"
+            "  %s v39, v36\n"
+            "  %s v40, v37\n"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  s_barrier\n"
+            "  v_cmp_gt_u32_e32 %s, %d, v0\n"
+            "%s"
+            "  %s %s, %s\n"
+            "%s"
+            "  v_cmp_ne_i32_e32  %s, -1, v39\n"
+            "  v_cndmask_b32_e32 v50, 0, v47, %s\n"
+            "  v_cmp_eq_i32_e32  %s, -1, v13\n"
+            "  v_cndmask_b32_e32 v48, 0, v47, %s\n"
+            "  v_max_f32_e32     v24, v12, v38\n"
+            "  v_cndmask_b32_e32 v24, v24, v38, %s\n"
+            "  v_cmp_ne_u32_e32  %s, 0, v50\n"
+            "  v_cndmask_b32_e32 v24, v12, v24, %s\n"
+            "  v_sub_f32_e32 v25, v12, v24\n"
+            "  v_mul_f32_e32 v25, 0x3fb8aa3b, v25\n"
+            "  v_exp_f32_e32 v25, v25\n"
+            "%s"
+            "  v_sub_f32_e32 v26, v38, v24\n"
+            "  v_mul_f32_e32 v26, 0x3fb8aa3b, v26\n"
+            "  v_exp_f32_e32 v26, v26\n"
+            "%s"
+            "  v_mul_f32_e32 v14, v14, v25\n"
+            "  v_fma_f32     v14, v40, v26, v14\n"
+            "  v_cmp_gt_f32_e32  %s, v38, v12\n"
+            "  v_cndmask_b32_e32 v46, 0, v47, %s\n"
+            "  v_cmp_eq_f32_e32  %s, v38, v12\n"
+            "  v_cndmask_b32_e32 v49, 0, v47, %s\n"
+            "  v_cmp_lt_i32_e32  %s, v39, v13\n"
+            "  v_cndmask_b32_e32 v51, 0, v47, %s\n"
+            "  v_and_b32_e32     v49, v49, v51\n"
+            "  v_or_b32_e32      v46, v46, v49\n"
+            "  v_or_b32_e32      v46, v46, v48\n"
+            "  v_and_b32_e32     v46, v46, v50\n"
+            "  v_cmp_ne_u32_e32  %s, 0, v46\n"
+            "  v_cndmask_b32_e32 v13, v13, v39, %s\n"
+            "  v_mov_b32_e32 v12, v24\n"
+            "  %s v30, v12\n"
+            "  %s v31, v13\n"
+            "  %s v32, v14\n"
+            "  %s %s\n"
+            "%s"
+            "  s_waitcnt lgkmcnt(0)\n"
+            "  s_barrier\n",
+            v_add, st,
+            v_add, v_add,
+            ds_ld, ds_ld, ds_ld,
+            vcc_nm, st, va_sdst,
+            save_ex, ex_reg_b, vcc_nm, ex_wait,
+            vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm,
+            is_gfx9 ? "  s_nop 0\n" : "",
+            is_gfx9 ? "  s_nop 0\n" : "",
+            vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm,
+            vcc_nm, vcc_nm,
+            ds_st, ds_st, ds_st,
+            rest_ex, ex_reg_b, ex_wait);
+        out += buf;
+    }
+
+    // Lane 0 computes max_prob = rcp(v14), checks p_min early-stop, writes outputs & updates ctrl
+    std::snprintf(buf, sizeof(buf),
+        "\n  v_cmp_eq_u32_e32 %s, 0, v0\n"
+        "%s"
+        "  %s %s, %s\n"
+        "%s"
+        "  v_rcp_f32_e32 v41, v14\n"
+        "%s"
+        "  v_cmp_lt_f32_e32 %s, 0, v14\n"
+        "  v_cndmask_b32_e32 v41, 0, v41, %s\n"
+        "  v_mov_b32_e32 v42, s17             ; p_min\n"
+        "  v_mov_b32_e32 v46, 1\n"
+        "  v_cmp_lt_f32_e32 %s, v41, v42\n"
+        "  v_cndmask_b32_e32 v43, 0, v46, %s\n"
+        "  v_cmp_lt_f32_e32 %s, 0, v42\n"
+        "  v_cndmask_b32_e32 v43, 0, v43, %s\n"
+        "  v_cmp_eq_i32_e32 %s, -1, v13\n"
+        "  v_cndmask_b32_e32 v43, v43, v46, %s\n"
+        "  v_mov_b32_e32 v5, s23              ; ctrl[blk*2 + 1] = stop_flag\n"
+        "  %s v5, v43, s[6:7]\n"
+        "  v_cmp_eq_u32_e32 %s, 0, v43\n"
+        "%s"
+        "  %s %s, %s\n"
+        "%s"
+        "  s_mul_i32  s38, s2, s14            ; blk * n_steps\n"
+        "  s_add_u32  s38, s38, s15           ; blk * n_steps + step_idx\n"
+        "  s_lshl_b32 s38, s38, 2             ; * 4\n"
+        "  v_mov_b32_e32 v44, s38\n"
+        "  %s v44, v13, s[8:9]                ; out_tokens[blk, step]\n"
+        "  %s v44, v41, s[10:11]              ; out_probs[blk, step]\n"
+        "  v_mov_b32_e32 v4, s22              ; ctrl[blk*2 + 0] = next prev_tok\n"
+        "  %s v4, v13, s[6:7]\n"
+        "  s_add_u32  s39, s15, 1             ; step_idx + 1\n"
+        "  s_lshl_b32 s42, s2, 2              ; blk * 4\n"
+        "  v_mov_b32_e32 v45, s39\n"
+        "  v_mov_b32_e32 v2, s42\n"
+        "  %s v2, v45, s[12:13]               ; out_n_steps[blk] = step_idx + 1\n"
+        "  %s %s\n"
+        "%s"
+        "  %s %s\n"
+        "%s"
+        ".Ldmr_%s_done:\n"
+        "%s"
+        "  s_endpgm\n"
+        ".end_kernel\n\n",
+        vcc_nm, va_sdst,
+        save_ex, ex_reg_b, vcc_nm, ex_wait,
+        is_gfx9 ? "  s_nop 0\n" : "",
+        vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm,
+        vcc_nm, vcc_nm,
+        g_st32,
+        vcc_nm, va_sdst,
+        save_ex, ex_reg_c, vcc_nm, ex_wait,
+        g_st32, g_st32, g_st32, g_st32,
+        rest_ex, ex_reg_c, ex_wait,
+        rest_ex, ex_reg_b, ex_wait,
+        pfx,
+        is_gfx9 ? "  s_waitcnt vmcnt(0)\n" : "  s_waitcnt_vscnt null, 0\n");
+    out += buf;
+}
+
 } // namespace detail_dspark_mega
 
 inline void append_dspark_mega_kernels_gfx11(std::string & out) {
     detail_dspark_mega::emit_dspark_mega_walk_kernel(out, false);
+    detail_dspark_mega::emit_dspark_mega_step_partial_kernel(out, false);
+    detail_dspark_mega::emit_dspark_mega_step_reduce_kernel(out, false);
 }
 
 inline void append_dspark_mega_kernels_gfx9(std::string & out) {
     detail_dspark_mega::emit_dspark_mega_walk_kernel(out, true);
+    detail_dspark_mega::emit_dspark_mega_step_partial_kernel(out, true);
+    detail_dspark_mega::emit_dspark_mega_step_reduce_kernel(out, true);
 }
 
 } // namespace ggml_kiln

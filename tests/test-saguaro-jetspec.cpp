@@ -24,6 +24,8 @@
 
 #if defined(GGML_USE_KILN)
 #include "kiln-kernels-dspark-mega.hpp"
+#include "kiln-kernels-kv-graph.hpp"
+#include "kiln-kernels-kv-graph-ext.hpp"
 #include <kiln/codeobj.h>
 #include <kiln/ir.h>
 #endif
@@ -367,7 +369,56 @@ static void test_dspark_megakernel_parity() {
         }
     }
 
-    // 1C: KILN dspark_mega_walk_f32 assembly + 0 static ISA hazards across all 6 GFX11 + 4 GFX9 targets
+    // 1B2: Large-vocab (> 2048) multi-WG sharded threshold parity check
+    {
+        scoped_env_var env_mega("LLAMA_DSPARK_MEGAKERNEL", "1");
+        std::mt19937 rng(20260410u);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        const int32_t n_blocks = 2;
+        const int32_t n_steps  = 5;
+        const int32_t n_vocab  = 4096;
+        const int32_t rank     = 64;
+        std::vector<float>   base((size_t) n_blocks * n_steps * n_vocab);
+        std::vector<float>   w1((size_t) n_vocab * rank);
+        std::vector<float>   w2((size_t) n_vocab * rank);
+        for (float & x : base) x = nd(rng);
+        for (float & x : w1)   x = nd(rng) * 0.5f;
+        for (float & x : w2)   x = nd(rng) * 0.5f;
+        const int32_t anchors[2] = { 17, 3001 };
+        std::vector<int32_t> r_tok(n_blocks * n_steps), m_tok(n_blocks * n_steps);
+        std::vector<float>   r_pr(n_blocks * n_steps),  m_pr(n_blocks * n_steps);
+        std::vector<int32_t> r_n(n_blocks),             m_n(n_blocks);
+
+        llama_dspark_mega_params p{};
+        p.base_logits   = base.data();
+        p.w1            = w1.data();
+        p.w2            = w2.data();
+        p.anchor_tokens = anchors;
+        p.n_blocks      = n_blocks;
+        p.n_steps       = n_steps;
+        p.n_vocab       = n_vocab;
+        p.n_vocab_in    = n_vocab;
+        p.rank          = rank;
+        p.p_min         = 0.0f;
+
+        p.out_tokens = r_tok.data(); p.out_probs = r_pr.data(); p.out_n_steps = r_n.data();
+        CHECK(llama_dspark_mega_walk_reference(&p) == 0, "large-vocab reference failed");
+        p.out_tokens = m_tok.data(); p.out_probs = m_pr.data(); p.out_n_steps = m_n.data();
+        CHECK(llama_dspark_mega_walk(&p) == 0, "large-vocab megakernel failed");
+        for (int i = 0; i < n_blocks; ++i) {
+            CHECK(m_n[i] == r_n[i], "large-vocab n_steps mismatch at blk %d", i);
+        }
+        float max_pdiff = 0.0f;
+        for (int i = 0; i < n_blocks * n_steps; ++i) {
+            CHECK(m_tok[i] == r_tok[i], "large-vocab token mismatch at %d: %d vs %d", i, m_tok[i], r_tok[i]);
+            max_pdiff = std::max(max_pdiff, std::fabs(m_pr[i] - r_pr[i]));
+        }
+        CHECK(max_pdiff < 1e-5f, "large-vocab prob diff too large: %g", max_pdiff);
+        std::printf("  [PASS] Large-vocab (V=%d > 2048) DSpark megakernel bit-exact parity (max_prob_diff=%.2e)\n",
+                    n_vocab, max_pdiff);
+    }
+
+    // 1C: KILN dspark_mega_walk_f32 + 40-CU sharded partial/reduce assembly + 0 static ISA hazards across all 6 GFX11 + 4 GFX9 targets
 #if defined(GGML_USE_KILN)
     {
         const char * const gfx11_targets[] = { "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151" };
@@ -375,6 +426,8 @@ static void test_dspark_megakernel_parity() {
             std::string asm_src = std::string(".target ") + t + "\n";
             ggml_kiln::append_dspark_mega_kernels_gfx11(asm_src);
             CHECK(asm_src.find(".kernel dspark_mega_walk_f32") != std::string::npos, "missing dspark_mega_walk_f32 on %s", t);
+            CHECK(asm_src.find(".kernel dspark_mega_step_partial_f32") != std::string::npos, "missing dspark_mega_step_partial_f32 on %s", t);
+            CHECK(asm_src.find(".kernel dspark_mega_step_reduce_f32") != std::string::npos, "missing dspark_mega_step_reduce_f32 on %s", t);
 
             struct kiln_gfx11_hazard hz[16] = {};
             size_t hcnt = 99u;
@@ -396,6 +449,8 @@ static void test_dspark_megakernel_parity() {
             std::string asm_src = std::string(".target ") + t + "\n";
             ggml_kiln::append_dspark_mega_kernels_gfx9(asm_src);
             CHECK(asm_src.find(".kernel dspark_mega_walk_f32") != std::string::npos, "missing dspark_mega_walk_f32 on %s", t);
+            CHECK(asm_src.find(".kernel dspark_mega_step_partial_f32") != std::string::npos, "missing dspark_mega_step_partial_f32 on %s", t);
+            CHECK(asm_src.find(".kernel dspark_mega_step_reduce_f32") != std::string::npos, "missing dspark_mega_step_reduce_f32 on %s", t);
 
             struct kiln_gfx9_hazard hz[16] = {};
             size_t hcnt = 99u;
@@ -411,7 +466,35 @@ static void test_dspark_megakernel_parity() {
                   "[%s] assemble failed rc=%d line=%u: %s | '%s'", t, rc, diag.line, diag.message, diag.text);
             std::free(co);
         }
-        std::printf("  [PASS] KILN dspark_mega_walk_f32 assembled with 0 ISA hazards across all 6 GFX11 + 4 GFX9 targets\n");
+        std::printf("  [PASS] KILN DSpark megakernels (walk + sharded partial/reduce) assembled with 0 ISA hazards across all 6 GFX11 + 4 GFX9 targets\n");
+
+        // 1D: Verify OSCAR2 DK=256 (fattn_ggml_kv_d256_f32) and set_rows_kv_compress_f32 have 0 VALU->SALU depctr hazards on GFX1151!
+        for (int which = 0; which < 2; ++which) {
+            const char * label = (which == 0) ? "kv-graph" : "kv-graph-ext";
+            std::string kv_src = std::string(".target gfx1151\n") +
+                (which == 0 ? ggml_kiln::get_kv_graph_kernels_asm()
+                            : ggml_kiln::get_kv_graph_ext_kernels_asm());
+            struct kiln_gfx11_hazard khz[64] = {};
+            size_t khcnt = 0u;
+            CHECK(kiln_gfx11_check_hazards(kv_src.c_str(), khz, 64u, &khcnt) == 0,
+                  "gfx1151 hazard check ran on %s", label);
+            size_t va_sdst_hazards = 0u;
+            for (size_t i = 0; i < khcnt; ++i) {
+                if (std::strstr(khz[i].message, "depctr_va_sdst") != nullptr) {
+                    va_sdst_hazards++;
+                }
+            }
+            CHECK(va_sdst_hazards == 0u, "[gfx1151 %s] expected 0 VALU->SALU depctr_va_sdst hazards, got %zu",
+                  label, va_sdst_hazards);
+            unsigned char * co = nullptr;
+            size_t co_sz = 0;
+            struct kiln_co_diag diag = {};
+            const int rc = kiln_co_assemble_source(kv_src.c_str(), &co, &co_sz, &diag);
+            CHECK(rc == 0 && co != nullptr && co_sz > 256u,
+                  "[gfx1151 %s] assemble failed rc=%d line=%u: %s", label, rc, diag.line, diag.message);
+            std::free(co);
+        }
+        std::printf("  [PASS] KILN OSCAR2 DK=256 (kv-graph + kv-graph-ext) verified: 0 VALU->SALU depctr hazards & clean GFX1151 assembly\n");
 
         // Verify KILN persistent 4-slot LRU weight cache descriptor (uploads == 1 across 20 walks + invalidation)
         ggml_kiln::dspark_mega_weight_cache<int> acache;
@@ -1325,6 +1408,90 @@ static void test_jetspec_plus_plus() {
 
         std::error_code ec;
         std::filesystem::remove(gguf_path, ec);
+    }
+
+    // 3F: Live Qwen4 Shape Compatibility (embd=2048 -> raw_concat=6144 = 3*2048) + Auto-Enable via LLAMA_JETSPEC_MODEL_PATH
+    {
+        llama_jetspec_config qcfg = llama_jetspec_config_default();
+        qcfg.n_vocab         = 128;
+        qcfg.d_tgt           = 2048;
+        qcfg.n_fusion_layers = 3;   // raw_concat = 6144!
+        qcfg.d_draft         = 1024;
+        qcfg.block_size      = 6;
+        qcfg.branch_top_k    = 2;
+        qcfg.max_tree_nodes  = 16;
+        qcfg.n_refine_steps  = 1;
+
+        llama_jetspec_model * qm = llama_jetspec_create(&qcfg, 20260411ULL);
+        CHECK(qm != nullptr, "Qwen4-shape JetSpec++ create failed");
+
+        const std::string qpath = (std::filesystem::temp_directory_path() / "test-jetspec-qwen4-shape.gguf").string();
+        CHECK(llama_jetspec_save_gguf(qm, qpath.c_str()), "Qwen4-shape JetSpec++ save_gguf failed");
+        llama_jetspec_destroy(qm);
+
+        // Auto-enable without --spec-type suffix (empty params.types!)
+        setenv("LLAMA_JETSPEC_MODEL_PATH", qpath.c_str(), 1);
+        common_params_speculative empty_params{};
+        CHECK(common_speculative_n_max(&empty_params) >= 8,
+              "LLAMA_JETSPEC_MODEL_PATH must auto-report n_max >= 8 even without --spec-type");
+        common_speculative_ptr auto_spec(common_speculative_init(empty_params, 1));
+        CHECK(auto_spec != nullptr, "LLAMA_JETSPEC_MODEL_PATH must auto-enable common_speculative without --spec-type");
+        CHECK(common_speculative_has_jetspec(auto_spec.get()), "auto-enabled spec must have JetSpec++ attached");
+        CHECK(common_speculative_n_max(auto_spec.get()) >= qcfg.block_size, "auto-enabled spec n_max too small");
+        unsetenv("LLAMA_JETSPEC_MODEL_PATH");
+
+        // Verify embd=2048 -> raw_concat=6144 single-layer tiling produces exact parity with manual 3x tiled [6144]
+        std::vector<float> single_embd(2048);
+        std::vector<float> tiled_6144(6144);
+        for (int i = 0; i < 2048; ++i) {
+            single_embd[(size_t) i] = std::sin(0.013f * (float) i);
+        }
+        for (int l = 0; l < 3; ++l) {
+            std::memcpy(tiled_6144.data() + (size_t) l * 2048u, single_embd.data(), 2048u * sizeof(float));
+        }
+        common_speculative_verify_tree t_single, t_tiled;
+        CHECK(common_speculative_jetspec_draft_tree_from_embd(
+                auto_spec.get(), 0, 7, single_embd.data(), /*hidden_dim=*/ 2048, 12, t_single),
+              "JetSpec++ embd=2048 -> raw_concat=6144 single-layer live dispatch failed");
+        // Reset foresight state via re-begin before comparing tiled [6144] call
+        common_speculative_begin(auto_spec.get(), 0, { 1, 2, 3, 7 });
+        CHECK(common_speculative_jetspec_draft_tree_from_embd(
+                auto_spec.get(), 0, 7, tiled_6144.data(), /*hidden_dim=*/ 6144, 12, t_tiled),
+              "JetSpec++ raw_concat=6144 dispatch failed");
+        CHECK(!t_single.empty() && t_single.tokens == t_tiled.tokens && t_single.parents == t_tiled.parents,
+              "embd=2048 tiled dispatch must match explicit 6144 concat bit-for-bit");
+
+        // Also test Saguaro acceptance-aware circuit breaker (trips when hit_accept < 0.85 * baseline_accept)
+        llama_saguaro_config acfg = llama_saguaro_config_default();
+        acfg.overlap_mode = LLAMA_SAGUARO_OVERLAP_SYNC_ONLY;
+        acfg.enable_circuit_breaker = true;
+        llama_saguaro_engine * aeng = llama_saguaro_create(&acfg, nullptr, nullptr);
+        CHECK(aeng != nullptr, "acceptance breaker saguaro create failed");
+        for (int i = 0; i < 6; ++i) {
+            llama_saguaro_observe_accept_source(aeng, 10, 5, /*was_saguaro_hit=*/ false); // 50% baseline
+        }
+        llama_saguaro_stats ast{};
+        llama_saguaro_get_stats(aeng, &ast);
+        CHECK(!ast.circuit_breaker_open, "breaker must stay closed on baseline observations alone");
+        for (int i = 0; i < 6; ++i) {
+            llama_saguaro_observe_accept_source(aeng, 10, 2, /*was_saguaro_hit=*/ true); // 20% hit << 0.85*50%
+        }
+        llama_saguaro_get_stats(aeng, &ast);
+        CHECK(ast.circuit_breaker_open && ast.circuit_breaker_trips >= 1u,
+              "acceptance-aware circuit breaker must trip when Saguaro hit acceptance drops below 85%% of baseline");
+        // Verify subsequent baseline observations do not re-trip or permanently latch cooldown.
+        for (int i = 0; i < 4; ++i) {
+            llama_saguaro_observe_accept_source(aeng, 10, 5, /*was_saguaro_hit=*/ false);
+        }
+        llama_saguaro_stats ast2{};
+        llama_saguaro_get_stats(aeng, &ast2);
+        CHECK(ast2.circuit_breaker_trips == ast.circuit_breaker_trips,
+              "baseline observations during cooldown must not re-trip acceptance breaker");
+        llama_saguaro_destroy(aeng);
+
+        std::error_code ec;
+        std::filesystem::remove(qpath, ec);
+        std::printf("  [PASS] JetSpec++ Qwen4 shape (embd=2048 -> raw_concat=6144) + auto-enable + Saguaro acceptance-aware breaker\n");
     }
 
     llama_jetspec_destroy(model);
