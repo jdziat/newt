@@ -970,9 +970,9 @@ struct pda_program {
             }
 
             case PDA_OP_DONE:
-                if (is_json_ws(c)) {
-                    return true;
-                }
+                // Root JSON value is complete (stack empty after '}' / ']' / scalar):
+                // transition directly to EOG-only acceptance and disallow trailing
+                // whitespace padding (e.g. repeated '\t' or ' ' tokens until max_tokens).
                 st.dead = true;
                 return false;
 

@@ -27,11 +27,25 @@ bool task_params::parse_prediction_field(
     out_content.clear();
     out_err.clear();
 
-    if (!body.contains("prediction") || !body.at("prediction").is_object()) {
+    if (!body.contains("prediction")) {
         return true;
     }
 
     const auto & pred = body.at("prediction");
+    if (pred.is_string()) {
+        std::string s = pred.get<std::string>();
+        if (s.size() > kMaxPredictionBytes) {
+            out_err = "prediction.content exceeds 1 MiB limit";
+            return false;
+        }
+        out_content        = std::move(s);
+        out_has_prediction = true;
+        return true;
+    }
+    if (!pred.is_object()) {
+        return true;
+    }
+
     const std::string pred_type = json_value(pred, "type", std::string("content"));
     if (pred_type != "content" || !pred.contains("content")) {
         return true;
@@ -101,6 +115,209 @@ int32_t task_params::clamp_prediction_draft_len(
         cap = std::min<int32_t>(cap, std::max<int32_t>(0, outputs_budget_rem));
     }
     return std::max<int32_t>(0, cap);
+}
+
+int32_t task_params::parse_n_completions(const json & body, int32_t default_n) {
+    int32_t n_val = std::max<int32_t>(1, default_n);
+    const char * key = nullptr;
+    if (body.contains("n_cmpl") && !body.at("n_cmpl").is_null()) {
+        key = "n_cmpl";
+    } else if (body.contains("n") && !body.at("n").is_null()) {
+        key = "n";
+    }
+    if (key != nullptr) {
+        const auto & v = body.at(key);
+        if (!v.is_number_integer()) {
+            throw std::invalid_argument(std::string("'") + key + "' must be a positive integer");
+        }
+        const int64_t raw = v.get<int64_t>();
+        if (raw < 1 || raw > 1024) {
+            throw std::invalid_argument(std::string("'") + key + "' must be between 1 and 1024");
+        }
+        n_val = static_cast<int32_t>(raw);
+    }
+    return n_val;
+}
+
+//
+// server_parallel_sampler_pool
+//
+
+server_parallel_sampler_pool::server_parallel_sampler_pool(size_t max_threads) {
+    if (max_threads > 0) {
+        max_workers_ = max_threads;
+    } else {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t half = hw >= 4 ? static_cast<size_t>(hw / 2) : 2u;
+        max_workers_ = std::clamp<size_t>(half, 2u, 32u);
+    }
+}
+
+server_parallel_sampler_pool::~server_parallel_sampler_pool() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_work_.notify_all();
+    for (auto & t : workers_) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+}
+
+void server_parallel_sampler_pool::ensure_started(size_t target_workers) {
+    const size_t want = std::min<size_t>(target_workers, max_workers_);
+    while (workers_.size() < want) {
+        workers_.emplace_back([this]() { worker_loop(); });
+    }
+}
+
+void server_parallel_sampler_pool::worker_loop() {
+    size_t my_gen = 0;
+    while (true) {
+        const std::function<void(size_t)> * fn = nullptr;
+        size_t n_items = 0;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_work_.wait(lk, [&]() { return stop_ || generation_ != my_gen; });
+            if (stop_) {
+                return;
+            }
+            my_gen  = generation_;
+            fn      = cur_fn_;
+            n_items = cur_n_;
+        }
+
+        while (true) {
+            const size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n_items) {
+                break;
+            }
+            (*fn)(idx);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (--pending_ == 0) {
+                cv_done_.notify_one();
+            }
+        }
+    }
+}
+
+void server_parallel_sampler_pool::parallel_for(size_t n_items, const std::function<void(size_t)> & fn) {
+    if (n_items == 0) {
+        return;
+    }
+    if (n_items == 1 || max_workers_ <= 1) {
+        for (size_t i = 0; i < n_items; ++i) {
+            fn(i);
+        }
+        return;
+    }
+
+    // Spawn reusable workers lazily up to min(n_items - 1, max_workers_ - 1) since caller thread participates too.
+    const size_t n_bg_needed = std::min<size_t>(n_items - 1, max_workers_ - 1);
+    ensure_started(n_bg_needed);
+    const size_t n_workers = workers_.size();
+    if (n_workers == 0) {
+        for (size_t i = 0; i < n_items; ++i) {
+            fn(i);
+        }
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cur_fn_   = &fn;
+        cur_n_    = n_items;
+        next_idx_.store(0, std::memory_order_relaxed);
+        pending_  = n_workers;
+        ++generation_;
+    }
+    cv_work_.notify_all();
+
+    // Caller thread participates in work-stealing so 0 threads sit idle.
+    while (true) {
+        const size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= n_items) {
+            break;
+        }
+        fn(idx);
+    }
+
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return pending_ == 0; });
+        cur_fn_ = nullptr;
+        cur_n_  = 0;
+    }
+}
+
+bool server_sampling_is_pure_greedy(const common_params_sampling & sp) {
+    return sp.temp <= 0.0f &&
+           sp.dynatemp_range == 0.0f &&
+           sp.logit_bias.empty() &&
+           sp.penalty_repeat == 1.0f &&
+           sp.penalty_freq == 0.0f &&
+           sp.penalty_present == 0.0f &&
+           sp.dry_multiplier == 0.0f &&
+           sp.no_repeat_ngram_size == 0 &&
+           sp.eos_ramp_max_tokens == 0 &&
+           sp.mirostat == 0 &&
+           sp.think_branch_penalty == 0.0f &&
+           !sp.confidence_tracking &&
+           sp.deepconf_eta <= 0.0f &&
+           sp.reasoning_budget < 0 &&
+           sp.reasoning_budget_tokens < 0 &&
+           common_grammar_value(sp.grammar).empty();
+}
+
+llama_token server_sample_logits_direct(
+        common_sampler                * smpl,
+        const float                   * logits,
+        int32_t                         n_vocab,
+        bool                            is_pure_greedy,
+        std::vector<llama_token_data> & scratch) {
+    if (!logits || n_vocab <= 0) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    if (is_pure_greedy) {
+        int best_i0 = 0, best_i1 = 0, best_i2 = 0, best_i3 = 0;
+        float best_v0 = logits[0], best_v1 = -INFINITY, best_v2 = -INFINITY, best_v3 = -INFINITY;
+        int v = 0;
+        for (; v + 3 < n_vocab; v += 4) {
+            const float l0 = logits[v + 0];
+            const float l1 = logits[v + 1];
+            const float l2 = logits[v + 2];
+            const float l3 = logits[v + 3];
+            if (l0 > best_v0) { best_v0 = l0; best_i0 = v + 0; }
+            if (l1 > best_v1) { best_v1 = l1; best_i1 = v + 1; }
+            if (l2 > best_v2) { best_v2 = l2; best_i2 = v + 2; }
+            if (l3 > best_v3) { best_v3 = l3; best_i3 = v + 3; }
+        }
+        int best_i = best_i0;
+        float best_v = best_v0;
+        if (best_v1 > best_v || (best_v1 == best_v && best_i1 < best_i)) { best_v = best_v1; best_i = best_i1; }
+        if (best_v2 > best_v || (best_v2 == best_v && best_i2 < best_i)) { best_v = best_v2; best_i = best_i2; }
+        if (best_v3 > best_v || (best_v3 == best_v && best_i3 < best_i)) { best_v = best_v3; best_i = best_i3; }
+        for (; v < n_vocab; ++v) {
+            if (logits[v] > best_v) { best_v = logits[v]; best_i = v; }
+        }
+        return static_cast<llama_token>(best_i);
+    }
+
+    scratch.resize(static_cast<size_t>(n_vocab));
+    llama_token_data * dst = scratch.data();
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        dst[v] = llama_token_data{ static_cast<llama_token>(v), logits[v], 0.0f };
+    }
+    llama_token_data_array cur_p = { dst, static_cast<size_t>(n_vocab), -1, false };
+    llama_sampler_apply(common_sampler_get(smpl), &cur_p);
+    GGML_ASSERT(cur_p.selected >= 0 && static_cast<size_t>(cur_p.selected) < cur_p.size);
+    return cur_p.data[cur_p.selected].id;
 }
 
 json task_params::format_logit_bias(const std::vector<llama_logit_bias> & logit_bias) const {
@@ -400,11 +617,14 @@ static inline void attach_deepconf_telemetry(json & target, const server_task_re
         }
         target["confidence"] = std::move(cj);
     }
-    if (target.contains("timings") && target["timings"].is_object() &&
-        (r.llg_jump_forward_active || r.llg_ff_tokens_injected > 0 || r.llg_ff_jumps > 0 || r.llg_grammar_cache_hit)) {
-        target["timings"]["llg_ff_tokens_injected"] = r.llg_ff_tokens_injected;
-        target["timings"]["llg_ff_jumps"]           = r.llg_ff_jumps;
-        target["timings"]["llg_grammar_cache_hit"]  = r.llg_grammar_cache_hit;
+    if (target.contains("timings") && target["timings"].is_object()) {
+        target["timings"]["n_batch_slots"] = r.n_batch_slots;
+        target["timings"]["sampling_ms"]   = r.sampling_ms;
+        if (r.llg_jump_forward_active || r.llg_ff_tokens_injected > 0 || r.llg_ff_jumps > 0 || r.llg_grammar_cache_hit) {
+            target["timings"]["llg_ff_tokens_injected"] = r.llg_ff_tokens_injected;
+            target["timings"]["llg_ff_jumps"]           = r.llg_ff_jumps;
+            target["timings"]["llg_grammar_cache_hit"]  = r.llg_grammar_cache_hit;
+        }
     }
     if (r.deepconf_brake_enabled || r.deepconf_tokens_saved > 0) {
         target["deepconf_tokens_saved"] = r.deepconf_tokens_saved;
