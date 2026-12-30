@@ -926,6 +926,224 @@ static void test_sdpo_zero_variance_zero_pass_group() {
     std::printf("  [PASS] 0%%-pass SDPO/SDPO-GSPO/SDPO-CISPO keep feedback traces (mean_sdpo_kl>0, grad>0) while DAPO/GSPO/CISPO skip cleanly\n");
 }
 
+// ----------------------------------------------------------------------------
+// Test 9: mask_overlong advantage centering & --no-mask-overlong regression
+// ----------------------------------------------------------------------------
+static void test_mask_overlong_advantage_centering() {
+    std::printf("[TEST 9] mask_overlong advantage centering over kept rollouts + unmasked negative gradient ...\n");
+
+    // 9A. Mixed group: 2 truncated failures (-0.85), 1 kept pass (+1.0), 1 kept failure (0.0).
+    // With mask_overlong=true, advantages MUST be centered strictly over the 2 kept rollouts (+1.0, -1.0),
+    // NOT shifted positive by the masked -0.85 truncated rollouts.
+    {
+        std::vector<llama_rlvr_group_item> items(4);
+        items[0] = { false, -0.85f, true,  false };
+        items[1] = { false, -0.85f, true,  false };
+        items[2] = { true,   1.00f, false, false };
+        items[3] = { false,  0.00f, false, false };
+
+        llama_rlvr_group_filter_cfg fcfg;
+        fcfg.mode          = LLAMA_RLVR_V2_DAPO;
+        fcfg.mask_overlong = true;
+        const auto gf = llama_rlvr_filter_group(items, fcfg);
+        RLVR_CHECK(gf.n_kept == 2, "only the 2 non-truncated rollouts kept");
+        RLVR_CHECK(!gf.keep[0] && !gf.keep[1] && gf.keep[2] && gf.keep[3], "keep mask matches non-truncated");
+        RLVR_CHECK(std::fabs(gf.advantage[2] - 1.0f) < 1e-5f, "kept passing rollout has +1.0 advantage");
+        RLVR_CHECK(std::fabs(gf.advantage[3] - (-1.0f)) < 1e-5f, "kept failing rollout has -1.0 advantage");
+        RLVR_CHECK(std::fabs(gf.advantage[2] + gf.advantage[3]) < 1e-5f, "kept advantages are zero-mean");
+    }
+
+    // 9B. 2 truncated failures (-0.85) + 2 non-truncated identical failures (0.0, 0.0).
+    // With mask_overlong=true, pure DAPO MUST skip (zero variance among kept failures), NOT reinforce them!
+    {
+        std::vector<llama_rlvr_group_item> items(4);
+        items[0] = { false, -0.85f, true,  false };
+        items[1] = { false, -0.85f, true,  false };
+        items[2] = { false,  0.00f, false, false };
+        items[3] = { false,  0.00f, false, false };
+
+        llama_rlvr_group_filter_cfg fcfg;
+        fcfg.mode          = LLAMA_RLVR_V2_DAPO;
+        fcfg.mask_overlong = true;
+        const auto gf = llama_rlvr_filter_group(items, fcfg);
+        RLVR_CHECK(gf.n_kept == 0, "identical kept failing rollouts skipped instead of positively reinforced");
+
+        // With mask_overlong=false (--no-mask-overlong), truncated -0.85 rollouts ARE kept with negative advantage!
+        fcfg.mask_overlong = false;
+        const auto gf_unmasked = llama_rlvr_filter_group(items, fcfg);
+        RLVR_CHECK(gf_unmasked.n_kept == 4, "unmasked mode keeps all 4 rollouts");
+        RLVR_CHECK(gf_unmasked.advantage[0] < -0.9f && gf_unmasked.advantage[1] < -0.9f,
+                   "unmasked truncated rollouts receive strictly negative advantage");
+        RLVR_CHECK(std::fabs(gf_unmasked.advantage[0] + gf_unmasked.advantage[1] +
+                             gf_unmasked.advantage[2] + gf_unmasked.advantage[3]) < 1e-5f,
+                   "unmasked advantages are zero-mean");
+    }
+
+    std::printf("  [PASS] mask_overlong centering & --no-mask-overlong negative gradient verified\n");
+}
+
+// ----------------------------------------------------------------------------
+// Test 10: --hard-only Curriculum Skips 100%-Pass Tasks & Counts Hard Informative Groups
+// ----------------------------------------------------------------------------
+static void test_hard_only_curriculum_and_counting() {
+    std::printf("[TEST 10] --hard-only curriculum & Hard informative group counting (G=8) ...\n");
+
+    const size_t G = 8;
+
+    // 10A. Trivial 100%-pass group MUST be skipped when hard_only=true (even when keep_all_pass_adv > 0)
+    {
+        std::vector<llama_rlvr_group_item> all_pass(G);
+        for (size_t g = 0; g < G; ++g) {
+            all_pass[g].passed       = true;
+            all_pass[g].reward       = 1.05f;
+            all_pass[g].truncated    = false;
+            all_pass[g].has_feedback = false;
+        }
+        llama_rlvr_group_filter_cfg cfg;
+        cfg.mode              = LLAMA_RLVR_V2_SDPO_GSPO;
+        cfg.keep_all_pass_adv = 0.25f;
+        cfg.hard_only         = true;
+        const auto gf = llama_rlvr_filter_group(all_pass, cfg);
+        RLVR_CHECK(gf.n_pass == G, "all-pass group has n_pass == G");
+        RLVR_CHECK(gf.skipped_trivial_all_pass, "hard_only flags skipped_trivial_all_pass");
+        RLVR_CHECK(!gf.is_hard_informative, "all-pass group is NOT a Hard informative group");
+        RLVR_CHECK(gf.n_kept == 0, "hard_only skips all traces in 100%-pass group");
+        for (size_t g = 0; g < G; ++g) {
+            RLVR_CHECK(!gf.keep[g] && gf.advantage[g] == 0.0f, "all-pass trace not kept under hard_only");
+        }
+
+        // Control: hard_only=false still reinforces all-pass group with keep_all_pass_adv
+        cfg.hard_only = false;
+        const auto gf_ctrl = llama_rlvr_filter_group(all_pass, cfg);
+        RLVR_CHECK(!gf_ctrl.skipped_trivial_all_pass && gf_ctrl.n_kept == G,
+                   "hard_only=false keeps all-pass group when keep_all_pass_adv > 0");
+    }
+
+    // 10B. Mixed Hard group (3/8 pass): informative Hard group
+    {
+        std::vector<llama_rlvr_group_item> mixed(G);
+        for (size_t g = 0; g < G; ++g) {
+            mixed[g].passed       = (g < 3);
+            mixed[g].reward       = (g < 3) ? 1.0f : 0.0f;
+            mixed[g].truncated    = false;
+            mixed[g].has_feedback = (g >= 3);
+        }
+        llama_rlvr_group_filter_cfg cfg;
+        cfg.mode      = LLAMA_RLVR_V2_SDPO_GSPO;
+        cfg.hard_only = true;
+        const auto gf = llama_rlvr_filter_group(mixed, cfg);
+        RLVR_CHECK(!gf.skipped_trivial_all_pass, "mixed group not trivial");
+        RLVR_CHECK(gf.is_hard_informative, "mixed 3/8 group counted as Hard informative");
+        RLVR_CHECK(gf.n_kept == G, "all 8 rollouts kept in mixed Hard group");
+    }
+
+    // 10C. 0%-pass Hard group WITH SDPO verifier traceback -> counted as Hard informative under SDPO
+    {
+        std::vector<llama_rlvr_group_item> zero_sdpo(G);
+        for (size_t g = 0; g < G; ++g) {
+            zero_sdpo[g].passed       = false;
+            zero_sdpo[g].reward       = 0.0f;
+            zero_sdpo[g].truncated    = false;
+            zero_sdpo[g].has_feedback = true;
+        }
+        llama_rlvr_group_filter_cfg cfg;
+        cfg.mode      = LLAMA_RLVR_V2_SDPO_GSPO;
+        cfg.hard_only = true;
+        const auto gf_sdpo = llama_rlvr_filter_group(zero_sdpo, cfg);
+        RLVR_CHECK(gf_sdpo.is_hard_informative && gf_sdpo.n_sdpo_kept == G,
+                   "0%-pass group with SDPO verifier feedback counted as Hard informative");
+
+        // Pure DAPO without partial-test variance skips 0%-pass zero-variance group
+        cfg.mode = LLAMA_RLVR_V2_DAPO;
+        const auto gf_dapo = llama_rlvr_filter_group(zero_sdpo, cfg);
+        RLVR_CHECK(!gf_dapo.is_hard_informative && gf_dapo.n_kept == 0,
+                   "0%-pass zero-variance group under pure DAPO is not informative");
+    }
+
+    // 10D. 0%-pass Hard group WITH partial-test reward variance -> counted as Hard informative even in pure DAPO!
+    {
+        std::vector<llama_rlvr_group_item> zero_partial(G);
+        for (size_t g = 0; g < G; ++g) {
+            zero_partial[g].passed       = false;
+            zero_partial[g].reward       = (g < 4) ? 0.28f : 0.07f; // 4/5 vs 1/5 partial tests
+            zero_partial[g].truncated    = false;
+            zero_partial[g].has_feedback = true;
+        }
+        llama_rlvr_group_filter_cfg cfg;
+        cfg.mode      = LLAMA_RLVR_V2_DAPO;
+        cfg.hard_only = true;
+        const auto gf_pt = llama_rlvr_filter_group(zero_partial, cfg);
+        RLVR_CHECK(gf_pt.is_hard_informative && gf_pt.n_kept == G,
+                   "0%-pass group with partial-test variance is Hard informative under DAPO");
+        RLVR_CHECK(gf_pt.advantage[0] > 0.0f && gf_pt.advantage[7] < 0.0f,
+                   "higher partial-test rollout gets positive advantage over lower partial-test rollout");
+    }
+
+    std::printf("  [PASS] --hard-only skipped 100%%-pass trivial group & accurately counted mixed/SDPO/partial Hard groups\n");
+}
+
+// ----------------------------------------------------------------------------
+// Test 11: Within-Group Pass-Conciseness Reward Shaper
+// ----------------------------------------------------------------------------
+static void test_within_group_pass_conciseness() {
+    std::printf("[TEST 11] Within-group pass-conciseness reward shaper ...\n");
+
+    // 11A. Mixed group (4 passing with differing lengths, 4 failing/partial)
+    {
+        std::vector<float> rewards = { 1.0f, 1.0f, 1.0f, 1.0f, 0.35f, 0.20f, 0.0f, -0.15f };
+        const std::vector<bool> passed = { true, true, true, true, false, false, false, false };
+        const std::vector<int>  lens   = { 60, 120, 180, 240, 40, 50, 80, 256 };
+
+        const size_t n_adj = llama_rlvr_apply_pass_conciseness(rewards, passed, lens, 0.15f);
+        RLVR_CHECK(n_adj == 4, "adjusted exactly the 4 passing rollouts");
+        // Strictly monotonic: shorter passing trace gets strictly higher reward
+        RLVR_CHECK(rewards[0] > rewards[1] && rewards[1] > rewards[2] && rewards[2] > rewards[3],
+                   "shorter passing traces strictly outrank longer passing traces");
+        // Exact bounds: shortest = 1.0 + 0.075 = 1.075, longest = 1.0 - 0.075 = 0.925
+        RLVR_CHECK(std::fabs(rewards[0] - 1.075f) < 1e-5f, "shortest pass gets +0.5*w bonus");
+        RLVR_CHECK(std::fabs(rewards[3] - 0.925f) < 1e-5f, "longest pass gets -0.5*w adjustment");
+        // All passing traces strictly >= 0.75 and strictly above every partial/failing trace
+        for (size_t i = 0; i < 4; ++i) {
+            RLVR_CHECK(rewards[i] >= 0.75f, "every passing reward >= 0.75");
+            for (size_t j = 4; j < 8; ++j) {
+                RLVR_CHECK(rewards[i] > rewards[j], "every pass strictly dominates failing/partial reward");
+            }
+        }
+        // Failing / partial rewards strictly untouched
+        RLVR_CHECK(std::fabs(rewards[4] - 0.35f) < 1e-6f && std::fabs(rewards[7] - (-0.15f)) < 1e-6f,
+                   "failing/partial rewards untouched by pass-conciseness");
+    }
+
+    // 11B. Clamping floor >= 0.75 even with aggressive weight
+    {
+        std::vector<float> rewards = { 0.85f, 0.85f, 0.35f };
+        const std::vector<bool> passed = { true, true, false };
+        const std::vector<int>  lens   = { 30, 300, 20 };
+        const size_t n_adj = llama_rlvr_apply_pass_conciseness(rewards, passed, lens, 0.60f);
+        RLVR_CHECK(n_adj == 2, "adjusted 2 passing traces");
+        RLVR_CHECK(rewards[1] >= 0.75f && std::fabs(rewards[1] - 0.75f) < 1e-6f,
+                   "longest pass clamped strictly at >= 0.75 floor");
+        RLVR_CHECK(rewards[0] > rewards[1] && rewards[1] > rewards[2],
+                   "clamped longest pass still strictly dominates partial-test reward");
+    }
+
+    // 11C. Skips cleanly when < 2 passes or equal passing lengths
+    {
+        std::vector<float> r_one = { 1.0f, 0.0f, 0.0f };
+        RLVR_CHECK(llama_rlvr_apply_pass_conciseness(r_one, { true, false, false }, { 50, 100, 150 }, 0.15f) == 0,
+                   "skips when only 1 rollout passes");
+        RLVR_CHECK(std::fabs(r_one[0] - 1.0f) < 1e-6f, "single pass reward unchanged");
+
+        std::vector<float> r_eq = { 1.0f, 1.0f, 0.0f };
+        RLVR_CHECK(llama_rlvr_apply_pass_conciseness(r_eq, { true, true, false }, { 100, 100, 50 }, 0.15f) == 0,
+                   "skips when all passing rollouts have equal length");
+        RLVR_CHECK(std::fabs(r_eq[0] - 1.0f) < 1e-6f && std::fabs(r_eq[1] - 1.0f) < 1e-6f,
+                   "equal-length passing rewards unchanged");
+    }
+
+    std::printf("  [PASS] pass-conciseness rewards concise passes while clamping all passes >= 0.75\n");
+}
+
 int main() {
     test_sdpo_feedback_and_prompt();
     test_sdpo_kl_grad_and_convergence();
@@ -934,6 +1152,9 @@ int main() {
     test_ttrl_majority_vote();
     test_edge_cases_and_guards();
     test_sdpo_zero_variance_zero_pass_group();
-    std::printf("\nALL FRONTIER RLVR v2 (SDPO + GSPO + CISPO + TTRL) TESTS PASSED.\n");
+    test_mask_overlong_advantage_centering();
+    test_hard_only_curriculum_and_counting();
+    test_within_group_pass_conciseness();
+    std::printf("\nALL FRONTIER RLVR v2 (SDPO + GSPO + CISPO + TTRL + ROUND-2 HARD/CONCISE) TESTS PASSED.\n");
     return 0;
 }

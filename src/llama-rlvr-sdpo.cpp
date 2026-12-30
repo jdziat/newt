@@ -913,6 +913,9 @@ llama_rlvr_group_filter_result llama_rlvr_filter_group(
     const float  all_pass_adv = std::isfinite(cfg.keep_all_pass_adv) ? cfg.keep_all_pass_adv : 0.0f;
 
     bool group_has_feedback = false;
+    size_t n_elig = 0;
+    size_t n_elig_pass = 0;
+    double elig_mean = 0.0;
     for (size_t g = 0; g < G; ++g) {
         if (items[g].passed) {
             ++res.n_pass;
@@ -922,37 +925,41 @@ llama_rlvr_group_filter_result llama_rlvr_filter_group(
         }
         const double r = std::isfinite(items[g].reward) ? static_cast<double>(items[g].reward) : 0.0;
         res.mean_reward += r;
+        const bool is_overlong = cfg.mask_overlong && items[g].truncated;
+        if (!is_overlong) {
+            ++n_elig;
+            if (items[g].passed) {
+                ++n_elig_pass;
+            }
+            elig_mean += r;
+        }
     }
     res.mean_reward /= static_cast<double>(G);
 
-    double var_r = 0.0;
-    for (size_t g = 0; g < G; ++g) {
-        const double r = std::isfinite(items[g].reward) ? static_cast<double>(items[g].reward) : 0.0;
-        const double d = r - res.mean_reward;
-        var_r += d * d;
+    double elig_std = 0.0;
+    if (n_elig > 0) {
+        elig_mean /= static_cast<double>(n_elig);
+        double var_r = 0.0;
+        for (size_t g = 0; g < G; ++g) {
+            const bool is_overlong = cfg.mask_overlong && items[g].truncated;
+            if (is_overlong) {
+                continue;
+            }
+            const double r = std::isfinite(items[g].reward) ? static_cast<double>(items[g].reward) : 0.0;
+            const double d = r - elig_mean;
+            var_r += d * d;
+        }
+        elig_std = std::sqrt(var_r / static_cast<double>(n_elig));
     }
-    res.std_reward = std::sqrt(var_r / static_cast<double>(G));
+    res.std_reward = elig_std;
 
     for (size_t g = 0; g < G; ++g) {
         const auto & it = items[g];
         const bool is_overlong = cfg.mask_overlong && it.truncated;
         const bool can_sdpo    = use_sdpo && !it.passed && it.has_feedback;
 
-        if (res.n_pass == G) {
-            if (!is_overlong && all_pass_adv > 0.0f) {
-                res.keep[g]      = true;
-                res.advantage[g] = all_pass_adv;
-            }
-        } else if (res.n_pass == 0 && res.std_reward < 1e-4) {
-            // 0%-pass zero-variance group:
-            // Pure DAPO/GSPO/CISPO skips it (0 advantage variance), whereas SDPO modes keep
-            // every failing rollout carrying verifier feedback with scalar advantage = 0.0f
-            // so dense per-token teacher-student KL distillation updates weights cleanly.
-            if (use_sdpo && group_has_feedback && it.has_feedback) {
-                res.keep[g]      = true;
-                res.sdpo_only[g] = true;
-                res.advantage[g] = 0.0f;
-            }
+        if (res.n_pass == G && cfg.hard_only) {
+            res.skipped_trivial_all_pass = true;
         } else if (is_overlong) {
             // Mask overlong rollouts from scalar PG noise, but in SDPO modes still learn dense
             // per-token teacher KL from real verifier feedback on failing rollouts.
@@ -961,9 +968,24 @@ llama_rlvr_group_filter_result llama_rlvr_filter_group(
                 res.sdpo_only[g] = true;
                 res.advantage[g] = 0.0f;
             }
+        } else if (n_elig > 0 && n_elig_pass == n_elig) {
+            if (all_pass_adv > 0.0f) {
+                res.keep[g]      = true;
+                res.advantage[g] = all_pass_adv;
+            }
+        } else if (elig_std < 1e-4) {
+            // Zero-variance non-all-pass eligible group:
+            // Pure DAPO/GSPO/CISPO skips it (prevents uncentered positive drift when masked
+            // overlong failures differ from identical non-overlong failures), whereas SDPO modes
+            // keep failing rollouts carrying verifier feedback with scalar advantage = 0.0f.
+            if (use_sdpo && group_has_feedback && it.has_feedback) {
+                res.keep[g]      = true;
+                res.sdpo_only[g] = true;
+                res.advantage[g] = 0.0f;
+            }
         } else {
             const double r = std::isfinite(it.reward) ? static_cast<double>(it.reward) : 0.0;
-            const double a = (r - res.mean_reward) / std::max(res.std_reward, 1e-4);
+            const double a = (r - elig_mean) / std::max(elig_std, 1e-4);
             res.advantage[g] = static_cast<float>(std::max(-adv_lim, std::min(adv_lim, a)));
             res.keep[g]      = true;
         }
@@ -976,7 +998,55 @@ llama_rlvr_group_filter_result llama_rlvr_filter_group(
         }
     }
 
+    // Hard informative group: non-trivial (pass_rate < 1.0) AND has kept traces
+    // (either mixed 0 < pass < G, partial-test variance, or 0%-pass SDPO traceback traces).
+    res.is_hard_informative = (res.n_pass < G) && (res.n_kept > 0);
     return res;
+}
+
+size_t llama_rlvr_apply_pass_conciseness(
+        std::vector<float>      & rewards,
+        const std::vector<bool> & passed_flags,
+        const std::vector<int>  & gen_token_counts,
+        float                     weight) {
+    const size_t G = rewards.size();
+    if (G < 2 || passed_flags.size() != G || gen_token_counts.size() != G ||
+        !std::isfinite(weight) || weight <= 0.0f) {
+        return 0;
+    }
+
+    size_t n_pass  = 0;
+    int    min_len = std::numeric_limits<int>::max();
+    int    max_len = std::numeric_limits<int>::min();
+    for (size_t i = 0; i < G; ++i) {
+        if (!passed_flags[i]) {
+            continue;
+        }
+        const int len = std::max(0, gen_token_counts[i]);
+        if (len < min_len) min_len = len;
+        if (len > max_len) max_len = len;
+        ++n_pass;
+    }
+
+    if (n_pass < 2 || max_len <= min_len) {
+        return 0;
+    }
+
+    const float denom = static_cast<float>(std::max(1, max_len - min_len));
+    size_t adjusted = 0;
+    for (size_t i = 0; i < G; ++i) {
+        if (!passed_flags[i]) {
+            continue;
+        }
+        const int   len      = std::max(0, gen_token_counts[i]);
+        const float len_norm = static_cast<float>(max_len - len) / denom; // 1.0 for shortest, 0.0 for longest
+        const float base_r   = std::isfinite(rewards[i]) ? rewards[i] : 1.0f;
+        const float shaped   = base_r + weight * (len_norm - 0.5f);
+        // Strictly clamp every passing rollout >= 0.75 so a pass ALWAYS dominates partial/failing rollouts.
+        rewards[i] = std::max(0.75f, shaped);
+        ++adjusted;
+    }
+    return adjusted;
 }
 
 // ----------------------------------------------------------------------------
