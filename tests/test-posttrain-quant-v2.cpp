@@ -1013,11 +1013,17 @@ static void test_quartet2_device_resident_bench_and_parity() {
         ggml_bf16_to_fp32_row(cpu_bf.data(), cpu_bf_f32.data(), static_cast<int64_t>(n_parity));
         std::vector<ggml_bf16_t> gpu_deq_bf(n_parity);
         ggml_fp32_to_bf16_row(gpu_deq.data(), gpu_deq_bf.data(), static_cast<int64_t>(n_parity));
+        auto bf16_ulp_dist = [](uint16_t a, uint16_t b) -> int {
+            auto to_ordered = [](uint16_t u) -> int32_t {
+                return (u & 0x8000u) ? (0x8000 - static_cast<int32_t>(u)) : static_cast<int32_t>(u);
+            };
+            return std::abs(to_ordered(a) - to_ordered(b));
+        };
         int max_bf_ulp_cpu = 0;
         int max_bf_ulp_gpu = 0;
         for (uint64_t i = 0; i < n_parity; ++i) {
-            const int d_cpu = std::abs(static_cast<int>(gpu_bf[i].bits) - static_cast<int>(cpu_bf[i].bits));
-            const int d_gpu = std::abs(static_cast<int>(gpu_bf[i].bits) - static_cast<int>(gpu_deq_bf[i].bits));
+            const int d_cpu = bf16_ulp_dist(gpu_bf[i].bits, cpu_bf[i].bits);
+            const int d_gpu = bf16_ulp_dist(gpu_bf[i].bits, gpu_deq_bf[i].bits);
             max_bf_ulp_cpu = std::max(max_bf_ulp_cpu, d_cpu);
             max_bf_ulp_gpu = std::max(max_bf_ulp_gpu, d_gpu);
         }
@@ -1069,6 +1075,148 @@ static void test_quartet2_device_resident_bench_and_parity() {
     }
 }
 
+// ============================================================================
+// Test 8: Blackwell sm_120a Hardware FP4 Tensor Core GEMM Benchmark & Fwd/Bwd Check
+// ============================================================================
+
+static void test_quartet_blackwell_fp4_mma_benchmark() {
+    std::printf("[Test 8] Blackwell sm_120a Quartet FP4 Tensor Core GEMM benchmark (4096x4096x4096) & fwd/bwd...\n");
+
+    ggml_backend_load_all();
+    ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
+
+    using has_mma_fn_t = int (*)(void);
+    using bench_fn_t   = int (*)(int, int, int, int, int, int, float *, float *, float *, float *);
+    using fwd_fn_t     = int (*)(const float *, const float *, float *, int, int, int, uint32_t, int, int, void *);
+    using bwd_fn_t     = int (*)(const float *, const float *, const float *, float *, float *, int, int, int, uint32_t, int, int, void *);
+    using sync_fn_t    = int (*)(int, void *, int, double *);
+    using ws_free_fn_t = void (*)(void);
+
+    auto fn_has_mma = reinterpret_cast<has_mma_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_fp4_has_blackwell_mma"));
+    auto fn_bench = reinterpret_cast<bench_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_nvfp4_benchmark"));
+    auto fn_fwd = reinterpret_cast<fwd_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_fp4_linear_fwd"));
+    auto fn_bwd = reinterpret_cast<bwd_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_fp4_linear_bwd"));
+    auto fn_sync = reinterpret_cast<sync_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet2_mseden_device_sync"));
+    auto fn_ws_free = reinterpret_cast<ws_free_fn_t>(
+        resolve_test_cuda_symbol(cuda_reg, "ggml_cuda_quartet_fp4_workspace_free"));
+
+    const bool has_cuda_mma =
+        cuda_reg != nullptr &&
+        ggml_backend_reg_dev_count(cuda_reg) > 0 &&
+        fn_has_mma != nullptr &&
+        fn_bench   != nullptr &&
+        fn_fwd     != nullptr &&
+        fn_bwd     != nullptr;
+
+    if (!has_cuda_mma) {
+        std::printf("  CUDA Blackwell FP4 MMA benchmark skipped (no CUDA GPU on host)\n");
+        return;
+    }
+
+    const int has_bw = fn_has_mma();
+    float ms_fp4_gemm = 0.0f, ms_fp4_e2e = 0.0f, ms_fp16_cublas = 0.0f, ms_bf16_cublas = 0.0f;
+    const int brc = fn_bench(
+        4096, 4096, 4096, /*warmup=*/5, /*iters=*/20, /*format=NVFP4*/0,
+        &ms_fp4_gemm, &ms_fp4_e2e, &ms_fp16_cublas, &ms_bf16_cublas);
+    CHECK(brc == 0, "ggml_cuda_quartet_nvfp4_benchmark failed (rc=%d)", brc);
+    CHECK(ms_fp4_gemm > 0.0f && std::isfinite(ms_fp4_gemm), "invalid ms_fp4_gemm=%.4f", ms_fp4_gemm);
+    CHECK(ms_fp4_e2e  > 0.0f && std::isfinite(ms_fp4_e2e),  "invalid ms_fp4_e2e=%.4f",  ms_fp4_e2e);
+
+    const float fp4_vs_bf16_speedup =
+        (ms_bf16_cublas > 0.0f && ms_fp4_gemm > 0.0f) ? (ms_bf16_cublas / ms_fp4_gemm) : 0.0f;
+    const float fp4_e2e_vs_bf16 =
+        (ms_bf16_cublas > 0.0f && ms_fp4_e2e  > 0.0f) ? (ms_bf16_cublas / ms_fp4_e2e)  : 0.0f;
+    std::printf("  Quartet NVFP4 4096x4096x4096: has_blackwell_mma=%d | ms_fp4_gemm=%.4f ms | ms_fp4_e2e=%.4f ms | ms_bf16_cublas=%.4f ms | ms_fp16_cublas=%.4f ms | fp4_vs_bf16_speedup=%.2fx (e2e=%.2fx)\n",
+                has_bw, ms_fp4_gemm, ms_fp4_e2e, ms_bf16_cublas, ms_fp16_cublas,
+                fp4_vs_bf16_speedup, fp4_e2e_vs_bf16);
+    if (has_bw != 0 && ms_bf16_cublas > 0.0f) {
+        CHECK(fp4_vs_bf16_speedup > 1.0f,
+              "Blackwell FP4 Tensor Core GEMM should beat BF16 cuBLAS (got %.2fx)", fp4_vs_bf16_speedup);
+    }
+
+    // Functional fwd + bwd sanity check on 64x64x128 in CUDA device memory
+    ggml_backend_dev_t cuda_dev = ggml_backend_reg_dev_get(cuda_reg, 0);
+    ggml_backend_buffer_type_t cuda_buft = ggml_backend_dev_buffer_type(cuda_dev);
+    CHECK(cuda_buft != nullptr, "failed acquiring CUDA buffer type for FP4 linear check");
+
+    const int M = 64, N = 64, K = 128;
+    std::mt19937 rng(4242u);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> h_X((size_t)M * K), h_W((size_t)N * K), h_dY((size_t)M * N);
+    for (float & v : h_X)  v = nd(rng);
+    for (float & v : h_W)  v = nd(rng);
+    for (float & v : h_dY) v = nd(rng);
+
+    std::vector<float> ref_Y((size_t)M * N, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) acc += (double)h_X[m * K + k] * (double)h_W[n * K + k];
+            ref_Y[m * N + n] = (float)acc;
+        }
+    }
+
+    struct ggml_init_params gp = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context * gctx = ggml_init(gp);
+    CHECK(gctx != nullptr, "ggml_init failed");
+    ggml_tensor * t_X  = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)M * K);
+    ggml_tensor * t_W  = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)N * K);
+    ggml_tensor * t_Y  = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)M * N);
+    ggml_tensor * t_dY = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)M * N);
+    ggml_tensor * t_dX = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)M * K);
+    ggml_tensor * t_dW = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, (int64_t)N * K);
+    ggml_tensor * arr[6] = { t_X, t_W, t_Y, t_dY, t_dX, t_dW };
+    ggml_backend_buffer_t dbuf = ggml_backend_buft_alloc_buffer_n(cuda_buft, arr, 6);
+    CHECK(dbuf != nullptr, "CUDA FP4 linear buffer alloc failed");
+
+    ggml_backend_tensor_set(t_X,  h_X.data(),  0, h_X.size()  * sizeof(float));
+    ggml_backend_tensor_set(t_W,  h_W.data(),  0, h_W.size()  * sizeof(float));
+    ggml_backend_tensor_set(t_dY, h_dY.data(), 0, h_dY.size() * sizeof(float));
+
+    const int rc_fwd = fn_fwd(
+        static_cast<const float *>(t_X->data),
+        static_cast<const float *>(t_W->data),
+        static_cast<float *>(t_Y->data),
+        M, N, K, 123u, 1, 0, nullptr);
+    const int rc_bwd = fn_bwd(
+        static_cast<const float *>(t_dY->data),
+        static_cast<const float *>(t_X->data),
+        static_cast<const float *>(t_W->data),
+        static_cast<float *>(t_dX->data),
+        static_cast<float *>(t_dW->data),
+        M, N, K, 123u, 1, 0, nullptr);
+    CHECK(rc_fwd == 0, "ggml_cuda_quartet_fp4_linear_fwd failed (rc=%d)", rc_fwd);
+    CHECK(rc_bwd == 0, "ggml_cuda_quartet_fp4_linear_bwd failed (rc=%d)", rc_bwd);
+    if (fn_sync) CHECK(fn_sync(0, nullptr, 0, nullptr) == 0, "FP4 linear sync failed");
+
+    std::vector<float> got_Y((size_t)M * N), got_dX((size_t)M * K), got_dW((size_t)N * K);
+    ggml_backend_tensor_get(t_Y,  got_Y.data(),  0, got_Y.size()  * sizeof(float));
+    ggml_backend_tensor_get(t_dX, got_dX.data(), 0, got_dX.size() * sizeof(float));
+    ggml_backend_tensor_get(t_dW, got_dW.data(), 0, got_dW.size() * sizeof(float));
+
+    double dot = 0.0, n_ref = 0.0, n_got = 0.0;
+    for (size_t i = 0; i < got_Y.size(); ++i) {
+        CHECK(std::isfinite(got_Y[i]), "FP4 linear fwd emitted non-finite output");
+        dot   += (double)ref_Y[i] * (double)got_Y[i];
+        n_ref += (double)ref_Y[i] * (double)ref_Y[i];
+        n_got += (double)got_Y[i] * (double)got_Y[i];
+    }
+    for (float v : got_dX) CHECK(std::isfinite(v), "FP4 linear bwd dX emitted non-finite");
+    for (float v : got_dW) CHECK(std::isfinite(v), "FP4 linear bwd dW emitted non-finite");
+    const double cos_sim = dot / std::sqrt(std::max(n_ref * n_got, 1e-30));
+    std::printf("  Quartet NVFP4 linear fwd+bwd (64x64x128): cos_sim=%.5f\n", cos_sim);
+    CHECK(cos_sim > 0.95, "Quartet NVFP4 linear fwd cosine similarity %.5f <= 0.95", cos_sim);
+
+    ggml_backend_buffer_free(dbuf);
+    ggml_free(gctx);
+    if (fn_ws_free) fn_ws_free();
+}
+
 } // namespace
 
 int main() {
@@ -1079,6 +1227,7 @@ int main() {
     test_quartet2_repeated_calls_stability();
     test_paroquant_runtime_fail_fast_guard();
     test_quartet2_device_resident_bench_and_parity();
+    test_quartet_blackwell_fp4_mma_benchmark();
 
     if (g_failures == 0) {
         std::printf("\nALL FRONTIER QUANTIZATION v2 TESTS PASSED (0 failures)\n");

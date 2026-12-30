@@ -223,17 +223,20 @@ struct llama_rlvr_group_filter_cfg {
     float                   keep_all_pass_adv = 0.25f;
     bool                    mask_overlong     = true;
     float                   adv_clip          = 2.5f;
+    bool                    hard_only         = false; // skip trivial all-pass (pass_rate >= 1.0) groups
 };
 
 struct llama_rlvr_group_filter_result {
     std::vector<bool>  keep;        // [G] trace participates in backward pass
     std::vector<bool>  sdpo_only;   // [G] kept solely for dense SDPO KL (scalar advantage = 0.0f)
     std::vector<float> advantage;   // [G] scalar policy-gradient advantage
-    size_t             n_kept      = 0;
-    size_t             n_sdpo_kept = 0;
-    size_t             n_pass      = 0;
-    double             mean_reward = 0.0;
-    double             std_reward  = 0.0;
+    size_t             n_kept                   = 0;
+    size_t             n_sdpo_kept              = 0;
+    size_t             n_pass                   = 0;
+    double             mean_reward              = 0.0;
+    double             std_reward               = 0.0;
+    bool               is_hard_informative      = false; // true for mixed (0<pass<G) or 0%-pass w/ SDPO/partial-test signal
+    bool               skipped_trivial_all_pass = false; // true when hard_only skipped a 100%-pass group
 };
 
 // Filters a G-rollout task group and assigns scalar advantages:
@@ -241,9 +244,23 @@ struct llama_rlvr_group_filter_result {
 //   - SDPO modes (sdpo, sdpo-gspo, sdpo-cispo): NEVER skips 0%-pass groups when verifier feedback
 //     is present; sets scalar advantage to 0.0f and keeps feedback-bearing traces so dense per-token
 //     teacher-student KL updates run even when reward variance is zero or rollouts hit max_gen.
+//   - hard_only=true: skips trivial 100%-pass groups and flags Hard informative groups accurately.
 LLAMA_API llama_rlvr_group_filter_result llama_rlvr_filter_group(
     const std::vector<llama_rlvr_group_item> & items,
     const llama_rlvr_group_filter_cfg        & cfg = llama_rlvr_group_filter_cfg());
+
+// Within-group pass-conciseness reward shaper:
+//   - Applies ONLY among passing rollouts (passed_flags[i] == true) when >= 2 rollouts pass
+//     with differing token counts (max_pass_len > min_pass_len) and weight > 0.
+//   - Computes len_norm = (max_pass_len - len[i]) / max(1, max_pass_len - min_pass_len) in [0, 1]
+//     and updates rewards[i] = max(0.75f, rewards[i] + weight * (len_norm - 0.5f)).
+//   - Failing/partial rollouts are never modified; passing rollouts always stay >= 0.75f.
+//   - Returns the number of passing rollouts adjusted (0 if skipped).
+LLAMA_API size_t llama_rlvr_apply_pass_conciseness(
+    std::vector<float>      & rewards,
+    const std::vector<bool> & passed_flags,
+    const std::vector<int>  & gen_token_counts,
+    float                     weight);
 
 // ----------------------------------------------------------------------------
 // 5. TTRL (Test-Time Reinforcement Learning) Majority-Vote Engine
