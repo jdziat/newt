@@ -105,6 +105,16 @@ void llama_cacheblend_apply_rope_delta(
         int64_t  delta_pos,
         float    rope_freq_base = 10000.0f);
 
+// Batch in-place exact RoPE rotation for `n_vecs` key vectors sharing the same `delta_pos`,
+// computing the cos/sin rotation table once per chunk instead of once per pool.
+void llama_cacheblend_apply_rope_delta_batch(
+        float * const * k_vecs,
+        size_t          n_vecs,
+        uint32_t        n_heads,
+        uint32_t        head_dim,
+        int64_t         delta_pos,
+        float           rope_freq_base = 10000.0f);
+
 // Apply EPIC LegoLink boundary attention-sink suppression in-place to per-token key/attention rows
 // `[n_tokens, stride]` for positions marked 1 in `epic_sink_mask`.
 void llama_cacheblend_suppress_epic_sinks(

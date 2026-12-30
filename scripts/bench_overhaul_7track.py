@@ -547,11 +547,21 @@ KVZIP_NEEDLES = [
     ("gamma_owner", "ORION-KESTREL-9", 0.85),
 ]
 
+KVZIP_QUERY = (
+    "From the repository shards above, report the exact values of "
+    "ALPHA_CODE, BETA_PORT, and GAMMA_OWNER in the format:\n"
+    "ALPHA_CODE=<val>\nBETA_PORT=<val>\nGAMMA_OWNER=<val>\n"
+    "Do not omit any characters."
+)
+
 
 def build_kvzip_needle_haystack(target_tokens: int = 24576) -> tuple[list[dict[str, str]], str]:
     """Build a deterministic 24K-32K synthetic needle-in-a-haystack multi-file context."""
     clamped_tokens = max(20480, min(32768, int(target_tokens)))
-    target_chars = clamped_tokens * 4  # ~4 bytes/token for Qwen4 tokenizer
+    # Calibrated for Qwen4 tokenizer on dense Python telemetry (~2.6 chars/token) so
+    # target_tokens=24576 tokenizes cleanly to ~24K-26K tokens inside -c 40960.
+    chars_per_token = 2.6
+    target_chars = int(clamped_tokens * chars_per_token)
     n_files = 8
     chars_per_file = target_chars // n_files
 
@@ -593,13 +603,7 @@ def build_kvzip_needle_haystack(target_tokens: int = 24576) -> tuple[list[dict[s
         files.append({"path": f"shard_{fidx}.py", "content": body})
         full_chunks.append(f"\n--- FILE: shard_{fidx}.py ---\n{body}\n")
 
-    query = (
-        "From the repository shards above, report the exact values of "
-        "ALPHA_CODE, BETA_PORT, and GAMMA_OWNER in the format:\n"
-        "ALPHA_CODE=<val>\nBETA_PORT=<val>\nGAMMA_OWNER=<val>\n"
-        "Do not omit any characters."
-    )
-    return files, "".join(full_chunks) + "\n" + query
+    return files, "".join(full_chunks) + "\n" + KVZIP_QUERY
 
 
 def bench_kvzip_long_ctx(
@@ -612,13 +616,14 @@ def bench_kvzip_long_ctx(
         return {"skipped": "Qwen4 model not found"}
 
     target_tokens = int(getattr(args, "kvzip_target_tokens", 24576))
-    ctx_size = max(32768, target_tokens + 2048)
+    ctx_size = max(40960, target_tokens + 8192)
     files, full_needle_prompt = build_kvzip_needle_haystack(target_tokens)
 
     srv_flags = [
         "-m", str(qwen4),
         "-ngl", "99",
         "-fa", "on",
+        "-np", "1",
         "-c", str(ctx_size),
         "-b", "512",
         "-ub", "128",
@@ -659,13 +664,23 @@ def bench_kvzip_long_ctx(
                 timeout=300,
             )
             pre_dict = pre_resp if isinstance(pre_resp, dict) else {}
+            ctx_id = pre_dict.get("context_id") if st_pre == 200 else None
 
-            chat_res = chat_completion(
-                srv.url,
-                full_needle_prompt,
-                max_tokens=128,
-                timeout=300,
-            )
+            if ctx_id:
+                chat_res = chat_completion(
+                    srv.url,
+                    KVZIP_QUERY,
+                    max_tokens=128,
+                    extra={"context_id": ctx_id},
+                    timeout=300,
+                )
+            else:
+                chat_res = chat_completion(
+                    srv.url,
+                    full_needle_prompt,
+                    max_tokens=128,
+                    timeout=300,
+                )
             answer_text = chat_res.get("content_tail") or ""
             per_needle = {
                 name: (val in answer_text)
@@ -676,6 +691,7 @@ def bench_kvzip_long_ctx(
             runs[label] = {
                 "prefill_status": st_pre,
                 "prefill_wall_s": round(pre_wall_s, 3),
+                "context_id": ctx_id,
                 "total_tokens": pre_dict.get("total_tokens"),
                 "total_pools": pre_dict.get("total_pools"),
                 "live_pools": pre_dict.get("live_pools"),
@@ -701,6 +717,10 @@ def bench_kvzip_long_ctx(
     on_pools = on_r.get("live_pools") or on_r.get("kvzip_kept_pools") or 0
     off_ttft = off_r.get("ttft_ms") or 0.0
     on_ttft = on_r.get("ttft_ms") or 0.0
+    off_decode = off_r.get("decode_tps") or 0.0
+    on_decode = on_r.get("decode_tps") or 0.0
+    off_vram = off_r.get("active_vram_bytes") or 0
+    on_vram = on_r.get("active_vram_bytes") or 0
 
     return {
         "target_tokens": target_tokens,
@@ -708,8 +728,13 @@ def bench_kvzip_long_ctx(
         "stacked_config": "OSCAR2 + LeapQuant INT4",
         "runs": runs,
         "comparison": {
+            "kvzip_pruned_pools": on_r.get("kvzip_pruned_pools"),
+            "kvzip_ratio": on_r.get("kvzip_ratio"),
             "pool_compression_ratio": round(off_pools / on_pools, 3) if (off_pools and on_pools) else None,
+            "vram_saved_pct": round((1.0 - (on_vram / off_vram)) * 100.0, 2) if (off_vram and on_vram) else None,
             "ttft_speedup": round(off_ttft / on_ttft, 3) if (off_ttft and on_ttft) else None,
+            "decode_speedup": round(on_decode / off_decode, 3) if (off_decode and on_decode) else None,
+            "needle_recall": on_r.get("needle_recall"),
             "recall_off": off_r.get("needle_recall"),
             "recall_on": on_r.get("needle_recall"),
         },
