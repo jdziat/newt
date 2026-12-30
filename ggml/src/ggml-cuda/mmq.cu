@@ -290,9 +290,10 @@ void ggml_cuda_mul_mat_q(
                     src0->type == GGML_TYPE_Q8_0) {
                 // Q8_0 expert weights are ~2x larger than 4-bit quants; under skewed batched MoE routing
                 // (ne12 >= 16), hot experts routinely exceed the average tokens/expert and would reload
-                // the full Q8_0 weight matrix multiple times with J=8. Promote J_best to 16/32 so hot
-                // experts fit in a single Tensor Core tile.
-                if (ne12 >= 32 && ncols_opt > 8 && ncols_opt <= 16) {
+                // the full Q8_0 weight matrix multiple times with narrow J tiles. Promote J_best to 16/32
+                // so hot experts fit in a single Tensor Core tile.
+                if ((ne12 >= 32 && ncols_opt > 8 && ncols_opt <= 16) ||
+                        (ne12 >= 64 && ncols_opt > 16 && ncols_opt <= 24)) {
                     ncols_opt = 32;
                 } else if (ne12 >= 16 && ncols_opt <= 8) {
                     ncols_opt = 16;
@@ -655,7 +656,11 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1).I / 2;
     const int64_t ntiles     = (ncols + J_best - 1)/J_best * ((nrows_x + nrows_tile - 1)/nrows_tile) * nchannels;
     // Same condition as launch_mul_mat_q uses to run the stream-k kernel with one block per tile.
+    // For multi-expert MoE (nchannels >= 8) with >= 2 waves across SMs (e.g. 188-SM Blackwell GPUs),
+    // fusing gate+up+GLU eliminates a full second activation quantization, ids sort, and intermediate
+    // global write/read, easily outweighing mild tail-wave rounding above 75% efficiency.
     const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;
     const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
-    return tiles_efficiency_percent >= 90;
+    const int64_t min_efficiency_percent   = (nchannels >= 8 && ntiles >= 2 * nsm) ? 75 : 90;
+    return tiles_efficiency_percent >= min_efficiency_percent;
 }

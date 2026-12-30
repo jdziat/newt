@@ -36,6 +36,12 @@ bool ggml_cuda_mul_mat_pq4_2_ffn_geglu(
     const ggml_tensor * mm_up,
     const ggml_tensor * glu);
 
+bool ggml_cuda_mul_mat_id_pq4_2_swiglu_supported(
+    const ggml_tensor * mm_gate,
+    const ggml_tensor * mm_up,
+    const ggml_tensor * glu,
+    int cc);
+
 bool ggml_cuda_mul_mat_id_pq4_2_swiglu(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * mm_gate,
