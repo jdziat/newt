@@ -687,6 +687,10 @@ static void test_ttrl_majority_vote() {
     const auto res_disp = llama_ttrl_score_group(group_disp, cfg);
     RLVR_CHECK(res_disp.mode_count == 1, "uniform disagreement group parsed 8 distinct answers");
     RLVR_CHECK(std::fabs(res_unim.confidence - 1.0f) < 1e-5f, "unanimous TTRL confidence == 1.0");
+    RLVR_CHECK(res_unim.accepted, "unanimous TTRL group is accepted");
+    for (float a : res_unim.advantages) {
+        RLVR_CHECK(a == 0.0f && std::isfinite(a), "constant-reward std_r <= eps path emits exact zero advantage");
+    }
     RLVR_CHECK(res_unim.confidence > res_ok.confidence && res_ok.confidence > res_disp.confidence,
                "confidence strictly ordered by consensus entropy");
     RLVR_CHECK(std::fabs(res_disp.confidence) < 1e-5f, "uniform disagreement confidence == 0.0");
