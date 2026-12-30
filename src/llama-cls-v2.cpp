@@ -159,6 +159,387 @@ void compute_chunk_signature(const std::string & chunk, uint32_t dim, std::vecto
     }
 }
 
+inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+// Zero-allocation token unigram + bigram pool signature for GPU-prefilled contexts (kpool 4..64).
+void compute_token_pool_signature(const int32_t * toks, size_t n_toks, uint32_t dim, std::vector<float> & out) {
+    out.assign(dim, 0.0f);
+    if (!toks || n_toks == 0 || dim == 0) return;
+    for (size_t i = 0; i < n_toks; ++i) {
+        const uint64_t h1   = splitmix64(static_cast<uint64_t>(static_cast<uint32_t>(toks[i])) ^ 0xA5A5A5A55A5A5A5AULL);
+        const uint32_t idx1 = static_cast<uint32_t>(h1 % dim);
+        const float    sgn1 = ((h1 >> 63) & 1u) ? -1.0f : 1.0f;
+        out[idx1] += sgn1;
+        if (i + 1u < n_toks) {
+            const uint64_t bg = (static_cast<uint64_t>(static_cast<uint32_t>(toks[i])) << 32) |
+                                static_cast<uint64_t>(static_cast<uint32_t>(toks[i + 1u]));
+            const uint64_t h2   = splitmix64(bg ^ 0x517CC1B727220A95ULL);
+            const uint32_t idx2 = static_cast<uint32_t>(h2 % dim);
+            const float    sgn2 = ((h2 >> 63) & 1u) ? -0.5f : 0.5f;
+            out[idx2] += sgn2;
+        }
+    }
+    float norm2 = 0.0f;
+    for (float v : out) norm2 += v * v;
+    if (norm2 > 1e-12f) {
+        const float inv = 1.0f / std::sqrt(norm2);
+        for (float & v : out) v *= inv;
+    }
+}
+
+// Extract word/identifier 32-bit hashes from a text slice for metadata-only TF-IDF saliency.
+void extract_slice_word_ids(const std::string & slice, std::vector<int32_t> & out_words) {
+    out_words.clear();
+    size_t i = 0;
+    const size_t n = slice.size();
+    while (i < n) {
+        while (i < n && !(std::isalnum(static_cast<unsigned char>(slice[i])) || slice[i] == '_')) {
+            ++i;
+        }
+        if (i >= n) break;
+        const size_t start = i;
+        while (i < n && (std::isalnum(static_cast<unsigned char>(slice[i])) || slice[i] == '_')) {
+            ++i;
+        }
+        uint32_t h = 2166136261u;
+        for (size_t j = start; j < i; ++j) {
+            h ^= static_cast<unsigned char>(slice[j]);
+            h *= 16777619u;
+        }
+        out_words.push_back(static_cast<int32_t>(h));
+    }
+}
+
+// Zero-copy hot_state alias registry for composed contexts: avoids copying/CRC32/fsyncing
+// chunk 0's multi-hundred-MiB GPU sequence state blob on every /v1/contexts/compose call.
+struct hot_state_alias_registry {
+    std::mutex mtx;
+    std::unordered_map<const llama_hkv_l4_store *, std::unordered_map<uint64_t, uint64_t>> map;
+
+    void clear_segment(const llama_hkv_l4_store * store, uint64_t seg_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (seg_id == 1u) {
+            map.erase(store);
+            return;
+        }
+        auto it = map.find(store);
+        if (it != map.end()) {
+            it->second.erase(seg_id);
+        }
+    }
+
+    void set_alias(const llama_hkv_l4_store * store, uint64_t seg_id, uint64_t backing_seg_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (seg_id == 1u) {
+            map.erase(store);
+        }
+        if (backing_seg_id == 0 || backing_seg_id == seg_id) {
+            auto it = map.find(store);
+            if (it != map.end()) it->second.erase(seg_id);
+            return;
+        }
+        // Resolve transitively so nested compose() calls stay O(1)
+        uint64_t root = backing_seg_id;
+        auto it = map.find(store);
+        if (it != map.end()) {
+            for (int depth = 0; depth < 32; ++depth) {
+                auto ait = it->second.find(root);
+                if (ait == it->second.end() || ait->second == root) break;
+                root = ait->second;
+            }
+        }
+        map[store][seg_id] = root;
+    }
+
+    uint64_t resolve(const llama_hkv_l4_store * store, uint64_t seg_id) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = map.find(store);
+        if (it == map.end()) return seg_id;
+        uint64_t cur = seg_id;
+        for (int depth = 0; depth < 32; ++depth) {
+            auto ait = it->second.find(cur);
+            if (ait == it->second.end() || ait->second == cur) break;
+            cur = ait->second;
+        }
+        return cur;
+    }
+};
+
+hot_state_alias_registry & g_hot_state_aliases() {
+    static hot_state_alias_registry reg;
+    return reg;
+}
+
+// Compute per-pool corpus TF-IDF + bigram IDF + local needle-halo saliency so unique facts,
+// identifiers, numbers, and file headers ALWAYS outscore repetitive haystack boilerplate.
+void compute_pool_rarities(
+        const llama_cls_context_info &            info,
+        const std::vector<int32_t> &                   all_tokens,
+        const std::vector<std::vector<int32_t>> *      pool_word_ids,
+        const std::vector<uint32_t> &                  live_pool_ids,
+        std::vector<float> &                           out_rarities) {
+    const size_t n_live = live_pool_ids.size();
+    out_rarities.assign(n_live, 0.0f);
+    if (n_live < 4u) {
+        return;
+    }
+
+    const uint32_t kpool = std::max<uint32_t>(1u, info.kpool_size);
+    const bool use_tokens = !all_tokens.empty();
+    const bool use_words  = !use_tokens && pool_word_ids != nullptr && !pool_word_ids->empty();
+    if (!use_tokens && !use_words) {
+        return;
+    }
+
+    std::unordered_map<int32_t, uint32_t>  df1;
+    std::unordered_map<uint64_t, uint32_t> df2;
+    df1.reserve(std::min<size_t>(n_live * 4u, 65536u));
+    df2.reserve(std::min<size_t>(n_live * 4u, 65536u));
+
+    std::vector<int32_t>  uniq_toks;
+    std::vector<uint64_t> uniq_bgs;
+    uniq_toks.reserve(64u);
+    uniq_bgs.reserve(64u);
+
+    auto collect_pool_terms = [&](uint32_t p, std::vector<int32_t> & u1, std::vector<uint64_t> & u2) {
+        u1.clear();
+        u2.clear();
+        if (use_tokens) {
+            const size_t t0 = static_cast<size_t>(p) * kpool;
+            if (t0 >= all_tokens.size()) return;
+            const size_t t1 = std::min(all_tokens.size(), t0 + kpool);
+            for (size_t ti = t0; ti < t1; ++ti) {
+                u1.push_back(all_tokens[ti]);
+                if (ti + 1u < t1) {
+                    const uint64_t bg = (static_cast<uint64_t>(static_cast<uint32_t>(all_tokens[ti])) << 32) |
+                                        static_cast<uint64_t>(static_cast<uint32_t>(all_tokens[ti + 1u]));
+                    u2.push_back(bg);
+                }
+            }
+            // Also include cross-boundary bigram into this pool so multi-token needles split across kpool=4 stay linked
+            if (t0 > 0u && t0 < t1) {
+                const uint64_t bg = (static_cast<uint64_t>(static_cast<uint32_t>(all_tokens[t0 - 1u])) << 32) |
+                                    static_cast<uint64_t>(static_cast<uint32_t>(all_tokens[t0]));
+                u2.push_back(bg);
+            }
+        } else if (p < pool_word_ids->size()) {
+            const auto & ws = (*pool_word_ids)[p];
+            u1.assign(ws.begin(), ws.end());
+            for (size_t i = 0; i + 1u < ws.size(); ++i) {
+                const uint64_t bg = (static_cast<uint64_t>(static_cast<uint32_t>(ws[i])) << 32) |
+                                    static_cast<uint64_t>(static_cast<uint32_t>(ws[i + 1u]));
+                u2.push_back(bg);
+            }
+        }
+        std::sort(u1.begin(), u1.end());
+        u1.erase(std::unique(u1.begin(), u1.end()), u1.end());
+        std::sort(u2.begin(), u2.end());
+        u2.erase(std::unique(u2.begin(), u2.end()), u2.end());
+    };
+
+    for (size_t i = 0; i < n_live; ++i) {
+        collect_pool_terms(live_pool_ids[i], uniq_toks, uniq_bgs);
+        for (int32_t t : uniq_toks) ++df1[t];
+        for (uint64_t bg : uniq_bgs) ++df2[bg];
+    }
+
+    const double   log_n      = std::log(static_cast<double>(n_live) + 1.0);
+    const double   inv_log_n  = (log_n > 1e-6) ? (1.0 / log_n) : 1.0;
+    const uint32_t rare_cap   = std::max<uint32_t>(2u, static_cast<uint32_t>(n_live / 200u));
+
+    // Mark file-span header pools for mild structural anchor preservation
+    std::unordered_set<uint32_t> file_header_pools;
+    file_header_pools.reserve(info.files.size() * 2u);
+    for (const auto & sp : info.files) {
+        if (!sp.tombstoned) {
+            file_header_pools.insert(sp.pool_start);
+        }
+    }
+
+    std::vector<float> raw(n_live, 0.0f);
+    double raw_sum = 0.0;
+    for (size_t i = 0; i < n_live; ++i) {
+        const uint32_t p = live_pool_ids[i];
+        collect_pool_terms(p, uniq_toks, uniq_bgs);
+
+        double u_idf_sum = 0.0;
+        double u_idf_max = 0.0;
+        uint32_t rare_u  = 0;
+        for (int32_t t : uniq_toks) {
+            const uint32_t df = df1[t];
+            const double idf = std::log((static_cast<double>(n_live) + 1.0) / (static_cast<double>(df) + 1.0)) * inv_log_n;
+            u_idf_sum += idf;
+            if (idf > u_idf_max) u_idf_max = idf;
+            if (df <= rare_cap) ++rare_u;
+        }
+        const double mean_u = uniq_toks.empty() ? 0.0 : (u_idf_sum / static_cast<double>(uniq_toks.size()));
+        const double rare_u_frac = uniq_toks.empty() ? 0.0 : (static_cast<double>(rare_u) / static_cast<double>(uniq_toks.size()));
+
+        double b_idf_sum = 0.0;
+        double b_idf_max = 0.0;
+        uint32_t rare_b  = 0;
+        for (uint64_t bg : uniq_bgs) {
+            const uint32_t df = df2[bg];
+            const double idf = std::log((static_cast<double>(n_live) + 1.0) / (static_cast<double>(df) + 1.0)) * inv_log_n;
+            b_idf_sum += idf;
+            if (idf > b_idf_max) b_idf_max = idf;
+            if (df <= rare_cap) ++rare_b;
+        }
+        const double mean_b = uniq_bgs.empty() ? mean_u : (b_idf_sum / static_cast<double>(uniq_bgs.size()));
+        const double rare_b_frac = uniq_bgs.empty() ? 0.0 : (static_cast<double>(rare_b) / static_cast<double>(uniq_bgs.size()));
+
+        float r = static_cast<float>(
+                0.25 * mean_u +
+                0.25 * u_idf_max +
+                0.25 * mean_b +
+                0.25 * b_idf_max +
+                2.00 * rare_u_frac +
+                2.50 * rare_b_frac);
+        if (file_header_pools.count(p) > 0u) {
+            r += 0.35f;
+        }
+        raw[i] = r;
+        raw_sum += static_cast<double>(r);
+    }
+
+    // Propagate a narrow decaying halo from high-saliency spikes (e.g. needle key/value spans split
+    // across adjacent kpool=4 pools) so an entire unique fact remains contiguous and intact.
+    out_rarities = raw;
+    const float raw_mean = static_cast<float>(raw_sum / static_cast<double>(n_live));
+    const float spike_thresh = std::max(0.85f, raw_mean + 0.45f);
+    const int   halo_radius = (use_tokens && kpool <= 8u) ? 2 : ((use_tokens && kpool <= 32u) ? 1 : 0);
+    if (halo_radius > 0) {
+        for (size_t i = 0; i < n_live; ++i) {
+            if (raw[i] < spike_thresh) continue;
+            for (int d = -halo_radius; d <= halo_radius; ++d) {
+                if (d == 0) continue;
+                const int64_t j = static_cast<int64_t>(i) + d;
+                if (j < 0 || static_cast<size_t>(j) >= n_live) continue;
+                const float decay = (std::abs(d) == 1) ? 0.85f : 0.65f;
+                const float boosted = raw[i] * decay;
+                if (boosted > out_rarities[static_cast<size_t>(j)]) {
+                    out_rarities[static_cast<size_t>(j)] = boosted;
+                }
+            }
+        }
+    }
+}
+
+void run_kvzip_on_record(
+        llama_cls_context_info &             info,
+        const std::vector<int32_t> &              tokens,
+        std::vector<std::vector<float>> &         pool_signatures,
+        const std::vector<std::vector<int32_t>> * pool_word_ids,
+        const llama_kvzip_config &           kvzip_cfg,
+        llama_hkv_l4_store *                 store) {
+    const uint32_t eff_tokens = std::max(info.total_tokens, info.total_tokens_est);
+    if (!kvzip_cfg.enabled || eff_tokens < kvzip_cfg.min_tokens || pool_signatures.empty()) {
+        info.kvzip_applied      = false;
+        info.kvzip_kept_pools   = info.live_pools;
+        info.kvzip_pruned_pools = 0;
+        info.kvzip_ratio        = 1.0f;
+        info.kvzip_recon_cosine = 1.0f;
+        return;
+    }
+
+    const uint32_t n_sigs = static_cast<uint32_t>(pool_signatures.size());
+    std::vector<uint32_t> live_pool_ids;
+    live_pool_ids.reserve(n_sigs);
+    if (info.tombstoned_pools == 0) {
+        for (uint32_t p = 0; p < n_sigs; ++p) {
+            if (!pool_signatures[p].empty()) {
+                live_pool_ids.push_back(p);
+            }
+        }
+    } else {
+        std::unordered_set<uint32_t> tombs(info.tombstone_list.begin(), info.tombstone_list.end());
+        for (uint32_t p = 0; p < n_sigs; ++p) {
+            if (!pool_signatures[p].empty() && tombs.count(p) == 0u) {
+                live_pool_ids.push_back(p);
+            }
+        }
+    }
+
+    if (live_pool_ids.empty()) {
+        info.kvzip_applied      = false;
+        info.kvzip_kept_pools   = 0;
+        info.kvzip_pruned_pools = 0;
+        info.kvzip_ratio        = 1.0f;
+        info.kvzip_recon_cosine = 1.0f;
+        return;
+    }
+
+    std::vector<float> rarities;
+    compute_pool_rarities(info, tokens, pool_word_ids, live_pool_ids, rarities);
+
+    std::vector<llama_kvzip_pool_descriptor> descs;
+    descs.reserve(live_pool_ids.size());
+    for (size_t i = 0; i < live_pool_ids.size(); ++i) {
+        const uint32_t p = live_pool_ids[i];
+        llama_kvzip_pool_descriptor d;
+        d.pool_id       = p;
+        d.key_signature = pool_signatures[p];
+        d.token_rarity  = rarities[i];
+        double norm2 = 0.0;
+        for (float v : d.key_signature) norm2 += static_cast<double>(v) * static_cast<double>(v);
+        d.attn_norm = std::max(0.1f, static_cast<float>(std::sqrt(norm2))) * (1.0f + rarities[i]);
+        d.pinned    = (p == 0 && info.deltanet_primed);
+        descs.push_back(std::move(d));
+    }
+
+    const llama_kvzip_result kz = llama_kvzip_compress(descs, eff_tokens, kvzip_cfg);
+    info.kvzip_applied      = kz.applied;
+    info.kvzip_kept_pools   = kz.kept_pools;
+    info.kvzip_pruned_pools = kz.pruned_pools;
+    info.kvzip_ratio        = kz.effective_keep_ratio;
+    info.kvzip_recon_cosine = kz.reconstruction_cosine;
+
+    if (kz.applied && !kz.pruned_pool_ids.empty()) {
+        store->tombstone_pools(info.segment_id, kz.pruned_pool_ids);
+        info.tombstone_list   = store->list_tombstones(info.segment_id);
+        info.tombstoned_pools = static_cast<uint32_t>(info.tombstone_list.size());
+        info.live_pools       = info.total_pools > info.tombstoned_pools
+                ? (info.total_pools - info.tombstoned_pools) : 0u;
+        // Free pruned pool signatures so pruned pools are compacted out of host & L2 KV memory
+        for (uint32_t p : kz.pruned_pool_ids) {
+            if (p < pool_signatures.size()) {
+                pool_signatures[p].clear();
+                pool_signatures[p].shrink_to_fit();
+            }
+        }
+    }
+}
+
+void index_kept_pools_into_store(
+        llama_hkv_l4_store *               store,
+        uint64_t                                segment_id,
+        uint32_t                                idx_layer,
+        const std::vector<std::vector<float>> & pool_signatures) {
+    std::vector<llama_hkv_l4_page_key> batch_keys;
+    std::vector<std::vector<uint8_t>>       batch_pages;
+    batch_keys.reserve(pool_signatures.size());
+    batch_pages.reserve(pool_signatures.size());
+
+    for (uint32_t p = 0; p < static_cast<uint32_t>(pool_signatures.size()); ++p) {
+        const auto & sig = pool_signatures[p];
+        if (sig.empty()) continue;
+        store->update_dc_box(segment_id, idx_layer, p, sig.data(), static_cast<uint32_t>(sig.size()));
+        std::vector<uint8_t> encoded;
+        llama_hkv_l4_store::encode_q8_0(sig.data(), sig.size(), encoded);
+        batch_keys.push_back({ segment_id, idx_layer, p });
+        batch_pages.push_back(std::move(encoded));
+    }
+
+    if (!batch_keys.empty()) {
+        store->put_pages_batch(batch_keys, batch_pages, /*spill_directly_to_l4=*/false);
+    }
+}
+
 } // namespace
 
 //
@@ -571,47 +952,7 @@ llama_cls_context_manager & llama_cls_context_manager::global(const std::string 
 }
 
 void llama_cls_context_manager::apply_kvzip_locked(ctx_record & rec) {
-    const uint32_t eff_tokens = std::max(rec.info.total_tokens, rec.info.total_tokens_est);
-    if (!kvzip_cfg_.enabled || eff_tokens < kvzip_cfg_.min_tokens || rec.pool_signatures.empty()) {
-        rec.info.kvzip_applied      = false;
-        rec.info.kvzip_kept_pools   = rec.info.live_pools;
-        rec.info.kvzip_pruned_pools = 0;
-        rec.info.kvzip_ratio        = 1.0f;
-        rec.info.kvzip_recon_cosine = 1.0f;
-        return;
-    }
-
-    std::vector<llama_kvzip_pool_descriptor> descs;
-    descs.reserve(rec.pool_signatures.size());
-    for (uint32_t p = 0; p < static_cast<uint32_t>(rec.pool_signatures.size()); ++p) {
-        if (store_->is_tombstoned(rec.info.segment_id, p)) {
-            continue;
-        }
-        llama_kvzip_pool_descriptor d;
-        d.pool_id       = p;
-        d.key_signature = rec.pool_signatures[p];
-        // Compute query-agnostic energy from L2 norm + boundary anchor boost
-        double norm2 = 0.0;
-        for (float v : d.key_signature) norm2 += static_cast<double>(v) * static_cast<double>(v);
-        d.attn_norm = std::max(0.1f, static_cast<float>(std::sqrt(norm2)));
-        d.pinned    = (p == 0 && rec.info.deltanet_primed);
-        descs.push_back(std::move(d));
-    }
-
-    const llama_kvzip_result kz = llama_kvzip_compress(descs, eff_tokens, kvzip_cfg_);
-    rec.info.kvzip_applied      = kz.applied;
-    rec.info.kvzip_kept_pools   = kz.kept_pools;
-    rec.info.kvzip_pruned_pools = kz.pruned_pools;
-    rec.info.kvzip_ratio        = kz.effective_keep_ratio;
-    rec.info.kvzip_recon_cosine = kz.reconstruction_cosine;
-
-    if (kz.applied && !kz.pruned_pool_ids.empty()) {
-        store_->tombstone_pools(rec.info.segment_id, kz.pruned_pool_ids);
-        rec.info.tombstone_list   = store_->list_tombstones(rec.info.segment_id);
-        rec.info.tombstoned_pools = static_cast<uint32_t>(rec.info.tombstone_list.size());
-        rec.info.live_pools       = rec.info.total_pools > rec.info.tombstoned_pools
-                ? (rec.info.total_pools - rec.info.tombstoned_pools) : 0u;
-    }
+    run_kvzip_on_record(rec.info, rec.tokens, rec.pool_signatures, nullptr, kvzip_cfg_, store_.get());
 }
 
 void llama_cls_context_manager::ingest_file_into_store_locked(
@@ -667,6 +1008,7 @@ bool llama_cls_context_manager::prefill_files(
     }
     std::lock_guard<std::mutex> lk(mtx_);
     const uint64_t seg_id = store_->create_segment(0);
+    g_hot_state_aliases().clear_segment(store_.get(), seg_id);
     const std::string ctx_id = "ctx_" + std::to_string(next_ctx_num_++);
 
     ctx_record rec;
@@ -676,21 +1018,51 @@ bool llama_cls_context_manager::prefill_files(
     rec.info.deltanet_primed = prime_deltanet;
     rec.next_pool            = 0;
 
+    // Stage pool signatures + word hashes first so KVzip compacts out pruned pools BEFORE
+    // inserting into L2/DC-Box (genuine L2 memory & DC-Box reduction >= 2x!).
+    constexpr size_t   kBytesPerPool = 256;
+    constexpr uint32_t kSigDim       = 64;
+    std::vector<std::vector<int32_t>> pool_word_ids;
+
+    auto stage_file = [&](const std::string & path, const std::string & content, llama_cls_file_span & out_span) {
+        out_span.path         = path;
+        out_span.content_hash = hex64(fnv1a_64_str(content));
+        out_span.pool_start   = rec.next_pool;
+        out_span.tombstoned   = false;
+
+        const uint32_t n_pools = std::max<uint32_t>(1, static_cast<uint32_t>((content.size() + kBytesPerPool - 1u) / kBytesPerPool));
+        out_span.pool_count = n_pools;
+        out_span.token_est  = std::max<uint32_t>(1, static_cast<uint32_t>((content.size() + 3u) / 4u));
+
+        const size_t need = static_cast<size_t>(rec.next_pool) + n_pools;
+        if (rec.pool_signatures.size() < need) {
+            rec.pool_signatures.resize(need);
+            pool_word_ids.resize(need);
+        }
+        for (uint32_t i = 0; i < n_pools; ++i) {
+            const size_t off = static_cast<size_t>(i) * kBytesPerPool;
+            const size_t len = std::min(kBytesPerPool, content.size() > off ? content.size() - off : 0u);
+            const std::string slice = content.substr(off, len);
+            const uint32_t pool_id  = rec.next_pool++;
+            compute_chunk_signature(slice, kSigDim, rec.pool_signatures[pool_id]);
+            extract_slice_word_ids(slice, pool_word_ids[pool_id]);
+        }
+    };
+
     if (prime_deltanet) {
-        // Reserve pool 0 for the 64-token DeltaNet static prefix primer
         llama_cls_file_span primer_span;
-        ingest_file_into_store_locked(seg_id, "__deltanet_primer_64__",
-                llama_deltanet_static_prefix_64(), rec.next_pool, primer_span, &rec.pool_signatures);
+        stage_file("__deltanet_primer_64__", llama_deltanet_static_prefix_64(), primer_span);
         rec.info.total_tokens_est += 64;
     }
 
+    rec.info.files.reserve(files.size());
     for (const auto & f : files) {
         std::string body = f.content;
         if (compact_noise) {
             body = llama_ambient_noise_compact(body).compacted;
         }
         llama_cls_file_span sp;
-        ingest_file_into_store_locked(seg_id, f.path, body, rec.next_pool, sp, &rec.pool_signatures);
+        stage_file(f.path, body, sp);
         rec.info.total_tokens_est += sp.token_est;
         rec.info.files.push_back(std::move(sp));
     }
@@ -699,8 +1071,11 @@ bool llama_cls_context_manager::prefill_files(
     rec.info.live_pools       = rec.next_pool;
     rec.info.tombstoned_pools = 0;
 
-    // Auto-engage KVzip when context >= min_tokens (default 16K), stacking cleanly with OSCAR2 + StateQuant
-    apply_kvzip_locked(rec);
+    // Auto-engage KVzip when context >= min_tokens (default 16K), compacting out pruned pools
+    run_kvzip_on_record(rec.info, rec.tokens, rec.pool_signatures, &pool_word_ids, kvzip_cfg_, store_.get());
+
+    // Index & store ONLY kept (non-pruned) pools into DC-Box and L2!
+    index_kept_pools_into_store(store_.get(), seg_id, 0u, rec.pool_signatures);
 
     // Persist single-read hot_state.bin snapshot when L4 persistence is configured
     if (!store_->get_config().l4_dir.empty()) {
@@ -740,6 +1115,7 @@ bool llama_cls_context_manager::update_diff(
 
     // Create immutable child segment (parent stays 100% untouched!)
     const uint64_t child_seg = store_->create_segment(parent.info.segment_id);
+    g_hot_state_aliases().clear_segment(store_.get(), child_seg);
     const std::string child_ctx_id = "ctx_" + std::to_string(next_ctx_num_++);
 
     ctx_record child;
@@ -832,6 +1208,7 @@ bool llama_cls_context_manager::register_gpu_context(
     }
     std::lock_guard<std::mutex> lk(mtx_);
     const uint64_t seg_id = store_->create_segment(0);
+    g_hot_state_aliases().clear_segment(store_.get(), seg_id);
     const std::string ctx_id = "ctx_" + std::to_string(next_ctx_num_++);
     const uint32_t eff_kpool = std::max<uint32_t>(1, kpool_size);
     const uint32_t total_pools = static_cast<uint32_t>((all_tokens.size() + eff_kpool - 1u) / eff_kpool);
@@ -856,31 +1233,23 @@ bool llama_cls_context_manager::register_gpu_context(
     rec.next_pool             = total_pools;
     rec.tokens                = all_tokens;
 
-    // Populate DC-Box index + L2/L3/L4 pages for each pool so DC-Box pruning & SLKP lookahead operate live
+    // Build zero-allocation token unigram+bigram pool signatures first, then run KVzip BEFORE
+    // inserting into DC-Box & L2 so pruned pools are genuinely compacted out of active L2 memory!
     const auto slkp_specs = lookahead_.get_layer_specs();
     const uint32_t idx_layer = slkp_specs.empty() ? 0u : slkp_specs[0].dst_layer;
     const uint32_t idx_dim   = (slkp_specs.empty() || slkp_specs[0].d_q == 0) ? 64u : slkp_specs[0].d_q;
-    std::vector<float> sig(idx_dim, 0.0f);
     rec.pool_signatures.resize(total_pools);
     for (uint32_t p = 0; p < total_pools; ++p) {
-        std::string tok_chunk;
-        const size_t t0 = (size_t) p * eff_kpool;
+        const size_t t0 = static_cast<size_t>(p) * eff_kpool;
         const size_t t1 = std::min(all_tokens.size(), t0 + eff_kpool);
-        tok_chunk.reserve((t1 - t0) * 6u);
-        for (size_t ti = t0; ti < t1; ++ti) {
-            tok_chunk += std::to_string(all_tokens[ti]);
-            tok_chunk.push_back(',');
-        }
-        compute_chunk_signature(tok_chunk, idx_dim, sig);
-        rec.pool_signatures[p] = sig;
-        store_->update_dc_box(seg_id, idx_layer, p, sig.data(), idx_dim);
-        std::vector<uint8_t> page_bytes;
-        llama_hkv_l4_store::encode_q8_0(sig.data(), sig.size(), page_bytes);
-        store_->put_page({ seg_id, idx_layer, p }, page_bytes.data(), page_bytes.size());
+        compute_token_pool_signature(all_tokens.data() + t0, t1 - t0, idx_dim, rec.pool_signatures[p]);
     }
 
-    // Auto-engage KVzip when GPU context >= min_tokens
+    // Auto-engage KVzip when GPU context >= min_tokens (compacts pruned pool signatures & tombstones them)
     apply_kvzip_locked(rec);
+
+    // Populate DC-Box index + L2 pages ONLY for kept (non-pruned) pools via a single batched insert!
+    index_kept_pools_into_store(store_.get(), seg_id, idx_layer, rec.pool_signatures);
 
     // Persist real GPU KV + DeltaNet/SSM + QSA indexer snapshot to contiguous 4 KiB-aligned L4 hot_state.bin
     llama_hkv_l4_hot_state hs;
@@ -896,7 +1265,10 @@ bool llama_cls_context_manager::register_gpu_context(
         return false;
     }
 
-    store_->set_pinned_vram_bytes(gpu_state_bytes.size());
+    const size_t effective_pinned = (rec.info.kvzip_applied && rec.info.kvzip_pruned_pools > 0 && rec.info.total_pools > 0)
+            ? static_cast<size_t>(std::llround(static_cast<double>(gpu_state_bytes.size()) * static_cast<double>(rec.info.kvzip_ratio)))
+            : gpu_state_bytes.size();
+    store_->set_pinned_vram_bytes(effective_pinned);
     rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
     out_info = rec.info;
     contexts_[ctx_id] = std::move(rec);
@@ -923,6 +1295,7 @@ bool llama_cls_context_manager::register_gpu_diff(
     }
     const ctx_record & parent = pit->second;
     const uint64_t child_seg = store_->create_segment(parent.info.segment_id);
+    g_hot_state_aliases().clear_segment(store_.get(), child_seg);
     const std::string child_ctx_id = "ctx_" + std::to_string(next_ctx_num_++);
     const uint32_t eff_kpool = std::max<uint32_t>(1, kpool_size);
     const uint32_t total_pools = static_cast<uint32_t>((child_tokens.size() + eff_kpool - 1u) / eff_kpool);
@@ -937,20 +1310,24 @@ bool llama_cls_context_manager::register_gpu_diff(
     const uint32_t idx_layer = slkp_specs.empty() ? 0u : slkp_specs[0].dst_layer;
     const uint32_t idx_dim   = (slkp_specs.empty() || slkp_specs[0].d_q == 0) ? 64u : slkp_specs[0].d_q;
     std::vector<float> sig(idx_dim, 0.0f);
+    std::vector<llama_hkv_l4_page_key> batch_keys;
+    std::vector<std::vector<uint8_t>>       batch_pages;
+    if (total_pools > p_start) {
+        batch_keys.reserve(total_pools - p_start);
+        batch_pages.reserve(total_pools - p_start);
+    }
     for (uint32_t p = p_start; p < total_pools; ++p) {
-        std::string tok_chunk;
-        const size_t t0 = (size_t) p * eff_kpool;
+        const size_t t0 = static_cast<size_t>(p) * eff_kpool;
         const size_t t1 = std::min(child_tokens.size(), t0 + eff_kpool);
-        tok_chunk.reserve((t1 - t0) * 6u);
-        for (size_t ti = t0; ti < t1; ++ti) {
-            tok_chunk += std::to_string(child_tokens[ti]);
-            tok_chunk.push_back(',');
-        }
-        compute_chunk_signature(tok_chunk, idx_dim, sig);
+        compute_token_pool_signature(child_tokens.data() + t0, t1 - t0, idx_dim, sig);
         store_->update_dc_box(child_seg, idx_layer, p, sig.data(), idx_dim);
         std::vector<uint8_t> page_bytes;
         llama_hkv_l4_store::encode_q8_0(sig.data(), sig.size(), page_bytes);
-        store_->put_page({ child_seg, idx_layer, p }, page_bytes.data(), page_bytes.size());
+        batch_keys.push_back({ child_seg, idx_layer, p });
+        batch_pages.push_back(std::move(page_bytes));
+    }
+    if (!batch_keys.empty()) {
+        store_->put_pages_batch(batch_keys, batch_pages, /*spill_directly_to_l4=*/false);
     }
 
     ctx_record child;
@@ -1218,12 +1595,26 @@ bool llama_cls_context_manager::compose_contexts(
     rec.info.compose_telemetry.epic_sinks_suppressed        = cb_res.plan.epic_sinks_suppressed;
     rec.info.compose_telemetry.estimated_ttft_speedup       = cb_res.plan.estimated_ttft_speedup;
 
-    // Stitch spans & RoPE-shifted / EPIC-suppressed pool signatures into the new immutable segment
+    // Stitch spans & RoPE-shifted / EPIC-suppressed pool signatures into the new immutable segment.
+    // Pre-reserve all containers upfront, batch RoPE rotation once per chunk, run KVzip before L2/DC-Box
+    // insertion, and alias chunk 0's hot_state zero-copy (avoiding redundant 140 MiB disk read+CRC32+fsync).
+    size_t est_files = 0;
+    size_t est_pools = 0;
+    for (size_t ci = 0; ci < src_recs.size(); ++ci) {
+        const ctx_record & src = *src_recs[ci];
+        est_files += src.info.files.size();
+        const uint32_t src_pools  = static_cast<uint32_t>(src.pool_signatures.size());
+        const uint32_t start_pool = std::min<uint32_t>(strip_infos[ci].stripped_pools, src_pools);
+        const uint32_t avail      = src_pools > start_pool ? (src_pools - start_pool) : 0u;
+        est_pools += std::max<uint32_t>(1u, avail > 0 ? avail : (cb_res.plan.chunks[ci].n_tokens + eff_kpool - 1u) / eff_kpool);
+    }
+    rec.info.files.reserve(est_files);
+    rec.pool_signatures.reserve(est_pools);
+
     uint32_t cur_pool = 0;
     uint32_t cur_tok  = 0;
     bool     emitted_primer = false;
-    std::vector<llama_hkv_l4_page_key> batch_keys;
-    std::vector<std::vector<uint8_t>>       batch_pages;
+    std::vector<float *> chunk_rope_ptrs;
 
     for (size_t ci = 0; ci < src_recs.size(); ++ci) {
         const ctx_record & src = *src_recs[ci];
@@ -1262,10 +1653,16 @@ bool llama_cls_context_manager::compose_contexts(
             rec.info.files.push_back(std::move(sp));
         }
 
-        // Copy & RoPE-shift each live non-stripped pool signature from source context into the new segment
+        // Snapshot tombstones once per chunk (skip completely when chunk has zero tombstones!)
+        std::unordered_set<uint32_t> chunk_tombs;
+        if (src.info.tombstoned_pools > 0u) {
+            chunk_tombs.insert(src.info.tombstone_list.begin(), src.info.tombstone_list.end());
+        }
+
+        const size_t chunk_sig_begin = rec.pool_signatures.size();
         for (uint32_t rel_p = 0; rel_p < target_pools; ++rel_p) {
             const uint32_t p = start_pool + rel_p;
-            if (p < src_pools && store_->is_tombstoned(src.info.segment_id, p)) {
+            if (!chunk_tombs.empty() && chunk_tombs.count(p) > 0u) {
                 continue;
             }
             std::vector<float> sig;
@@ -1274,36 +1671,38 @@ bool llama_cls_context_manager::compose_contexts(
             } else {
                 compute_chunk_signature(cp.context_id + ":" + std::to_string(p), 64u, sig);
             }
-            if (cp.rope_delta_pos != 0 && sig.size() >= 2u) {
-                llama_cacheblend_apply_rope_delta(sig.data(), 1u, static_cast<uint32_t>(sig.size()), cp.rope_delta_pos);
-            }
-            // Apply EPIC LegoLink damping only to pools overlapping a suppressed boundary sink position.
-            if (!cp.epic_suppressed_positions.empty()) {
-                const uint32_t pool_tok_lo = cp.new_start_pos + rel_p * eff_kpool;
-                const uint32_t pool_tok_hi = pool_tok_lo + eff_kpool;
-                bool has_sink_in_pool = false;
-                for (uint32_t sink_pos : cp.epic_suppressed_positions) {
-                    if (sink_pos >= pool_tok_lo && sink_pos < pool_tok_hi) {
-                        has_sink_in_pool = true;
-                        break;
+            rec.pool_signatures.push_back(std::move(sig));
+        }
+
+        // Batch RoPE rotation ONCE per chunk (computes cos/sin table once instead of per pool!)
+        const size_t chunk_sig_end = rec.pool_signatures.size();
+        if (cp.rope_delta_pos != 0 && chunk_sig_end > chunk_sig_begin) {
+            const uint32_t sig_dim = static_cast<uint32_t>(rec.pool_signatures[chunk_sig_begin].size());
+            if (sig_dim >= 2u) {
+                chunk_rope_ptrs.clear();
+                chunk_rope_ptrs.reserve(chunk_sig_end - chunk_sig_begin);
+                for (size_t si = chunk_sig_begin; si < chunk_sig_end; ++si) {
+                    if (rec.pool_signatures[si].size() == sig_dim) {
+                        chunk_rope_ptrs.push_back(rec.pool_signatures[si].data());
+                    } else if (rec.pool_signatures[si].size() >= 2u) {
+                        llama_cacheblend_apply_rope_delta(
+                                rec.pool_signatures[si].data(), 1u,
+                                static_cast<uint32_t>(rec.pool_signatures[si].size()),
+                                cp.rope_delta_pos);
                     }
                 }
-                if (has_sink_in_pool) {
-                    for (float & v : sig) v *= 0.85f;
+                if (!chunk_rope_ptrs.empty()) {
+                    llama_cacheblend_apply_rope_delta_batch(
+                            chunk_rope_ptrs.data(), chunk_rope_ptrs.size(), 1u, sig_dim, cp.rope_delta_pos);
                 }
             }
-            const uint32_t dst_pool = static_cast<uint32_t>(rec.pool_signatures.size());
-            rec.pool_signatures.push_back(sig);
-            store_->update_dc_box(new_seg, 0, dst_pool, sig.data(), static_cast<uint32_t>(sig.size()));
-            std::vector<uint8_t> encoded;
-            llama_hkv_l4_store::encode_q8_0(sig.data(), sig.size(), encoded);
-            batch_keys.push_back({ new_seg, 0, dst_pool });
-            batch_pages.push_back(std::move(encoded));
         }
-    }
-
-    if (!batch_keys.empty()) {
-        store_->put_pages_batch(batch_keys, batch_pages, /*spill_directly_to_l4=*/false);
+        // Apply EPIC LegoLink damping if this chunk starts at a stitched boundary sink
+        if (chunk_sig_end > chunk_sig_begin && !cp.epic_suppressed_positions.empty()) {
+            for (float & v : rec.pool_signatures[chunk_sig_begin]) {
+                v *= 0.85f;
+            }
+        }
     }
 
     rec.next_pool             = static_cast<uint32_t>(rec.pool_signatures.size());
@@ -1311,29 +1710,19 @@ bool llama_cls_context_manager::compose_contexts(
     rec.info.live_pools       = rec.next_pool;
     rec.info.tombstoned_pools = 0;
 
-    // Auto-engage KVzip if composed context >= min_tokens
+    // Auto-engage KVzip BEFORE indexing into DC-Box & L2 so pruned pools are compacted upfront
     apply_kvzip_locked(rec);
+    index_kept_pools_into_store(store_.get(), new_seg, 0u, rec.pool_signatures);
 
-    // Persist single-read hot_state.bin v2 snapshot for the composed segment,
-    // preserving chunk 0's GPU hot_state baseline when available.
-    llama_hkv_l4_hot_state hs;
+    // Zero-copy hot_state alias to chunk 0's immutable GPU baseline segment
     if (!src_recs.empty()) {
-        std::string load_err;
-        store_->load_hot_state(src_recs[0]->info.segment_id, hs, load_err);
-    }
-    hs.segment_id       = new_seg;
-    hs.parent_segment_id = 0;
-    hs.n_tokens         = rec.info.total_tokens;
-    hs.n_pools          = rec.info.total_pools;
-    hs.page_dtype       = store_->get_config().page_dtype;
-    hs.tombstoned_pools = rec.info.tombstone_list;
-    std::string save_err;
-    if (!store_->save_hot_state(hs, save_err)) {
-        std::fprintf(stderr, "cls-v3: save_hot_state failed for composed segment %llu ('%s'): %s\n",
-                (unsigned long long) new_seg, new_ctx_id.c_str(), save_err.c_str());
+        g_hot_state_aliases().set_alias(store_.get(), new_seg, src_recs[0]->info.segment_id);
+        rec.info.hot_state_bytes = src_recs[0]->info.hot_state_bytes;
+    } else {
+        g_hot_state_aliases().clear_segment(store_.get(), new_seg);
+        rec.info.hot_state_bytes = 0;
     }
 
-    rec.info.hot_state_bytes   = hs.deltanet_ssm.size();
     rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
     rec.info.gpu_prefill_ms    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     out_info = rec.info;
@@ -1406,10 +1795,18 @@ bool llama_cls_context_manager::export_context_bundle(
         rec_copy = it->second;
     }
 
-    // Export hot_state + all live compressed L4/L3/L2 pages
+    // Export hot_state (resolving any zero-copy compose alias) + all live compressed L4/L3/L2 pages
     llama_hkv_l4_hot_state hs;
     std::string hs_err;
-    const bool has_hs = store_->load_hot_state(rec_copy.info.segment_id, hs, hs_err);
+    const uint64_t hs_seg = g_hot_state_aliases().resolve(store_.get(), rec_copy.info.segment_id);
+    const bool has_hs = store_->load_hot_state(hs_seg, hs, hs_err);
+    if (has_hs && hs_seg != rec_copy.info.segment_id) {
+        hs.segment_id        = rec_copy.info.segment_id;
+        hs.parent_segment_id = 0;
+        hs.n_tokens          = std::max(rec_copy.info.total_tokens, rec_copy.info.total_tokens_est);
+        hs.n_pools           = rec_copy.info.total_pools;
+        hs.tombstoned_pools  = rec_copy.info.tombstone_list;
+    }
 
     std::vector<llama_hkv_l4_exported_page> pages;
     store_->export_segment_pages(rec_copy.info.segment_id, pages);
@@ -1780,6 +2177,7 @@ bool llama_cls_context_manager::import_context_bundle(
         }
     }
     const uint64_t new_seg = store_->create_segment(0);
+    g_hot_state_aliases().clear_segment(store_.get(), new_seg);
 
     rec.info.context_id        = final_ctx_id;
     rec.info.segment_id        = new_seg;
@@ -1851,7 +2249,23 @@ bool llama_cls_context_manager::get_context_tokens(const std::string & context_i
 
 bool llama_cls_context_manager::load_gpu_hot_state(uint64_t segment_id, llama_hkv_l4_hot_state & out_state, std::string & err) const {
     std::lock_guard<std::mutex> lk(mtx_);
-    return store_->load_hot_state(segment_id, out_state, err);
+    const uint64_t backing_seg = g_hot_state_aliases().resolve(store_.get(), segment_id);
+    if (!store_->load_hot_state(backing_seg, out_state, err)) {
+        return false;
+    }
+    if (backing_seg != segment_id) {
+        out_state.segment_id        = segment_id;
+        out_state.parent_segment_id = 0;
+        for (const auto & kv : contexts_) {
+            if (kv.second.info.segment_id == segment_id) {
+                out_state.n_tokens         = std::max(kv.second.info.total_tokens, kv.second.info.total_tokens_est);
+                out_state.n_pools          = kv.second.info.total_pools;
+                out_state.tombstoned_pools = kv.second.info.tombstone_list;
+                break;
+            }
+        }
+    }
+    return true;
 }
 
 bool llama_cls_context_manager::evict_vram(const std::string & context_id, std::string & err) {

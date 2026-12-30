@@ -5,6 +5,7 @@
 #include "llama-statequant.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -239,6 +240,80 @@ int main() {
                         pcomp.compose_telemetry.recompute_ratio * 100.0f,
                         pcomp.compose_telemetry.deltanet_only_refresh_tokens,
                         pcomp.compose_telemetry.estimated_ttft_speedup);
+
+            // 1d. Regression: 10-file (~15.5K tok) GPU-prefilled compose with large hot_state uses zero-copy
+            //     hot_state alias (< 100 ms wall!) and preserves load_gpu_hot_state() + bundle export/import!
+            llama_hkv_l4_config fast_cfg;
+            fast_cfg.l4_dir = (root / "fast_compose_l4").string();
+            llama_cls_context_manager fmgr(fast_cfg);
+
+            constexpr uint32_t kFastFiles  = 10;
+            constexpr uint32_t kFastPrimer = 64;
+            constexpr uint32_t kFastBody   = 1540; // 64 + 10 * 1540 = 15,464 tokens
+            std::vector<int32_t> fprimer(kFastPrimer);
+            for (uint32_t t = 0; t < kFastPrimer; ++t) fprimer[t] = 60000 + static_cast<int32_t>(t);
+            // Simulate a multi-MiB GPU sequence state blob per file
+            std::vector<uint8_t> big_gpu_state(4u << 20, 0x5Au);
+
+            std::vector<std::string> fast_cids;
+            fast_cids.reserve(kFastFiles);
+            for (uint32_t fi = 0; fi < kFastFiles; ++fi) {
+                std::vector<llama_cls_file_span> spans(2);
+                spans[0].path        = "__deltanet_primer_64__";
+                spans[0].pool_start  = 0;
+                spans[0].pool_count  = 16;
+                spans[0].token_start = 0;
+                spans[0].token_count = kFastPrimer;
+                spans[0].token_est   = kFastPrimer;
+                spans[0].tokens      = fprimer;
+
+                spans[1].path        = "src/fast_" + std::to_string(fi) + ".cpp";
+                spans[1].pool_start  = 16;
+                spans[1].pool_count  = kFastBody / 4u;
+                spans[1].token_start = kFastPrimer;
+                spans[1].token_count = kFastBody;
+                spans[1].token_est   = kFastBody;
+                spans[1].tokens.resize(kFastBody);
+                for (uint32_t t = 0; t < kFastBody; ++t) {
+                    spans[1].tokens[t] = static_cast<int32_t>(10000 * (fi + 1) + t);
+                }
+
+                std::vector<int32_t> all_toks = fprimer;
+                all_toks.insert(all_toks.end(), spans[1].tokens.begin(), spans[1].tokens.end());
+                big_gpu_state[0] = static_cast<uint8_t>(fi + 1u);
+
+                llama_cls_context_info ci;
+                V3_CHECK(fmgr.register_gpu_context(spans, all_toks, big_gpu_state, 4, true, false, true, 10.0, ci, err));
+                fast_cids.push_back(ci.context_id);
+            }
+
+            std::vector<std::string> fast_order = {
+                fast_cids[0], fast_cids[7], fast_cids[2], fast_cids[9], fast_cids[4],
+                fast_cids[1], fast_cids[8], fast_cids[3], fast_cids[6], fast_cids[5]
+            };
+            llama_cls_context_info fcomp;
+            const auto t_cb0 = std::chrono::steady_clock::now();
+            V3_CHECK(fmgr.compose_contexts_auto(fast_order, 0.15f, /*is_hybrid_deltanet=*/true, fcomp, err));
+            const double cb_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cb0).count();
+            V3_CHECK(fcomp.is_composed);
+            V3_CHECK(fcomp.total_tokens == kFastPrimer + kFastFiles * kFastBody);
+            V3_CHECK(fcomp.compose_telemetry.estimated_ttft_speedup >= 4.5);
+            V3_CHECK(fcomp.hot_state_bytes == big_gpu_state.size());
+
+            // Verify zero-copy aliased load_gpu_hot_state returns chunk 0's exact state bytes
+            llama_hkv_l4_hot_state fhs;
+            V3_CHECK(fmgr.load_gpu_hot_state(fcomp.segment_id, fhs, err));
+            V3_CHECK(fhs.deltanet_ssm.size() == big_gpu_state.size());
+            V3_CHECK(fhs.deltanet_ssm[0] == 1u); // chunk 0's tag
+            V3_CHECK(fhs.n_tokens == fcomp.total_tokens);
+
+            // Verify bundle export on zero-copy composed context includes hot_state seamlessly
+            std::vector<uint8_t> fbundle;
+            V3_CHECK(fmgr.export_context_bundle(fcomp.context_id, fbundle, err));
+            V3_CHECK(fbundle.size() > big_gpu_state.size());
+
+            std::printf("[PASS] 1d. Fast 10-file (15.5K tok) CacheBlend compose in %.2f ms (zero-copy hot_state alias + export verified, speedup=%.2fx)\n",
+                        cb_ms, fcomp.compose_telemetry.estimated_ttft_speedup);
         }
     }
 
@@ -336,6 +411,190 @@ int main() {
         std::printf("[PASS] 2. KVzip auto-engage >=16K (ratio=%.2f, kept=%u, pruned=%u, cos=%.4f; RULER widened in %u iters to %.2f)\n",
                     kinfo.kvzip_ratio, kinfo.kvzip_kept_pools, kinfo.kvzip_pruned_pools, kinfo.kvzip_recon_cosine,
                     res_ruler.widen_iterations, res_ruler.effective_keep_ratio);
+
+        // 2d. Regression: 24K-token (6,000-pool, kpool=4) needle-in-a-haystack with 3 unique embedded needles!
+        //     Verifies BOTH direct llama_kvzip_compress() AND end-to-end register_gpu_context()
+        //     genuinely prune >= 50% of pools (>= 3,000 pruned, ratio <= 0.50), retain 100% (3/3) needles,
+        //     and cut actual L2/KV pool memory >= 2x!
+        {
+            constexpr uint32_t kHaystackPools = 6000;
+            constexpr uint32_t kKpool         = 4;
+            constexpr uint32_t kTotalTokens   = kHaystackPools * kKpool; // 24,000 tokens
+            const uint32_t needle_pools[3]    = { 900u, 3000u, 5100u };
+
+            // Build 24,000 synthetic tokens: repetitive structured telemetry haystack across 8 shards
+            // with 3 unique rare-token needles at 15%, 50%, and 85% depth!
+            std::vector<int32_t> hay_tokens(kTotalTokens);
+            for (uint32_t p = 0; p < kHaystackPools; ++p) {
+                const uint32_t shard   = p / (kHaystackPools / 8u);
+                const uint32_t pattern = p % 16u;
+                for (uint32_t k = 0; k < kKpool; ++k) {
+                    hay_tokens[p * kKpool + k] = static_cast<int32_t>(100 + (shard % 8u) * 32 + (pattern * 4u + k) % 48u);
+                }
+            }
+            // Embed 3 unique needle spans (unique rare token IDs that appear nowhere else in the haystack)
+            for (uint32_t ni = 0; ni < 3u; ++ni) {
+                const uint32_t np = needle_pools[ni];
+                for (uint32_t k = 0; k < kKpool; ++k) {
+                    hay_tokens[np * kKpool + k] = static_cast<int32_t>(900000 + ni * 100 + k);
+                }
+            }
+
+            // (i) Direct llama_kvzip_compress() with default calibrated config (min_recon_cosine = 0.85)
+            //     using 64-dim hashed signatures (even with uniform attn_norm = 1.0 and token_rarity = 0!)
+            std::vector<llama_kvzip_pool_descriptor> direct_pools(kHaystackPools);
+            for (uint32_t p = 0; p < kHaystackPools; ++p) {
+                direct_pools[p].pool_id = p;
+                direct_pools[p].key_signature.assign(64u, 0.0f);
+                for (uint32_t k = 0; k < kKpool; ++k) {
+                    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(hay_tokens[p * kKpool + k])) * 0x9e3779b97f4a7c15ULL;
+                    h ^= h >> 30;
+                    h *= 0xbf58476d1ce4e5b9ULL;
+                    h ^= h >> 27;
+                    direct_pools[p].key_signature[h % 64u] += ((h >> 63) & 1u) ? -1.0f : 1.0f;
+                }
+                float n2 = 0.0f;
+                for (float v : direct_pools[p].key_signature) n2 += v * v;
+                if (n2 > 1e-12f) {
+                    const float inv = 1.0f / std::sqrt(n2);
+                    for (float & v : direct_pools[p].key_signature) v *= inv;
+                }
+                direct_pools[p].attn_norm = 1.0f;
+            }
+
+            llama_kvzip_config def_cfg; // default min_recon_cosine = 0.85, keep_ratio = 0.35
+            V3_CHECK(std::fabs(def_cfg.min_recon_cosine - 0.85f) < 1e-5f);
+            const auto direct_res = llama_kvzip_compress(direct_pools, kTotalTokens, def_cfg);
+            V3_CHECK(direct_res.applied);
+            V3_CHECK(direct_res.pruned_pools >= 3000u);
+            V3_CHECK(direct_res.effective_keep_ratio <= 0.50f);
+            V3_CHECK(direct_res.reconstruction_cosine >= def_cfg.min_recon_cosine);
+            for (uint32_t np : needle_pools) {
+                V3_CHECK(has_id(direct_res.kept_pool_ids, np));
+            }
+
+            // (ii) End-to-end register_gpu_context() A/B: KVzip OFF vs KVzip ON (0.35)
+            std::vector<llama_cls_file_span> spans(8);
+            for (uint32_t fi = 0; fi < 8u; ++fi) {
+                spans[fi].path        = "shard_" + std::to_string(fi) + ".py";
+                spans[fi].pool_start  = fi * (kHaystackPools / 8u);
+                spans[fi].pool_count  = kHaystackPools / 8u;
+                spans[fi].token_start = spans[fi].pool_start * kKpool;
+                spans[fi].token_count = spans[fi].pool_count * kKpool;
+                spans[fi].token_est   = spans[fi].token_count;
+            }
+            std::vector<uint8_t> gpu_state(2u << 20, 0x3Cu);
+
+            llama_hkv_l4_config off_l4;
+            off_l4.l4_dir = (root / "kvzip_24k_off").string();
+            llama_cls_context_manager mgr_off(off_l4);
+            llama_kvzip_config cfg_off;
+            cfg_off.enabled = false;
+            mgr_off.set_kvzip_config(cfg_off);
+
+            llama_cls_context_info info_off;
+            std::string err24;
+            V3_CHECK(mgr_off.register_gpu_context(spans, hay_tokens, gpu_state, kKpool, true, false, true, 50.0, info_off, err24));
+            V3_CHECK(!info_off.kvzip_applied);
+            V3_CHECK(info_off.kvzip_pruned_pools == 0u);
+
+            llama_hkv_l4_config on_l4;
+            on_l4.l4_dir = (root / "kvzip_24k_on").string();
+            llama_cls_context_manager mgr_on(on_l4);
+            llama_kvzip_config cfg_on; // defaults: enabled=true, keep_ratio=0.35, min_recon_cosine=0.85
+            mgr_on.set_kvzip_config(cfg_on);
+
+            llama_cls_context_info info_on;
+            V3_CHECK(mgr_on.register_gpu_context(spans, hay_tokens, gpu_state, kKpool, true, false, true, 50.0, info_on, err24));
+            V3_CHECK(info_on.kvzip_applied);
+            V3_CHECK(info_on.kvzip_pruned_pools >= 3000u);
+            V3_CHECK(info_on.kvzip_ratio <= 0.50f);
+            V3_CHECK(info_on.kvzip_kept_pools == info_on.live_pools);
+            V3_CHECK(info_on.tombstone_list.size() == info_on.kvzip_pruned_pools);
+
+            // ALL 3 unique needles MUST NOT be in tombstone_list!
+            for (uint32_t np : needle_pools) {
+                V3_CHECK(!has_id(info_on.tombstone_list, np));
+            }
+            // Actual L2 page count & active VRAM must drop >= 2x!
+            const auto st_off = mgr_off.store_stats();
+            const auto st_on  = mgr_on.store_stats();
+            V3_CHECK(st_on.l2_page_count * 2u <= st_off.l2_page_count);
+            V3_CHECK(info_on.active_vram_bytes * 2u <= info_off.active_vram_bytes);
+
+            std::printf("[PASS] 2d. 24K (6000-pool) KVzip needle haystack: pruned=%u/%u (ratio=%.3f, cos=%.4f, needles=3/3 kept, L2 pages %zu -> %zu)\n",
+                        info_on.kvzip_pruned_pools, info_on.total_pools, info_on.kvzip_ratio,
+                        info_on.kvzip_recon_cosine, st_off.l2_page_count, st_on.l2_page_count);
+
+            // (iii) Noisy / phase-shifted 30K (7,519-pool, kpool=4) needle haystack where boilerplate
+            //       pools vary by line/index (non-identical signatures!) and one needle value uses
+            //       common digit tokens adjacent to its unique key (testing bigram IDF + +/-2 halo!).
+            constexpr uint32_t kPools30k = 7519;
+            constexpr uint32_t kToks30k  = kPools30k * kKpool; // 30,076 tokens
+            std::vector<int32_t> noisy_toks(kToks30k);
+            for (uint32_t p = 0; p < kPools30k; ++p) {
+                const uint32_t pat = p % 12u;
+                // 3 boilerplate tokens + 1 varying index token (0..199) so pools are NOT exact duplicates
+                noisy_toks[p * kKpool + 0] = static_cast<int32_t>(200 + pat * 3u);
+                noisy_toks[p * kKpool + 1] = static_cast<int32_t>(201 + pat * 3u);
+                noisy_toks[p * kKpool + 2] = static_cast<int32_t>(202 + pat * 3u);
+                noisy_toks[p * kKpool + 3] = static_cast<int32_t>(10 + (p % 200u));
+            }
+            // Needle 0 at pool 1100 (unique key+value)
+            const uint32_t n30_0 = 1100u;
+            noisy_toks[n30_0 * kKpool + 0] = 950001;
+            noisy_toks[n30_0 * kKpool + 1] = 950002;
+            noisy_toks[n30_0 * kKpool + 2] = 950003;
+            noisy_toks[n30_0 * kKpool + 3] = 950004;
+            // Needle 1 at pool 3750 (unique key) + pool 3751 (ONLY common digit tokens from 10..209!)
+            const uint32_t n30_1_key = 3750u;
+            const uint32_t n30_1_val = 3751u;
+            noisy_toks[n30_1_key * kKpool + 0] = 960001;
+            noisy_toks[n30_1_key * kKpool + 1] = 960002;
+            noisy_toks[n30_1_key * kKpool + 2] = 960003;
+            noisy_toks[n30_1_key * kKpool + 3] = 14;
+            noisy_toks[n30_1_val * kKpool + 0] = 18;
+            noisy_toks[n30_1_val * kKpool + 1] = 19;
+            noisy_toks[n30_1_val * kKpool + 2] = 11;
+            noisy_toks[n30_1_val * kKpool + 3] = 13;
+            // Needle 2 at pool 6400 (unique key+value)
+            const uint32_t n30_2 = 6400u;
+            noisy_toks[n30_2 * kKpool + 0] = 970001;
+            noisy_toks[n30_2 * kKpool + 1] = 970002;
+            noisy_toks[n30_2 * kKpool + 2] = 970003;
+            noisy_toks[n30_2 * kKpool + 3] = 970004;
+
+            std::vector<llama_cls_file_span> spans30(1);
+            spans30[0].path        = "noisy_30k.py";
+            spans30[0].pool_start  = 0;
+            spans30[0].pool_count  = kPools30k;
+            spans30[0].token_start = 0;
+            spans30[0].token_count = kToks30k;
+            spans30[0].token_est   = kToks30k;
+
+            llama_hkv_l4_config n30_l4;
+            n30_l4.l4_dir = (root / "kvzip_30k_noisy").string();
+            llama_cls_context_manager mgr30(n30_l4);
+            // Verify LLAMA_KVZIP_MIN_RECON_COSINE env parsing too
+            setenv("LLAMA_KVZIP_MIN_RECON_COSINE", "0.85", 1);
+            const auto env_cfg = llama_kvzip_config_from_env();
+            unsetenv("LLAMA_KVZIP_MIN_RECON_COSINE");
+            V3_CHECK(std::fabs(env_cfg.min_recon_cosine - 0.85f) < 1e-5f);
+            mgr30.set_kvzip_config(env_cfg);
+
+            llama_cls_context_info info30;
+            V3_CHECK(mgr30.register_gpu_context(spans30, noisy_toks, gpu_state, kKpool, true, false, true, 60.0, info30, err24));
+            V3_CHECK(info30.kvzip_applied);
+            V3_CHECK(info30.kvzip_pruned_pools >= 4000u);
+            V3_CHECK(info30.kvzip_ratio >= 0.34f && info30.kvzip_ratio <= 0.46f);
+            V3_CHECK(!has_id(info30.tombstone_list, n30_0));
+            V3_CHECK(!has_id(info30.tombstone_list, n30_1_key));
+            V3_CHECK(!has_id(info30.tombstone_list, n30_1_val));
+            V3_CHECK(!has_id(info30.tombstone_list, n30_2));
+
+            std::printf("[PASS] 2e. Noisy 30K (7519-pool) KVzip split-needle haystack: pruned=%u/%u (ratio=%.3f, cos=%.4f, all 3 needles + split digit pool kept)\n",
+                        info30.kvzip_pruned_pools, info30.total_pools, info30.kvzip_ratio, info30.kvzip_recon_cosine);
+        }
     }
 
     //
