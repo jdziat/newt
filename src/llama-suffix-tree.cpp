@@ -10,9 +10,18 @@ namespace {
 
 constexpr int32_t kNumOrders = 4;
 constexpr std::array<int32_t, kNumOrders> kOrders = { 16, 8, 4, 2 };
-constexpr int32_t kNumSources = 4; // HISTORY=0, PROMPT=1, REPO_CLS=2, PREDICTION=3
-constexpr int32_t kLenBuckets = 6;
-constexpr int32_t kMaxAlive   = 16;
+constexpr int32_t kNumSources        = 4; // HISTORY=0, PROMPT=1, REPO_CLS=2, PREDICTION=3
+constexpr int32_t kLenBuckets        = 6;
+constexpr int32_t kMaxAlive          = 16;
+constexpr int32_t kFastApplyMaxDraft = 127; // 127 + 1 anchor = 128 exact power-of-2 verify batch
+
+inline int32_t fastapply_bucket_floor(int32_t k) {
+    if (k >= 127) { return 127; }
+    if (k >= 63)  { return 63;  }
+    if (k >= 31)  { return 31;  }
+    if (k >= 15)  { return 15;  }
+    return k;
+}
 
 inline int source_to_idx(enum llama_suffix_source src) {
     switch (src) {
@@ -230,7 +239,7 @@ struct llama_suffix_tree {
     uint64_t pred_cursor            = 0u;
     bool     pred_cursor_valid      = false;
     bool     pred_locked            = false;
-    int32_t  pred_draft_window      = 16;
+    int32_t  pred_draft_window      = 15;
     int32_t  pred_full_streak       = 0;
     int32_t  pred_divergence_streak = 0;
 
@@ -238,7 +247,7 @@ struct llama_suffix_tree {
         pred_cursor            = sources[3].base_pos;
         pred_cursor_valid      = (sources[3].live_size() > 0u);
         pred_locked            = false;
-        pred_draft_window      = 16;
+        pred_draft_window      = 15;
         pred_full_streak       = 0;
         pred_divergence_streak = 0;
     }
@@ -312,7 +321,7 @@ struct llama_suffix_tree {
                 src.total_pushed > base + 1u &&
                 src.at_global(base) == ctx_toks[n_ctx - 1u]) {
                 alive[n_alive++] = { base + 1u, 1 };
-                k_cap = std::min<int32_t>(k_cap, 16); // probe to confirm start-of-file lock
+                k_cap = std::min<int32_t>(k_cap, 15); // probe to confirm start-of-file lock (n_verify = 16)
             } else {
                 const uint64_t probes[3] = {
                     pred_cursor,
@@ -499,21 +508,23 @@ struct llama_suffix_tree {
         }
 
         // For PREDICTION with an active cursor or a strictly longer best match, lock continuation
-        // onto the best cursor-aligned occurrence and size the draft window adaptively:
-        //   - strong verified suffix (match_len >= 16) immediately jumps to >= 64 tokens
-        //   - medium re-lock (match_len >= 4) immediately resumes at >= 32 tokens
-        //   - fresh unambiguous lock (match_len >= 2, no divergence streak) resumes at >= 32 tokens
-        //   - steady locked spans ramp fast 16/32 -> 48/96 -> 128 on full accepts
+        // onto the best cursor-aligned occurrence and size the draft window adaptively on the
+        // 4-bucket CUDA-graph ladder {15, 31, 63, 127} (n_verify in {16, 32, 64, 128}):
+        //   - start-of-file 1-token lock (best_ml == 1) starts at 15 (n_verify = 16)
+        //   - clean verified lock (best_ml >= 2, no divergence streak) jumps to >= 63
+        //   - steady locked spans ramp in 3 steps: 15 -> 63 -> 127 on full accepts
         if (src_idx == 3) {
+            k_cap = std::min<int32_t>(k_cap, kFastApplyMaxDraft);
             int32_t eff_win = std::max<int32_t>(2, pred_draft_window);
             if (best_ml == 1) {
-                eff_win = std::min<int32_t>(eff_win, 16);
-            } else if (best_ml >= 16 && pred_divergence_streak == 0 && eff_win < 64) {
-                eff_win = 64;
-            } else if (best_ml >= 2 && pred_divergence_streak == 0 && eff_win < 32) {
-                eff_win = 32;
+                eff_win = std::min<int32_t>(eff_win, 15);
+            } else if (best_ml >= 2 && pred_divergence_streak == 0 && eff_win < 63) {
+                eff_win = 63;
             }
             k_cap = std::min<int32_t>(k_cap, eff_win);
+            if (k_cap >= 15) {
+                k_cap = fastapply_bucket_floor(k_cap);
+            }
         }
 
         candidate_occ cur_set[kMaxAlive];
@@ -597,6 +608,13 @@ struct llama_suffix_tree {
 
         if (n_draft <= 0) {
             return false;
+        }
+
+        // Quantize FastApply PREDICTION draft lengths >= 15 to {15, 31, 63, 127} so verify
+        // batches hit only 4 hot CUDA graph shapes {16, 32, 64, 128}, while preserving exact
+        // end-of-prediction remainders (< 15) and post-divergence probes without dropping tokens.
+        if (src_idx == 3 && n_draft >= 15) {
+            n_draft = fastapply_bucket_floor(n_draft);
         }
 
         const float len_factor = 1.0f - std::exp(-0.40f * static_cast<float>(best_ml));
@@ -830,20 +848,19 @@ void llama_suffix_tree_observe(
             tree->pred_divergence_streak = 0;
             tree->pred_locked            = true;
             ++tree->pred_full_streak;
-            // Fast FastApply ramp on full accepts: 16 -> 48 -> 96 -> 128 (capped by caller max_draft).
-            // Use the actual drafted span as a floor so 32-tok re-locks jump straight to 96 -> 128.
+            // Faster 3-step FastApply ramp on full accepts: 15 -> 63 -> 127 (n_verify: 16 -> 64 -> 128),
+            // aligned to the 4-bucket CUDA-graph ladder {15, 31, 63, 127}. A full 31-token re-lock
+            // (33+ consecutive verified tokens) jumps directly to 127.
             const int32_t cur_w = std::max<int32_t>(tree->pred_draft_window, last_match->n_draft);
-            int32_t next_w = 16;
-            if (cur_w < 16) {
-                next_w = 16;
-            } else if (cur_w < 32) {
-                next_w = 48;
-            } else if (cur_w < 64) {
-                next_w = 96;
+            int32_t next_w = 15;
+            if (cur_w < 15) {
+                next_w = 15;
+            } else if (cur_w < 31) {
+                next_w = 63;
             } else {
-                next_w = LLAMA_SUFFIX_MAX_DRAFT_TOKENS;
+                next_w = kFastApplyMaxDraft;
             }
-            tree->pred_draft_window = std::min<int32_t>(LLAMA_SUFFIX_MAX_DRAFT_TOKENS, next_w);
+            tree->pred_draft_window = std::min<int32_t>(kFastApplyMaxDraft, next_w);
         } else {
             // Immediate shrink on divergence / edit hunk to keep acceptance high and avoid over-drafting
             tree->pred_full_streak = 0;

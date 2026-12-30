@@ -341,7 +341,8 @@ struct common_params_sampling {
     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
 
-    bool backend_sampling = false;
+    bool backend_sampling          = false;
+    bool backend_sampling_disabled = false; // explicit opt-out from automatic backend sampling
 
     // print the parameters into a string
     std::string print() const;
@@ -584,7 +585,8 @@ struct common_params_speculative {
                     n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(draft.tree_nodes - 1, 0, GGML_TREE_MAX_NODES - 1));
                 }
             } else if (t == COMMON_SPECULATIVE_TYPE_SUFFIX) {
-                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(suffix.n_max, 0, 64));
+                const int32_t suf_max = n_max_set ? std::max(suffix.n_max, draft.n_max) : suffix.n_max;
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(suf_max, 0, 127));
             } else if (t == COMMON_SPECULATIVE_TYPE_TIDAR) {
                 const int32_t q_max = std::clamp(draft.tree_nodes > 1 ? draft.tree_nodes : 64, 8, GGML_TREE_MAX_NODES);
                 n_rs = std::max<uint32_t>(n_rs, (uint32_t) (q_max - 1));
@@ -693,6 +695,7 @@ struct common_params {
     int32_t n_sequences           =     1; // number of sequences to decode
     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
     int32_t n_outputs_max_per_seq =     1; // max outputs per sequence
+    uint32_t n_rs_seq_min         =     0; // minimum rs_replay ring depth for recurrent/hybrid DeltaNet models (0 = spec-only)
     int32_t grp_attn_n            =     1; // group-attention factor
     int32_t grp_attn_w            =   512; // group-attention width
     int32_t n_print               =    -1; // print token count every n tokens (-1 = disabled)
@@ -1442,6 +1445,12 @@ enum common_context_seq_rm_type {
 // check if the llama_context can remove sequences
 // note: clears the memory of the context
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
+
+// check if the loaded model uses DeltaNet/KDA rs_replay recurrent rollback (1 state/slot + small input ring)
+bool common_model_supports_rs_replay(const struct llama_model * model);
+
+// check if automatic backend sampling has been explicitly disabled via params or environment
+bool common_auto_backend_sampling_disabled(const common_params & params);
 
 struct common_memory {
     llama_context * ctx_tgt = nullptr;

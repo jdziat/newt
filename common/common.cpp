@@ -2335,6 +2335,22 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 params.sampling.logit_bias_eog.begin(), params.sampling.logit_bias_eog.end());
     }
 
+    // Auto-enable rs_replay rollback ring depth for recurrent/hybrid DeltaNet/KDA models
+    // (1 SSM state/slot + small input ring) so standalone FastApply prediction.content avoids
+    // 63 MB/step checkpoint copies and duplicate replay passes.
+    if (params.n_rs_seq_min > cparams.n_rs_seq &&
+            !cparams.embeddings &&
+            !params.tp_enabled() &&
+            common_model_supports_rs_replay(model)) {
+        const uint32_t ub_eff    = cparams.n_ubatch > 0 ? cparams.n_ubatch : cparams.n_batch;
+        const uint32_t target_rs = ub_eff > 1 ? std::min<uint32_t>(params.n_rs_seq_min, ub_eff - 1) : 0u;
+        if (target_rs > cparams.n_rs_seq) {
+            cparams.n_rs_seq = target_rs;
+            LOG_INF("%s: auto-enabling rs_replay n_rs_seq = %u for recurrent/hybrid FastApply (n_parallel = %d)\n",
+                    __func__, cparams.n_rs_seq, params.n_parallel);
+        }
+    }
+
     // init the backend samplers as part of the context creation
     pimpl->samplers.resize(cparams.n_seq_max);
     pimpl->samplers_seq_config.resize(cparams.n_seq_max);
@@ -2560,6 +2576,58 @@ char * common_get_model_or_exit(int argc, char * argv[]) {
     }
 
     return path;
+}
+
+bool common_model_supports_rs_replay(const struct llama_model * model) {
+    if (model == nullptr || (!llama_model_is_hybrid(model) && !llama_model_is_recurrent(model))) {
+        return false;
+    }
+
+    char arch[64] = { 0 };
+    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) <= 0) {
+        return false;
+    }
+
+    // Matches the rs_replay DeltaNet/KDA architecture set in llama_context::llama_context.
+    return std::strcmp(arch, "qwen35")      == 0 ||
+           std::strcmp(arch, "qwen35moe")   == 0 ||
+           std::strcmp(arch, "qwen4exp")    == 0 ||
+           std::strcmp(arch, "clover_moe")  == 0 ||
+           std::strcmp(arch, "nemochonk")   == 0 ||
+           std::strcmp(arch, "kimi-k3")     == 0 ||
+           std::strcmp(arch, "kimi-k31")    == 0 ||
+           std::strcmp(arch, "glm5-next")   == 0 ||
+           std::strcmp(arch, "bailingmoe3") == 0 ||
+           std::strcmp(arch, "raon1")       == 0;
+}
+
+bool common_auto_backend_sampling_disabled(const common_params & params) {
+    if (params.sampling.backend_sampling_disabled) {
+        return true;
+    }
+
+    if (const char * v = std::getenv("LLAMA_NO_AUTO_BACKEND_SAMPLING")) {
+        if (v[0] != '\0' &&
+                std::strcmp(v, "0") != 0 &&
+                std::strcmp(v, "false") != 0 &&
+                std::strcmp(v, "FALSE") != 0 &&
+                std::strcmp(v, "off") != 0 &&
+                std::strcmp(v, "OFF") != 0) {
+            return true;
+        }
+    }
+
+    if (const char * v = std::getenv("LLAMA_ARG_BACKEND_SAMPLING")) {
+        if (std::strcmp(v, "0") == 0 ||
+                std::strcmp(v, "false") == 0 ||
+                std::strcmp(v, "FALSE") == 0 ||
+                std::strcmp(v, "off") == 0 ||
+                std::strcmp(v, "OFF") == 0) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
