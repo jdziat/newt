@@ -279,17 +279,24 @@ static int test_probe_and_aie2p_compiler(void) {
               "tiled LLM matvec PDI & insts valid and non-empty");
     }
 
-    // Reject invalid shapes cleanly.
-    size_t bad_pdi = 1u, bad_insts = 1u;
-    CHECK(ggml_backend_npu_kiln_compile_matvec_pdi(17u, 64u, 4u, &bad_pdi, &bad_insts) == -EINVAL,
-          "invalid non-multiple-of-32 rows rejected");
-    CHECK(bad_pdi == 0u && bad_insts == 0u, "failed compilation resets output sizes to 0");
-    CHECK(ggml_backend_npu_kiln_compile_matvec_pdi(256u, 17u, 8u, &bad_pdi, &bad_insts) == -EINVAL,
-          "invalid non-multiple-of-32 cols rejected");
-    CHECK(ggml_backend_npu_kiln_compile_matvec_pdi(256u, 256u, 3u, &bad_pdi, &bad_insts) == -EINVAL,
-          "invalid column count (3) rejected");
-    CHECK(ggml_backend_npu_kiln_compile_matvec_pdi(0u, 256u, 8u, &bad_pdi, &bad_insts) == -EINVAL,
-          "zero rows rejected");
+    // Reject invalid shapes cleanly and verify output sizes reset to 0 on every error path.
+    struct {
+        uint32_t rows;
+        uint32_t cols;
+        uint32_t npu_cols;
+        const char * label;
+    } invalid_cases[] = {
+        {  17u,  64u, 4u, "invalid non-multiple-of-32 rows rejected" },
+        { 256u,  17u, 8u, "invalid non-multiple-of-32 cols rejected" },
+        { 256u, 256u, 3u, "invalid column count (3) rejected" },
+        {   0u, 256u, 8u, "zero rows rejected" },
+    };
+    for (const auto & ic : invalid_cases) {
+        size_t bad_pdi = 1u, bad_insts = 1u;
+        CHECK(ggml_backend_npu_kiln_compile_matvec_pdi(ic.rows, ic.cols, ic.npu_cols, &bad_pdi, &bad_insts) == -EINVAL,
+              ic.label);
+        CHECK(bad_pdi == 0u && bad_insts == 0u, "failed compilation resets output sizes to 0");
+    }
     std::printf("[PASS] kiln_npu probe (online=%d) + AIE2P compiler (4-col PDI=%zu B / insts=%zu B, 8-col 256x256 PDI=%zu B / insts=%zu B, 8-col 512x128 PDI=%zu B / insts=%zu B)\n",
                 online ? 1 : 0, pdi_sz, insts_sz, pdi_256, insts_256, pdi_sz8, insts_sz8);
 #else

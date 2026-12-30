@@ -1601,7 +1601,7 @@ int ggml_backend_npu_kiln_compile_matvec_pdi(
     const uint32_t k_tile  = std::min<uint32_t>(cols, KILN_AIE2P_MATVEC_MAX_K_TILE);
     const uint32_t n_align = eff_cols * 32u;
     uint32_t       n_tile  = std::min<uint32_t>(rows, KILN_AIE2P_MATVEC_MAX_N_TILE);
-    n_tile = (n_tile / n_align) * n_align;
+    n_tile = std::max<uint32_t>((n_tile / n_align) * n_align, n_align);
 
     struct kiln_ir_aie2p_output out = {};
     int rc = compile_aie2p_matvec_ir(n_tile, k_tile, eff_cols, &out);
