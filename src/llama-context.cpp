@@ -27,13 +27,91 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+struct pending_2d_sampling_block {
+    int64_t              row_offset     = 0;
+    int64_t              n_rows         = 0;
+    int64_t              k_max          = 0;
+    bool                 has_logits     = false;
+    bool                 has_candidates = false;
+    std::vector<uint8_t> is_greedy_row; // empty unless mixed 2D greedy + 2D top-k
+};
+
+static std::mutex g_pending_2d_mutex;
+static std::unordered_map<const llama_context *, std::vector<pending_2d_sampling_block>> g_pending_2d_blocks;
+static std::atomic<uint32_t> g_pending_2d_count{0};
+
+static void pending_2d_clear(const llama_context * ctx) {
+    if (g_pending_2d_count.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_pending_2d_mutex);
+    auto it = g_pending_2d_blocks.find(ctx);
+    if (it != g_pending_2d_blocks.end()) {
+        g_pending_2d_count.fetch_sub((uint32_t) it->second.size(), std::memory_order_relaxed);
+        g_pending_2d_blocks.erase(it);
+    }
+}
+
+static void pending_2d_push(const llama_context * ctx, pending_2d_sampling_block && blk) {
+    std::lock_guard<std::mutex> lock(g_pending_2d_mutex);
+    g_pending_2d_blocks[ctx].push_back(std::move(blk));
+    g_pending_2d_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void pending_2d_flush(
+        const llama_context * ctx,
+        llama_token         * sampled_data,
+        float               * logits_data,
+        llama_token         * candidates_data,
+        int64_t               n_vocab) {
+    if (g_pending_2d_count.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+
+    std::vector<pending_2d_sampling_block> blocks;
+    {
+        std::lock_guard<std::mutex> lock(g_pending_2d_mutex);
+        auto it = g_pending_2d_blocks.find(ctx);
+        if (it == g_pending_2d_blocks.end()) {
+            return;
+        }
+        blocks = std::move(it->second);
+        g_pending_2d_count.fetch_sub((uint32_t) blocks.size(), std::memory_order_relaxed);
+        g_pending_2d_blocks.erase(it);
+    }
+
+    for (const auto & blk : blocks) {
+        if (blk.has_logits && blk.n_rows > 1 && logits_data != nullptr) {
+            float * base = logits_data + blk.row_offset * n_vocab;
+            for (int64_t r = blk.n_rows - 1; r >= 1; --r) {
+                std::memmove(base + r * n_vocab, base + r * blk.k_max, (size_t) blk.k_max * sizeof(float));
+            }
+        }
+        if (blk.has_candidates && blk.n_rows > 1 && candidates_data != nullptr) {
+            llama_token * base = candidates_data + blk.row_offset * n_vocab;
+            for (int64_t r = blk.n_rows - 1; r >= 1; --r) {
+                std::memmove(base + r * n_vocab, base + r * blk.k_max, (size_t) blk.k_max * sizeof(llama_token));
+            }
+        }
+        if (!blk.is_greedy_row.empty() && sampled_data != nullptr) {
+            for (int64_t r = 0; r < blk.n_rows; ++r) {
+                if (!blk.is_greedy_row[(size_t) r]) {
+                    sampled_data[blk.row_offset + r] = LLAMA_TOKEN_NULL;
+                }
+            }
+        }
+    }
+}
 
 //
 // llama_context
@@ -827,6 +905,7 @@ llama_context::~llama_context() {
     }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    pending_2d_clear(this);
 
     // free child schedulers before parent sched and backends are torn down
     small_batch_cache_reset(/*free_scheds =*/ true);
@@ -1399,6 +1478,13 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
     sched_active_dirty = false;
+
+    pending_2d_flush(
+        this,
+        sampling.sampled.data,
+        sampling.logits.data,
+        sampling.candidates.data,
+        model.vocab.n_tokens());
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2656,8 +2742,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool tp_prof = tp_st && tp_st->prof_every > 0;
     const int64_t t_tp0 = tp_prof ? ggml_time_us() : 0;
 
+    // Stateful backend samplers (dist/penalties/logit_bias on the serial path) store a single set of
+    // per-graph input tensor pointers (e.g. inp_uniforms), so caching multiple concurrent graphs in
+    // small_batch_cache would overwrite their tensor pointers across slots. Batched 2D greedy and
+    // 2D top-k prefilter graphs are stateless on the backend and remain fully cacheable.
+    bool samplers_cache_safe = true;
+    for (const auto & [seq_id, smpl] : sampling.samplers) {
+        if (!llama_sampler_chain_is_pure_greedy_2d(smpl) &&
+            !(llama_sampler_chain_topk_2d_k(smpl) > 0 && (sampling.samplers.size() > 1 || n_outputs > 1 || llama_sampler_chain_is_topk_only_2d(smpl)))) {
+            samplers_cache_safe = false;
+            break;
+        }
+    }
+
     const bool use_small_batch_cache =
         !graph_reuse_disable &&
+        samplers_cache_safe &&
         !cparams.pipeline_parallel &&
         !cparams.training &&
         gtype != LLM_GRAPH_TYPE_ENCODER &&
@@ -3930,10 +4030,101 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             // async copy the sampling data from the backend to the host
             ggml_backend_sched_t s_act = get_sched_active();
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, s_act);
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, s_act, &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, s_act, &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, s_act, &sampling.candidates_count);
+
+            if (res->t_sampled_2d != nullptr) {
+                if (sampling.sampled.has_data()) {
+                    const size_t n_rows_2d = (size_t) ggml_nelements(res->t_sampled_2d);
+                    GGML_ASSERT(ggml_is_contiguous(res->t_sampled_2d));
+                    GGML_ASSERT((size_t) n_outputs_prev + n_rows_2d <= sampling.sampled.size);
+                    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(s_act, res->t_sampled_2d);
+                    ggml_backend_tensor_get_async(
+                        backend,
+                        res->t_sampled_2d,
+                        sampling.sampled.data + n_outputs_prev,
+                        0,
+                        n_rows_2d * sizeof(llama_token));
+                }
+            } else {
+                copy_tensor_async_rows(res->t_sampled, sampling.sampled, 1, n_outputs_prev, s_act);
+            }
+
+            if (res->t_candidates_2d != nullptr && res->t_sampled_logits_2d != nullptr) {
+                const int64_t k_max_2d  = res->t_candidates_2d->ne[0];
+                const int64_t n_rows_2d = res->t_candidates_2d->ne[1];
+                const size_t  n_elem_2d = (size_t) (k_max_2d * n_rows_2d);
+                GGML_ASSERT(ggml_is_contiguous(res->t_candidates_2d));
+                GGML_ASSERT(ggml_is_contiguous(res->t_sampled_logits_2d));
+                GGML_ASSERT((size_t) ggml_nelements(res->t_sampled_logits_2d) == n_elem_2d);
+                GGML_ASSERT(k_max_2d <= (int64_t) stride);
+
+                const bool copy_logits     = sampling.logits.has_data() && n_elem_2d > 0;
+                const bool copy_candidates = sampling.candidates.has_data() && n_elem_2d > 0;
+
+                if (copy_logits) {
+                    GGML_ASSERT((size_t) n_outputs_prev * stride + n_elem_2d <= sampling.logits.size);
+                    ggml_backend_t be_logits = ggml_backend_sched_get_tensor_backend(s_act, res->t_sampled_logits_2d);
+                    ggml_backend_tensor_get_async(
+                        be_logits,
+                        res->t_sampled_logits_2d,
+                        sampling.logits.data + (size_t) n_outputs_prev * stride,
+                        0,
+                        n_elem_2d * sizeof(float));
+                }
+
+                if (copy_candidates) {
+                    GGML_ASSERT((size_t) n_outputs_prev * stride + n_elem_2d <= sampling.candidates.size);
+                    ggml_backend_t be_cands = ggml_backend_sched_get_tensor_backend(s_act, res->t_candidates_2d);
+                    ggml_backend_tensor_get_async(
+                        be_cands,
+                        res->t_candidates_2d,
+                        sampling.candidates.data + (size_t) n_outputs_prev * stride,
+                        0,
+                        n_elem_2d * sizeof(llama_token));
+                }
+
+                std::vector<uint8_t> is_greedy_row;
+                if (res->t_sampled_2d != nullptr) {
+                    is_greedy_row.resize((size_t) n_rows_2d, 0);
+                    int64_t r = 0;
+                    for (uint32_t ti = 0; ti < ubatch.n_tokens && r < n_rows_2d; ++ti) {
+                        if (!ubatch.output[ti]) {
+                            continue;
+                        }
+                        const auto it = sampling.samplers.find(ubatch.seq_id[ti][0]);
+                        is_greedy_row[(size_t) r] = (it != sampling.samplers.end() && llama_sampler_chain_is_pure_greedy_2d(it->second)) ? 1 : 0;
+                        ++r;
+                    }
+                }
+
+                for (int64_t r = 0; r < n_rows_2d; ++r) {
+                    const uint32_t row   = (uint32_t) (n_outputs_prev + r);
+                    const uint32_t count = (!is_greedy_row.empty() && is_greedy_row[(size_t) r]) ? 0u : (uint32_t) k_max_2d;
+                    if (copy_logits) {
+                        GGML_ASSERT(row < sampling.logits_count.size());
+                        sampling.logits_count[row] = count;
+                    }
+                    if (copy_candidates) {
+                        GGML_ASSERT(row < sampling.candidates_count.size());
+                        sampling.candidates_count[row] = count;
+                    }
+                }
+
+                if ((n_rows_2d > 1 && (copy_logits || copy_candidates)) || !is_greedy_row.empty()) {
+                    pending_2d_push(this, pending_2d_sampling_block {
+                        /*.row_offset     =*/ n_outputs_prev,
+                        /*.n_rows         =*/ n_rows_2d,
+                        /*.k_max          =*/ k_max_2d,
+                        /*.has_logits     =*/ copy_logits,
+                        /*.has_candidates =*/ copy_candidates,
+                        /*.is_greedy_row  =*/ std::move(is_greedy_row),
+                    });
+                }
+            } else {
+                copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, s_act, &sampling.logits_count);
+                copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, s_act, &sampling.candidates_count);
+            }
+
+            copy_tensor_async_rows(res->t_sampled_probs, sampling.probs, stride, n_outputs_prev, s_act, &sampling.probs_count);
         }
 
         const int64_t t_post_d = prof_decode ? ggml_time_us() : 0;
@@ -4124,6 +4315,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     // Allocate backend sampling output buffers if there are backend samplers configured.
     const bool has_sampling = !sampling.samplers.empty();
+    pending_2d_clear(this);
+
     if (has_sampling) {
         backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
@@ -4347,15 +4540,18 @@ void llama_context::output_reorder() {
             assert(sampling.probs_count.size() > 0);
             assert(sampling.candidates_count.size() > 0);
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
+            const uint64_t n_swap_logits = std::min<uint64_t>(n_vocab, std::max(sampling.logits_count[i0], sampling.logits_count[i1]));
+            for (uint64_t k = 0; k < n_swap_logits; ++k) {
                 std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
             }
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
+            const uint64_t n_swap_probs = std::min<uint64_t>(n_vocab, std::max(sampling.probs_count[i0], sampling.probs_count[i1]));
+            for (uint64_t k = 0; k < n_swap_probs; ++k) {
                 std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
             }
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
+            const uint64_t n_swap_cands = std::min<uint64_t>(n_vocab, std::max(sampling.candidates_count[i0], sampling.candidates_count[i1]));
+            for (uint64_t k = 0; k < n_swap_cands; ++k) {
                 std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
             }
 

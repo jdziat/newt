@@ -624,6 +624,10 @@ struct llama_sampler_backend {
         this->support = support;
     }
 
+    bool is_supported() const {
+        return is_init && support;
+    }
+
     // copy the state that is not tied to the current sampling graph
     // samplers that hold only immutable configuration can use this as is
     void copy_state(const llama_sampler_backend & src) {
@@ -4901,4 +4905,170 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
 
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
+}
+
+//
+// Batched 2D GPU sampling chain inspection helpers (declared in src/llama-graph.h)
+//
+
+bool    llama_sampler_chain_is_pure_greedy_2d(const llama_sampler * smpl);
+int32_t llama_sampler_chain_topk_2d_k(const llama_sampler * smpl);
+bool    llama_sampler_chain_is_topk_only_2d(const llama_sampler * smpl);
+void    llama_sampler_chain_set_topk_2d_prefilter(llama_sampler * smpl, bool prefilter_only);
+
+static bool llama_sampler_is_noop_stage(const llama_sampler * s) {
+    if (!s || !s->iface) {
+        return true;
+    }
+    if (s->iface == &llama_sampler_empty_i) {
+        return true;
+    }
+    if (s->iface == &llama_sampler_penalties_i) {
+        return ((const llama_sampler_penalties *) s->ctx)->is_disabled();
+    }
+    return false;
+}
+
+static bool llama_sampler_is_post_topk_stage(const llama_sampler * s) {
+    if (llama_sampler_is_noop_stage(s)) {
+        return true;
+    }
+    const auto * iface = s->iface;
+    return iface == &llama_sampler_top_k_i ||
+           iface == &llama_sampler_top_p_i ||
+           iface == &llama_sampler_min_p_i ||
+           iface == &llama_sampler_typical_i ||
+           iface == &llama_sampler_temp_i ||
+           iface == &llama_sampler_temp_ext_i ||
+           iface == &llama_sampler_xtc_i ||
+           iface == &llama_sampler_mirostat_i ||
+           iface == &llama_sampler_mirostat_v2_i ||
+           iface == &llama_sampler_adaptive_p_i ||
+           iface == &llama_sampler_dist_i ||
+           iface == &llama_sampler_greedy_i;
+}
+
+static bool llama_sampler_stage_backend_supported(const llama_sampler * s) {
+    if (!s || !s->iface) {
+        return false;
+    }
+    if (s->iface == &llama_sampler_empty_i) {
+        return true;
+    }
+    const auto * iface = s->iface;
+    if (iface == &llama_sampler_greedy_i ||
+        iface == &llama_sampler_dist_i ||
+        iface == &llama_sampler_top_k_i ||
+        iface == &llama_sampler_top_p_i ||
+        iface == &llama_sampler_min_p_i ||
+        iface == &llama_sampler_temp_i ||
+        iface == &llama_sampler_temp_ext_i ||
+        iface == &llama_sampler_penalties_i) {
+        return ((const llama_sampler_backend *) s->ctx)->is_supported();
+    }
+    return false;
+}
+
+bool llama_sampler_chain_is_pure_greedy_2d(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    const llama_sampler * active = nullptr;
+    for (const auto & entry : chain->samplers) {
+        if (llama_sampler_is_noop_stage(entry.ptr)) {
+            continue;
+        }
+        if (active != nullptr) {
+            return false;
+        }
+        active = entry.ptr;
+    }
+    if (!active || active->iface != &llama_sampler_greedy_i) {
+        return false;
+    }
+    if (chain->is_init && !((const llama_sampler_backend *) active->ctx)->is_supported()) {
+        return false;
+    }
+    return true;
+}
+
+int32_t llama_sampler_chain_topk_2d_k(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i) {
+        return 0;
+    }
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    constexpr int32_t kMaxBatchedTopK = 256;
+
+    bool    found_topk = false;
+    int32_t k_val      = 0;
+
+    for (const auto & entry : chain->samplers) {
+        const llama_sampler * s = entry.ptr;
+        if (!found_topk) {
+            if (llama_sampler_is_noop_stage(s)) {
+                continue;
+            }
+            if (!s || s->iface != &llama_sampler_top_k_i) {
+                return 0;
+            }
+            const auto * tk = (const llama_sampler_top_k *) s->ctx;
+            if (tk->k < 1 || tk->k > kMaxBatchedTopK) {
+                return 0;
+            }
+            if (chain->is_init && !tk->is_supported()) {
+                return 0;
+            }
+            found_topk = true;
+            k_val      = tk->k;
+        } else {
+            if (!llama_sampler_is_post_topk_stage(s)) {
+                return 0;
+            }
+        }
+    }
+
+    return found_topk ? k_val : 0;
+}
+
+bool llama_sampler_chain_is_topk_only_2d(const llama_sampler * smpl) {
+    if (llama_sampler_chain_topk_2d_k(smpl) <= 0) {
+        return false;
+    }
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    bool found_topk = false;
+    for (const auto & entry : chain->samplers) {
+        const llama_sampler * s = entry.ptr;
+        if (llama_sampler_is_noop_stage(s)) {
+            continue;
+        }
+        if (!found_topk && s && s->iface == &llama_sampler_top_k_i) {
+            found_topk = true;
+            continue;
+        }
+        return false;
+    }
+    return found_topk;
+}
+
+void llama_sampler_chain_set_topk_2d_prefilter(llama_sampler * smpl, bool prefilter_only) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i) {
+        return;
+    }
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    if (!chain->is_init) {
+        return;
+    }
+    if (prefilter_only) {
+        for (auto & entry : chain->samplers) {
+            entry.is_backend = false;
+        }
+    } else if (llama_sampler_chain_topk_2d_k(smpl) > 0) {
+        bool backend_prefix = true;
+        for (auto & entry : chain->samplers) {
+            const bool cur = backend_prefix && llama_sampler_stage_backend_supported(entry.ptr);
+            entry.is_backend = cur;
+            backend_prefix   = cur;
+        }
+    }
 }

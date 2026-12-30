@@ -1937,6 +1937,18 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 }
 
 void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
+    if (mode_2d == MODE_2D_ACTIVE) {
+        for (auto & [seq_id, sampler] : samplers) {
+            if (llama_sampler_chain_topk_2d_k(sampler) > 0) {
+                llama_sampler_chain_set_topk_2d_prefilter(sampler, true);
+            }
+        }
+        return;
+    }
+    if (mode_2d == MODE_2D_EMPTY) {
+        return;
+    }
+
     // set the inputs only for the active samplers in the current ubatch
     std::unordered_set<llama_seq_id> active_samplers;
     for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
@@ -1952,6 +1964,9 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
         }
 
         auto & sampler = samplers[seq_id];
+        if (llama_sampler_chain_topk_2d_k(sampler) > 0) {
+            llama_sampler_chain_set_topk_2d_prefilter(sampler, false);
+        }
 
         if (sampler->iface->backend_set_input) {
             sampler->iface->backend_set_input(sampler);
@@ -2013,6 +2028,9 @@ void llm_graph_result::reset() {
     t_sampled_probs.clear();
     t_sampled_logits.clear();
     t_candidates.clear();
+    t_sampled_2d        = nullptr;
+    t_candidates_2d     = nullptr;
+    t_sampled_logits_2d = nullptr;
     t_moe_topk.clear();
     t_layer_outputs.clear();
     t_dsv4_dump.clear();
@@ -6477,6 +6495,7 @@ void llm_graph_context::build_sampling() const {
     outs[0] = res->t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    auto * inp_sampling_ptr = inp_sampling.get();
     res->add_input(std::move(inp_sampling));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
@@ -6495,26 +6514,107 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // Fast batched 2D GPU argmax path for single-sequence pure greedy sampling (e.g. speculative verify):
-    // avoids a ggml_pad(t_logits) copy and replaces N separate argmax launches with 1 batched 2D op.
-    if (samplers.size() == 1 && n_rows > 0 && (uint32_t) res->t_logits->ne[1] == n_rows) {
-        const auto & entry = *samplers.begin();
-        const auto it = sampling_rows.find(entry.first);
-        if (it != sampling_rows.end() && it->second.size() == n_rows &&
-            llama_sampler_chain_n(entry.second) == 1) {
-            const llama_sampler * s0 = llama_sampler_chain_get(entry.second, 0);
-            if (s0 && s0->iface && s0->iface->name && std::strcmp(s0->iface->name(s0), "greedy") == 0) {
-                ggml_tensor * argmax_all = ggml_argmax(ctx0, res->t_logits);
-                ggml_set_name(argmax_all, "greedy_argmax_2d");
-                ggml_build_forward_expand(gf, argmax_all);
-                res->t_sampling_all.push_back(argmax_all);
-                for (uint32_t row = 0; row < n_rows; ++row) {
-                    ggml_tensor * v = ggml_view_1d(ctx0, argmax_all, 1, (size_t) row * sizeof(int32_t));
-                    ggml_build_forward_expand(gf, v);
-                    res->t_sampled[row] = v;
+    // Batched 2D GPU sampling fast path (100% backend-agnostic: CUDA, KILN, Vulkan, Metal, CPU):
+    //   1. Pure greedy across 1..N sequences -> 1 batched 2D ggml_argmax (zero ggml_pad copy)
+    //   2. Top-K prefilter (1 <= k_i <= 256, no pre-top-k mutators) -> 1 batched 2D ggml_top_k +
+    //      1 batched 2D ggml_get_rows, transferring 2 * K_max * n_rows * 4 B contiguously and
+    //      finishing post-top-k sampling (top_k(k_i), typical, top_p, min_p, temp, dist) on CPU.
+    //   3. Mixed pure greedy + top-K sequences -> 2D argmax + 2D top_k + 2D get_rows (3 ops total).
+    uint32_t n_covered_rows = 0;
+    bool     all_2d_ok      = !samplers.empty();
+    bool     any_greedy_2d  = false;
+    bool     any_topk_2d    = false;
+    bool     all_topk_only  = true;
+    int32_t  k_max          = 0;
+
+    for (const auto & [seq_id, sampler] : samplers) {
+        const auto it = sampling_rows.find(seq_id);
+        if (it != sampling_rows.end()) {
+            n_covered_rows += (uint32_t) it->second.size();
+        }
+        if (!all_2d_ok) {
+            continue;
+        }
+        if (llama_sampler_chain_is_pure_greedy_2d(sampler)) {
+            any_greedy_2d = true;
+            all_topk_only = false;
+        } else {
+            const int32_t k = llama_sampler_chain_topk_2d_k(sampler);
+            if (k >= 1 && k <= 256) {
+                any_topk_2d = true;
+                k_max = std::max(k_max, k);
+                if (!llama_sampler_chain_is_topk_only_2d(sampler)) {
+                    all_topk_only = false;
                 }
-                return;
+            } else {
+                all_2d_ok = false;
             }
+        }
+    }
+
+    // For a single-sequence, single-row chain with post-top-k stages (e.g. [top_k, greedy] or
+    // [top_k, dist]), keep the 1D full-backend chain so single-seq callers reading
+    // llama_get_sampled_token_ith() directly retain full GPU sampling.
+    const bool use_batched_2d =
+        all_2d_ok &&
+        (any_greedy_2d || any_topk_2d) &&
+        (!any_topk_2d || samplers.size() > 1 || n_rows > 1 || all_topk_only);
+
+    const bool logits_2d_valid =
+        n_rows > 0 &&
+        res->t_logits->ne[0] > 0 &&
+        res->t_logits->ne[1] == (int64_t) n_rows &&
+        res->t_logits->ne[2] == 1 &&
+        res->t_logits->ne[3] == 1 &&
+        ggml_is_contiguous(res->t_logits);
+
+    if (use_batched_2d && n_covered_rows == n_rows && logits_2d_valid) {
+        inp_sampling_ptr->mode_2d = llm_graph_input_sampling::MODE_2D_ACTIVE;
+
+        if (any_greedy_2d) {
+            ggml_tensor * argmax_all = ggml_argmax(ctx0, res->t_logits);
+            ggml_set_name(argmax_all, "greedy_argmax_2d");
+            ggml_build_forward_expand(gf, argmax_all);
+            res->t_sampled_2d = argmax_all;
+            res->t_sampling_all.push_back(argmax_all);
+        }
+
+        if (any_topk_2d) {
+            const int32_t k_eff = std::min<int32_t>(k_max, (int32_t) res->t_logits->ne[0]);
+            ggml_tensor * topk_ids = ggml_top_k(ctx0, res->t_logits, k_eff);
+            ggml_set_name(topk_ids, "topk_ids_2d");
+
+            ggml_tensor * logits_3d = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_rows);
+            ggml_tensor * topk_logits_3d = ggml_get_rows(ctx0, logits_3d, topk_ids);
+            ggml_set_name(topk_logits_3d, "topk_logits_2d");
+
+            ggml_build_forward_expand(gf, topk_ids);
+            ggml_build_forward_expand(gf, topk_logits_3d);
+
+            res->t_candidates_2d     = topk_ids;
+            res->t_sampled_logits_2d = topk_logits_3d;
+            res->t_sampling_all.push_back(topk_ids);
+            res->t_sampling_all.push_back(topk_logits_3d);
+
+            for (const auto & [seq_id, sampler] : samplers) {
+                if (llama_sampler_chain_topk_2d_k(sampler) > 0) {
+                    llama_sampler_chain_set_topk_2d_prefilter(sampler, true);
+                }
+            }
+        }
+
+        return;
+    }
+
+    if (use_batched_2d && n_covered_rows == 0) {
+        inp_sampling_ptr->mode_2d = llm_graph_input_sampling::MODE_2D_EMPTY;
+        return;
+    }
+
+    inp_sampling_ptr->mode_2d = llm_graph_input_sampling::MODE_STANDARD;
+    for (const auto & [seq_id, sampler] : samplers) {
+        if (llama_sampler_chain_topk_2d_k(sampler) > 0) {
+            llama_sampler_chain_set_topk_2d_prefilter(sampler, false);
         }
     }
 

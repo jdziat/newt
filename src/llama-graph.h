@@ -925,8 +925,20 @@ public:
     const llama_memory_hybrid_iswa_context * mctx;
 };
 
+// Internal helpers implemented in src/llama-sampler.cpp for batched 2D GPU sampling
+bool    llama_sampler_chain_is_pure_greedy_2d(const llama_sampler * smpl);
+int32_t llama_sampler_chain_topk_2d_k(const llama_sampler * smpl);
+bool    llama_sampler_chain_is_topk_only_2d(const llama_sampler * smpl);
+void    llama_sampler_chain_set_topk_2d_prefilter(llama_sampler * smpl, bool prefilter_only);
+
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
+    enum mode_2d_type {
+        MODE_STANDARD  = 0,
+        MODE_2D_ACTIVE = 1,
+        MODE_2D_EMPTY  = 2,
+    };
+
     llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
         samplers(std::move(samplers)) { }
     virtual ~llm_graph_input_sampling() = default;
@@ -935,6 +947,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    mode_2d_type mode_2d = MODE_STANDARD;
 };
 
 //
@@ -1330,6 +1343,11 @@ public:
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
+
+    // Batched 2D GPU sampling outputs for 1-call contiguous D2H transfer
+    ggml_tensor * t_sampled_2d        = nullptr; // I32 [n_rows]
+    ggml_tensor * t_candidates_2d     = nullptr; // I32 [K_max, n_rows]
+    ggml_tensor * t_sampled_logits_2d = nullptr; // F32 [1, K_max, n_rows] (contiguous [K_max, n_rows])
 
     std::vector<ggml_tensor *> t_sampling_all;
 

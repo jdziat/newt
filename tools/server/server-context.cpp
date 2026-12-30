@@ -194,6 +194,76 @@ static std::vector<llama_token> server_accept_replay(
     return result;
 }
 
+// Classify whether a sampler chain qualifies for the batched 2D GPU path:
+//   - pure greedy: 1 active "greedy" stage (with optional no-op "?..." stages)
+//   - 2D top-k prefilter: first active stage is "top-k" (1 <= top_k <= 256), n_probs == 0,
+//     and all remaining active stages are pure post-top-k stages.
+static bool server_sampler_chain_is_batched_2d_eligible(
+        llama_sampler                * chain,
+        const common_params_sampling & sp,
+        bool                         & out_is_pure_greedy) {
+    out_is_pure_greedy = false;
+    if (!chain) {
+        return false;
+    }
+
+    auto strip_prefix = [](const char * name) -> const char * {
+        if (!name) {
+            return "";
+        }
+        if (name[0] == '+' || name[0] == '-') {
+            return name + 1;
+        }
+        return name;
+    };
+
+    auto is_post_topk = [](const char * base) -> bool {
+        return std::strcmp(base, "top-k")       == 0 ||
+               std::strcmp(base, "top-p")       == 0 ||
+               std::strcmp(base, "min-p")       == 0 ||
+               std::strcmp(base, "typical")     == 0 ||
+               std::strcmp(base, "temp")        == 0 ||
+               std::strcmp(base, "temp-ext")    == 0 ||
+               std::strcmp(base, "xtc")         == 0 ||
+               std::strcmp(base, "mirostat")    == 0 ||
+               std::strcmp(base, "mirostat-v2") == 0 ||
+               std::strcmp(base, "adaptive-p")  == 0 ||
+               std::strcmp(base, "dist")        == 0 ||
+               std::strcmp(base, "greedy")      == 0;
+    };
+
+    const int n = llama_sampler_chain_n(chain);
+    int         n_active   = 0;
+    const char * first_base = nullptr;
+    bool        all_post_topk_ok = true;
+
+    for (int i = 0; i < n; ++i) {
+        const llama_sampler * s = llama_sampler_chain_get(chain, i);
+        const char * raw = s ? llama_sampler_name(s) : nullptr;
+        if (!raw || raw[0] == '?') {
+            continue;
+        }
+        const char * base = strip_prefix(raw);
+        if (n_active == 0) {
+            first_base = base;
+        } else if (!is_post_topk(base)) {
+            all_post_topk_ok = false;
+        }
+        ++n_active;
+    }
+
+    if (n_active == 1 && first_base != nullptr && std::strcmp(first_base, "greedy") == 0) {
+        out_is_pure_greedy = true;
+        return server_sampling_is_pure_greedy(sp) && sp.n_probs == 0;
+    }
+
+    if (n_active >= 1 && first_base != nullptr && std::strcmp(first_base, "top-k") == 0 && all_post_topk_ok) {
+        return sp.top_k >= 1 && sp.top_k <= 256 && sp.n_probs == 0;
+    }
+
+    return false;
+}
+
 // synthetic draft verification for benchmarking - accept draft tokens at random instead of by match with the target
 // on replay the draft was already accepted before a context checkpoint restore, so repeat the same decisions
 static std::vector<llama_token> server_sample_and_accept_synth(
@@ -3519,12 +3589,8 @@ private:
             // Stochastic `has_prediction` requires raw logits for rejection sampling; strictly greedy
             // verification only needs argmax(logits[i]) and uses the 2D GPU argmax backend fast-path.
             bool is_pure_greedy_chain = false;
-            if (llama_sampler * chain = common_sampler_get(slot.smpl.get())) {
-                if (llama_sampler_chain_n(chain) == 1) {
-                    const llama_sampler * s0 = llama_sampler_chain_get(chain, 0);
-                    is_pure_greedy_chain = (s0 != nullptr && std::strcmp(llama_sampler_name(s0), "greedy") == 0);
-                }
-            }
+            const bool batched_2d_ok = server_sampler_chain_is_batched_2d_eligible(
+                    common_sampler_get(slot.smpl.get()), sampling, is_pure_greedy_chain);
             const bool pred_greedy_ok =
                     is_pure_greedy_chain &&
                     server_sampling_is_pure_greedy(sampling) &&
@@ -3533,7 +3599,15 @@ private:
             use_backend_sampling &= !task.params.llg_jump_forward;
             // For n > 1 shared-prefix forks (G=8 RLVR rollouts), sibling slots sample independently
             // from the shared prefill logit row using distinct RNG seeds (seed + k).
-            use_backend_sampling &= (task.params.n_cmpl <= 1);
+            // Pure greedy (deterministic argmax) and batched 2D top-k prefiltering (each sibling
+            // samples its own CPU dist(seed + k) over the shared top-K candidates) preserve exact
+            // per-sibling independence while eliminating full-vocab logit D2H copies.
+            use_backend_sampling &= (task.params.n_cmpl <= 1 || batched_2d_ok);
+            if (params_base.n_parallel >= 8) {
+                // Never enter the slow N-chain serial backend path at high concurrency;
+                // only offload slots eligible for batched 2D GPU greedy or batched 2D GPU top-k.
+                use_backend_sampling &= batched_2d_ok;
+            }
 
             if (slot.smpl) {
                 // Gate GBNF rollback snapshotting strictly on speculative / FastApply tasks (0 clones otherwise).
@@ -8852,6 +8926,34 @@ private:
                     const bool has_grammar = !common_grammar_value(sp.grammar).empty();
                     const bool needs_post_probs = (sp.n_probs > 0 && item.slot->task->params.post_sampling_probs);
                     if (backend_id == LLAMA_TOKEN_NULL && !has_grammar && !sp.reasoning_control && !needs_post_probs) {
+                        const float * sampled_logits = llama_get_sampled_logits_ith(item.slot->ctx_tgt, item.tok_idx);
+                        const float * sampled_probs  = llama_get_sampled_probs_ith(item.slot->ctx_tgt, item.tok_idx);
+                        if (sampled_logits != nullptr || sampled_probs != nullptr) {
+                            // Batched 2D GPU top-K prefiltered candidates: finish the CPU sampler
+                            // chain directly over the compact K_max candidates without reading full logits.
+                            if (sp.n_probs == 0) {
+                                const uint32_t n_cand = sampled_probs
+                                    ? llama_get_sampled_probs_count_ith(item.slot->ctx_tgt, item.tok_idx)
+                                    : llama_get_sampled_logits_count_ith(item.slot->ctx_tgt, item.tok_idx);
+                                const llama_token * sampled_ids = llama_get_sampled_candidates_ith(item.slot->ctx_tgt, item.tok_idx);
+                                if (n_cand > 0 && sampled_ids != nullptr) {
+                                    auto & buf = item.slot->sample_cur_buf;
+                                    buf.resize(n_cand);
+                                    for (uint32_t ci = 0; ci < n_cand; ++ci) {
+                                        buf[ci] = llama_token_data{
+                                            sampled_ids[ci],
+                                            sampled_logits ? sampled_logits[ci] : 0.0f,
+                                            sampled_probs  ? sampled_probs[ci]  : 0.0f,
+                                        };
+                                    }
+                                    llama_token_data_array cur_p = { buf.data(), buf.size(), -1, false };
+                                    llama_sampler_apply(common_sampler_get(item.slot->smpl.get()), &cur_p);
+                                    GGML_ASSERT(cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
+                                    item.sampled = cur_p.data[cur_p.selected].id;
+                                }
+                            }
+                            continue;
+                        }
                         item.logits = llama_get_logits_ith(item.slot->ctx_tgt, item.tok_idx);
                         if (item.logits != nullptr) {
                             item.can_parallel = true;
