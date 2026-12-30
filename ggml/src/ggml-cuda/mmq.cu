@@ -286,6 +286,17 @@ void ggml_cuda_mul_mat_q(
             if (cc == GGML_CUDA_CC_BLACKWELL && !fallback && ncols_opt <= 16 &&
                     (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
                 ncols_opt = ncols_opt <= 8 ? 16 : 32;
+            } else if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE && !fallback &&
+                    src0->type == GGML_TYPE_Q8_0) {
+                // Q8_0 expert weights are ~2x larger than 4-bit quants; under skewed batched MoE routing
+                // (ne12 >= 16), hot experts routinely exceed the average tokens/expert and would reload
+                // the full Q8_0 weight matrix multiple times with J=8. Promote J_best to 16/32 so hot
+                // experts fit in a single Tensor Core tile.
+                if (ne12 >= 32 && ncols_opt > 8 && ncols_opt <= 16) {
+                    ncols_opt = 32;
+                } else if (ne12 >= 16 && ncols_opt <= 8) {
+                    ncols_opt = 16;
+                }
             }
         }
 

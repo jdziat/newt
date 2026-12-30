@@ -4160,13 +4160,40 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         }
 
         auto * buft = ggml_backend_cpu_buffer_type();
-        // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
+        // Use pinned host memory of the output device (or first GPU device) for fast PCIe async D2H logits transfers.
         auto * output_dev = model.dev_output();
-        auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
-        if (output_dev_host_buft) {
-            buft = output_dev_host_buft;
+        auto * host_buft  = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+        if (!host_buft) {
+            for (const auto & dev : model.devices) {
+                if (dev.dev) {
+                    host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
+                    if (host_buft) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (!host_buft && n_outputs_max >= 8) {
+            for (const auto & backend : backends) {
+                auto * dev = ggml_backend_get_device(backend.get());
+                if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    host_buft = ggml_backend_dev_host_buffer_type(dev);
+                    if (host_buft) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (host_buft) {
+            buft = host_buft;
         }
         buf_output.reset(ggml_backend_buft_alloc_buffer(buft, new_size));
+        if (buf_output == nullptr && buft != ggml_backend_cpu_buffer_type()) {
+            LLAMA_LOG_WARN("%s: failed to allocate pinned host output buffer (%s, %.2f MiB); falling back to CPU buffer\n",
+                    __func__, ggml_backend_buft_name(buft), new_size / (1024.0 * 1024.0));
+            buft = ggml_backend_cpu_buffer_type();
+            buf_output.reset(ggml_backend_buft_alloc_buffer(buft, new_size));
+        }
         if (buf_output == nullptr) {
             LLAMA_LOG_ERROR("%s: failed to allocate output buffer of size %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
             return 0;
