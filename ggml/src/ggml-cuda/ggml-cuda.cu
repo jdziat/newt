@@ -10880,6 +10880,24 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_quartet2_mseden_quantize_host") == 0) {
         return (void *)ggml_cuda_quartet2_mseden_quantize_host;
     }
+    if (strcmp(name, "ggml_cuda_quartet2_mseden_quantize_device") == 0) {
+        return (void *)ggml_cuda_quartet2_mseden_quantize_device;
+    }
+    if (strcmp(name, "llama_quartet2_mseden_quantize_device") == 0) {
+        return (void *)llama_quartet2_mseden_quantize_device;
+    }
+    if (strcmp(name, "ggml_cuda_quartet2_mseden_quantize_device_typed") == 0) {
+        return (void *)ggml_cuda_quartet2_mseden_quantize_device_typed;
+    }
+    if (strcmp(name, "ggml_cuda_quartet2_mseden_device_corr_ptr") == 0) {
+        return (void *)ggml_cuda_quartet2_mseden_device_corr_ptr;
+    }
+    if (strcmp(name, "ggml_cuda_quartet2_mseden_device_sync") == 0) {
+        return (void *)ggml_cuda_quartet2_mseden_device_sync;
+    }
+    if (strcmp(name, "ggml_cuda_quartet2_mseden_benchmark_device") == 0) {
+        return (void *)ggml_cuda_quartet2_mseden_benchmark_device;
+    }
     if (strcmp(name, "ggml_cuda_dspark_megakernel_walk") == 0) {
         return (void *)ggml_cuda_dspark_megakernel_walk;
     }

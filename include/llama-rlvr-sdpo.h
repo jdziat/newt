@@ -37,12 +37,13 @@
 // ----------------------------------------------------------------------------
 
 enum llama_rlvr_v2_mode : uint32_t {
-    LLAMA_RLVR_V2_DAPO      = 0,
-    LLAMA_RLVR_V2_SDPO      = 1,
-    LLAMA_RLVR_V2_GSPO      = 2,
-    LLAMA_RLVR_V2_CISPO     = 3,
-    LLAMA_RLVR_V2_SDPO_GSPO = 4,
-    LLAMA_RLVR_V2_TTRL      = 5,
+    LLAMA_RLVR_V2_DAPO       = 0,
+    LLAMA_RLVR_V2_SDPO       = 1,
+    LLAMA_RLVR_V2_GSPO       = 2,
+    LLAMA_RLVR_V2_CISPO      = 3,
+    LLAMA_RLVR_V2_SDPO_GSPO  = 4,
+    LLAMA_RLVR_V2_TTRL       = 5,
+    LLAMA_RLVR_V2_SDPO_CISPO = 6,
 };
 
 enum llama_sdpo_kl_mode : uint32_t {
@@ -53,6 +54,7 @@ enum llama_sdpo_kl_mode : uint32_t {
 
 LLAMA_API bool         llama_rlvr_v2_mode_from_str(const char * s, llama_rlvr_v2_mode & out);
 LLAMA_API const char * llama_rlvr_v2_mode_name(llama_rlvr_v2_mode mode);
+LLAMA_API bool         llama_rlvr_mode_uses_sdpo(llama_rlvr_v2_mode mode);
 
 LLAMA_API bool         llama_sdpo_kl_mode_from_str(const char * s, llama_sdpo_kl_mode & out);
 LLAMA_API const char * llama_sdpo_kl_mode_name(llama_sdpo_kl_mode mode);
@@ -194,7 +196,7 @@ struct llama_rlvr_step_weights {
 //   - GSPO / SDPO_GSPO:   sequence-level pessimistic PPO clip-higher aligned with llama_gspo_sequence_surrogate
 //                         (w_t = 0 when (adv_t > 0 && seq_r > 1 + eps_high) || (adv_t < 0 && seq_r < 1 - eps_low),
 //                          else uniform w_t = seq_r across the sequence).
-//   - CISPO:              detached token-level clipped IS weight w_t = clamp(r_t, 1 - eps_low, 1 + eps_high)
+//   - CISPO / SDPO_CISPO: detached token-level clipped IS weight w_t = clamp(r_t, 1 - eps_low, 1 + eps_high)
 //                         (always non-zero even when clipped, preserving signal on rare reasoning tokens).
 LLAMA_API llama_rlvr_step_weights llama_rlvr_compute_step_weights(
     const std::vector<float>       & logp_cur,
@@ -204,6 +206,44 @@ LLAMA_API llama_rlvr_step_weights llama_rlvr_compute_step_weights(
     const std::vector<size_t>      & seq_offsets,
     const std::vector<float>       * logp_teacher = nullptr,
     const llama_rlvr_step_cfg & cfg          = llama_rlvr_step_cfg());
+
+// ----------------------------------------------------------------------------
+// 4B. RLVR Group Filtering & SDPO Zero-Variance Bypass
+// ----------------------------------------------------------------------------
+
+struct llama_rlvr_group_item {
+    bool  passed       = false;
+    float reward       = 0.0f;
+    bool  truncated    = false;
+    bool  has_feedback = false;
+};
+
+struct llama_rlvr_group_filter_cfg {
+    llama_rlvr_v2_mode mode              = LLAMA_RLVR_V2_DAPO;
+    float                   keep_all_pass_adv = 0.25f;
+    bool                    mask_overlong     = true;
+    float                   adv_clip          = 2.5f;
+};
+
+struct llama_rlvr_group_filter_result {
+    std::vector<bool>  keep;        // [G] trace participates in backward pass
+    std::vector<bool>  sdpo_only;   // [G] kept solely for dense SDPO KL (scalar advantage = 0.0f)
+    std::vector<float> advantage;   // [G] scalar policy-gradient advantage
+    size_t             n_kept      = 0;
+    size_t             n_sdpo_kept = 0;
+    size_t             n_pass      = 0;
+    double             mean_reward = 0.0;
+    double             std_reward  = 0.0;
+};
+
+// Filters a G-rollout task group and assigns scalar advantages:
+//   - Pure DAPO/GSPO/CISPO: skips 0%-pass zero-variance groups and overlong truncated traces.
+//   - SDPO modes (sdpo, sdpo-gspo, sdpo-cispo): NEVER skips 0%-pass groups when verifier feedback
+//     is present; sets scalar advantage to 0.0f and keeps feedback-bearing traces so dense per-token
+//     teacher-student KL updates run even when reward variance is zero or rollouts hit max_gen.
+LLAMA_API llama_rlvr_group_filter_result llama_rlvr_filter_group(
+    const std::vector<llama_rlvr_group_item> & items,
+    const llama_rlvr_group_filter_cfg        & cfg = llama_rlvr_group_filter_cfg());
 
 // ----------------------------------------------------------------------------
 // 5. TTRL (Test-Time Reinforcement Learning) Majority-Vote Engine
