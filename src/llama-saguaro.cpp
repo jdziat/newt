@@ -18,7 +18,11 @@
 
 namespace {
 
-static constexpr size_t kNumCacheShards = 16;
+static constexpr size_t   kNumCacheShards       = 16;
+static constexpr uint32_t kRollingWindowSize    = 16;
+static constexpr uint32_t kBreakerCooldownSteps = 16;
+static constexpr uint32_t kBreakerProbeSteps    = 4;
+static constexpr size_t   kMaxPrefixWindow      = 64;
 
 struct saguaro_key {
     uint64_t         prefix_hash;
@@ -59,6 +63,10 @@ struct saguaro_cache_shard {
 struct saguaro_prefetch_job {
     uint64_t                                      gen = 0;
     uint64_t                                      prefix_hash = 0;
+    int64_t                                       anchor_pos = -1;
+    size_t                                        base_prefix_len = 0;
+    int32_t                                       draft_step_horizon = 0;
+    int32_t                                       max_branches_override = 0;
     std::vector<llama_token>                 prefix;
     std::vector<llama_token>                 draft;
     std::vector<llama_saguaro_candidate_alt> outcomes;
@@ -86,6 +94,21 @@ static bool str_contains_ci(const char * haystack, const char * needle) {
     return false;
 }
 
+static inline uint32_t popcount16(uint16_t x) {
+    uint32_t c = 0;
+    while (x) {
+        x &= static_cast<uint16_t>(x - 1u);
+        ++c;
+    }
+    return c;
+}
+
+static inline uint64_t splitmix64(uint64_t h) {
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
+}
+
 } // anonymous namespace
 
 struct llama_saguaro_engine {
@@ -107,9 +130,24 @@ struct llama_saguaro_engine {
     std::atomic<uint64_t> outcomes_populated{0};
     std::atomic<uint64_t> cache_evictions{0};
     std::atomic<uint32_t> active_entries{0};
+    std::atomic<uint64_t> circuit_breaker_trips{0};
+    std::atomic<uint64_t> prefetch_throttled{0};
 
-    std::mutex accept_mu;
-    double     accept_rate_ema = 0.65;
+    // Adaptive accept rate & hit-rate / latency circuit breaker state
+    mutable std::mutex accept_mu;
+    double   accept_rate_ema     = 0.65;
+    uint16_t rolling_hits_mask   = 0u;
+    uint32_t rolling_pos         = 0u;
+    uint32_t rolling_count       = 0u;
+    bool     breaker_open        = false;
+    uint32_t breaker_cooldown    = 0u;
+    uint32_t breaker_probe_rem   = 0u;
+    double   ema_hit_step_us     = 0.0;
+    double   ema_miss_step_us    = 0.0;
+    uint64_t latency_obs_hits    = 0u;
+    uint64_t latency_obs_misses  = 0u;
+    double   ema_baseline_us     = 0.0;
+    uint64_t baseline_obs        = 0u;
 
     // Async worker state
     std::atomic<uint64_t>   active_gen{1};
@@ -122,6 +160,88 @@ struct llama_saguaro_engine {
     saguaro_prefetch_job    pending_job;
     std::thread             worker;
 
+    int32_t base_fanout_budget() const {
+        if (resolved_mode == LLAMA_SAGUARO_OVERLAP_UNIFIED_BW_GUARDED) {
+            return std::max<int32_t>(2, cfg.fanout_branches / 2);
+        }
+        return cfg.fanout_branches;
+    }
+
+    // Record one lookup outcome into the 16-step rolling window and evaluate circuit breaker.
+    void observe_lookup_outcome(bool hit) {
+        std::lock_guard<std::mutex> lk(accept_mu);
+        const uint16_t bit = static_cast<uint16_t>(1u << (rolling_pos & (kRollingWindowSize - 1u)));
+        if (hit) {
+            rolling_hits_mask = static_cast<uint16_t>(rolling_hits_mask | bit);
+        } else {
+            rolling_hits_mask = static_cast<uint16_t>(rolling_hits_mask & ~bit);
+        }
+        rolling_pos = (rolling_pos + 1u) & (kRollingWindowSize - 1u);
+        if (rolling_count < kRollingWindowSize) {
+            rolling_count++;
+        }
+
+        if (!cfg.enable_circuit_breaker) {
+            breaker_open = false;
+            return;
+        }
+
+        if (hit && breaker_open) {
+            // Probe hit: recover smoothly and reopen pre-speculation.
+            breaker_open      = false;
+            breaker_cooldown  = 0u;
+            breaker_probe_rem = 0u;
+            return;
+        }
+
+        if (breaker_open) {
+            if (breaker_cooldown > 0u) {
+                breaker_cooldown--;
+                if (breaker_cooldown == 0u) {
+                    breaker_probe_rem = kBreakerProbeSteps;
+                }
+            } else if (breaker_probe_rem > 0u) {
+                breaker_probe_rem--;
+                if (breaker_probe_rem == 0u) {
+                    // Probe failed to produce hits -> extend cooldown.
+                    breaker_cooldown = kBreakerCooldownSteps;
+                }
+            }
+            return;
+        }
+
+        if (rolling_count >= kRollingWindowSize) {
+            const double hit_rate = static_cast<double>(popcount16(rolling_hits_mask)) /
+                                    static_cast<double>(kRollingWindowSize);
+            const double floor_rate = std::clamp<double>(cfg.min_hit_rate_threshold, 0.0, 0.95);
+
+            bool latency_regressed = false;
+            if (latency_obs_misses >= 8u && baseline_obs >= 4u && ema_baseline_us > 0.0) {
+                // If miss/active step latency exceeds baseline by > 6% while hit rate is weak, trip.
+                if (ema_miss_step_us > ema_baseline_us * 1.06 && hit_rate < 0.35) {
+                    latency_regressed = true;
+                }
+            }
+
+            if (hit_rate < floor_rate || latency_regressed) {
+                breaker_open      = true;
+                breaker_cooldown  = kBreakerCooldownSteps;
+                breaker_probe_rem = 0u;
+                circuit_breaker_trips.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    int32_t current_effective_fanout_locked() const {
+        if (!cfg.enable_circuit_breaker || !breaker_open) {
+            return base_fanout_budget();
+        }
+        if (breaker_cooldown == 0u && breaker_probe_rem > 0u) {
+            return 1; // Lightweight single-branch probe
+        }
+        return 0; // Throttled: zero background work
+    }
+
     void run_job(const saguaro_prefetch_job & job) {
         saguaro_cancel_state cstate{ &active_gen, job.gen };
         if (!draft_fn || job.outcomes.empty()) {
@@ -132,17 +252,21 @@ struct llama_saguaro_engine {
         const int32_t d0        = std::clamp<int32_t>(cfg.max_draft_depth, 1, max_nodes - 1);
         const float   decay     = std::clamp<float>(cfg.fanout_decay, 0.25f, 1.0f);
 
-        // In UNIFIED_BW_GUARDED mode (Strix Halo / DGX Spark / M5 Pro), cap effective fan-out
-        // and pace iterations so target verify retains full LPDDR5X bandwidth.
-        const int32_t max_branches = (resolved_mode == LLAMA_SAGUARO_OVERLAP_UNIFIED_BW_GUARDED)
-            ? std::min<int32_t>(static_cast<int32_t>(job.outcomes.size()), std::max<int32_t>(2, cfg.fanout_branches / 2))
-            : static_cast<int32_t>(job.outcomes.size());
+        const int32_t budget = (job.max_branches_override > 0)
+            ? job.max_branches_override
+            : base_fanout_budget();
+        const int32_t max_branches = std::min<int32_t>(static_cast<int32_t>(job.outcomes.size()), budget);
+        if (max_branches <= 0) {
+            return;
+        }
 
         std::vector<llama_token> work_prefix;
-        work_prefix.reserve(job.prefix.size() + job.draft.size() + 2u);
+        work_prefix.reserve(job.prefix.size() + job.draft.size() + 3u);
 
         llama_token out_toks[LLAMA_SAGUARO_MAX_TREE_NODES];
         float            out_probs[LLAMA_SAGUARO_MAX_TREE_NODES];
+
+        const int32_t nd = static_cast<int32_t>(job.draft.size());
 
         for (int32_t b = 0; b < max_branches; ++b) {
             if (active_gen.load(std::memory_order_acquire) != job.gen) {
@@ -151,7 +275,7 @@ struct llama_saguaro_engine {
             }
 
             const auto & outcome = job.outcomes[static_cast<size_t>(b)];
-            const int32_t vlen = std::clamp<int32_t>(outcome.verified_len, 0, static_cast<int32_t>(job.draft.size()));
+            const int32_t vlen = std::clamp<int32_t>(outcome.verified_len, 0, nd);
 
             // Geometric fan-out depth allocation: D_b = max(1, floor(D_0 * decay^b))
             const int32_t depth_b = std::clamp<int32_t>(
@@ -165,11 +289,21 @@ struct llama_saguaro_engine {
             }
             work_prefix.push_back(outcome.token);
 
-            std::memset(out_probs, 0, sizeof(float) * static_cast<size_t>(depth_b));
+            const size_t work_total_len = job.base_prefix_len + static_cast<size_t>(vlen) + 1u;
+
+            // Detect spine-seeded outcome (e.g. full-accept seeded from draft[nd-1]):
+            // Request 1 extra token so out_toks[0] acts as predicted bonus token and
+            // out_toks[1..n_gen-1] populates the exact post-bonus turn T+1 cache entry!
+            const bool is_spine_seed = (vlen < nd && outcome.token == job.draft[static_cast<size_t>(vlen)]);
+            const int32_t req_depth  = is_spine_seed
+                ? std::min<int32_t>(depth_b + 1, max_nodes - 1)
+                : depth_b;
+
+            std::memset(out_probs, 0, sizeof(float) * static_cast<size_t>(req_depth));
             const int32_t n_gen = draft_fn(
                     work_prefix.data(),
                     static_cast<int32_t>(work_prefix.size()),
-                    depth_b,
+                    req_depth,
                     out_toks,
                     out_probs,
                     &cstate,
@@ -181,7 +315,7 @@ struct llama_saguaro_engine {
             }
 
             if (n_gen > 0) {
-                const int32_t n_use = std::min<int32_t>(n_gen, max_nodes - 1);
+                const int32_t n_use = std::min<int32_t>(n_gen, std::min<int32_t>(depth_b, max_nodes - 1));
                 llama_saguaro_tree tree{};
                 tree.n_nodes             = 1 + n_use;
                 tree.tokens[0]           = outcome.token;
@@ -200,18 +334,67 @@ struct llama_saguaro_engine {
                     tree.probs[1 + i]   = (p > 0.0f && p <= 1.0f) ? p : 0.85f;
                 }
 
-                // Store under BOTH:
-                //   1. Exact post-outcome full-prefix hash (hash(work_prefix), 0, outcome.token)
-                //      so live turn T+1 lookups with growing prompt_{T+1} = prompt_T || accepted hit in O(1).
-                //   2. Pre-verification (hash(prompt_T), vlen, outcome.token) for explicit outcome-indexed callers.
-                const uint64_t post_hash = llama_saguaro_hash_prefix(
-                        work_prefix.data(), work_prefix.size());
+                // Store under:
+                //   1. Exact post-outcome prefix hash (hash_window(work_prefix, work_total_len), 0, outcome.token)
+                //   2. Pre-verification (job.prefix_hash, vlen, outcome.token) for outcome-indexed callers
+                //   3. Anchor-position + horizon key (when anchor_pos >= 0)
+                const uint64_t post_hash = llama_saguaro_hash_prefix_window(
+                        work_prefix.data(), work_prefix.size(), work_total_len);
                 llama_saguaro_put(this, post_hash, 0, outcome.token, &tree);
-                // Avoid duplicate put when (post_hash, 0) equals (job.prefix_hash, vlen).
                 if (post_hash != job.prefix_hash || vlen != 0) {
                     llama_saguaro_put(this, job.prefix_hash, vlen, outcome.token, &tree);
                 }
+                if (job.anchor_pos >= 0) {
+                    const int64_t next_anchor = job.anchor_pos + static_cast<int64_t>(vlen) + 1;
+                    const uint64_t ahash = llama_saguaro_hash_anchor_outcome(
+                            next_anchor, work_prefix.data(), work_prefix.size(), job.draft_step_horizon);
+                    if (ahash != post_hash) {
+                        llama_saguaro_put(this, ahash, 0, outcome.token, &tree);
+                    }
+                }
                 outcomes_populated.fetch_add(1, std::memory_order_relaxed);
+
+                // Bonus-shifted indexing for spine-seeded outcomes (e.g. full accept n_accepted == n_draft):
+                // Target emits bonus token t_bonus == out_toks[0] after accepting draft[0..vlen],
+                // so turn T+1 arrives with prefix = work_prefix || out_toks[0] and id_last = out_toks[0].
+                const int32_t n_avail = std::min<int32_t>(n_gen, max_nodes - 1);
+                if (is_spine_seed && n_avail >= 2) {
+                    const llama_token bonus_tok = out_toks[0];
+                    const int32_t n_shift = std::min<int32_t>(n_avail - 1, depth_b);
+                    llama_saguaro_tree shifted{};
+                    shifted.n_nodes             = 1 + n_shift;
+                    shifted.tokens[0]           = bonus_tok;
+                    shifted.parents[0]          = -1;
+                    shifted.depths[0]           = 0;
+                    shifted.probs[0]            = 1.0f;
+                    shifted.verified_len        = vlen + 1;
+                    shifted.accepted_last_token = bonus_tok;
+                    shifted.prefix_hash         = job.prefix_hash;
+
+                    for (int32_t i = 0; i < n_shift; ++i) {
+                        shifted.tokens[1 + i]  = out_toks[1 + i];
+                        shifted.parents[1 + i] = i;
+                        shifted.depths[1 + i]  = i + 1;
+                        const float p = out_probs[1 + i];
+                        shifted.probs[1 + i]   = (p > 0.0f && p <= 1.0f) ? p : 0.85f;
+                    }
+
+                    work_prefix.push_back(bonus_tok);
+                    const size_t shift_total_len = work_total_len + 1u;
+                    const uint64_t shift_hash = llama_saguaro_hash_prefix_window(
+                            work_prefix.data(), work_prefix.size(), shift_total_len);
+                    llama_saguaro_put(this, shift_hash, 0, bonus_tok, &shifted);
+                    llama_saguaro_put(this, job.prefix_hash, vlen + 1, bonus_tok, &shifted);
+                    if (job.anchor_pos >= 0) {
+                        const int64_t next_anchor = job.anchor_pos + static_cast<int64_t>(vlen) + 2;
+                        const uint64_t ahash = llama_saguaro_hash_anchor_outcome(
+                                next_anchor, work_prefix.data(), work_prefix.size(), job.draft_step_horizon);
+                        if (ahash != shift_hash) {
+                            llama_saguaro_put(this, ahash, 0, bonus_tok, &shifted);
+                        }
+                    }
+                    outcomes_populated.fetch_add(1, std::memory_order_relaxed);
+                }
             }
 
             if (resolved_mode == LLAMA_SAGUARO_OVERLAP_UNIFIED_BW_GUARDED &&
@@ -252,13 +435,15 @@ struct llama_saguaro_engine {
 
 llama_saguaro_config llama_saguaro_config_default(void) {
     llama_saguaro_config cfg{};
-    cfg.overlap_mode      = LLAMA_SAGUARO_OVERLAP_AUTO;
-    cfg.fanout_branches   = 4;
-    cfg.max_draft_depth   = 8;
-    cfg.fanout_decay      = 0.72f;
-    cfg.max_cache_entries = 256u;
-    cfg.max_tree_nodes    = 32;
-    cfg.bw_guard_yield_us = 25u;
+    cfg.overlap_mode           = LLAMA_SAGUARO_OVERLAP_AUTO;
+    cfg.fanout_branches        = 4;
+    cfg.max_draft_depth        = 8;
+    cfg.fanout_decay           = 0.72f;
+    cfg.max_cache_entries      = 256u;
+    cfg.max_tree_nodes         = 32;
+    cfg.bw_guard_yield_us      = 25u;
+    cfg.enable_circuit_breaker = true;
+    cfg.min_hit_rate_threshold = 0.15f;
     return cfg;
 }
 
@@ -278,7 +463,11 @@ enum llama_saguaro_overlap_mode llama_saguaro_resolve_overlap_mode(
         return requested;
     }
 
-    if (const char * env = std::getenv("LLAMA_SAGUARO_OVERLAP")) {
+    const char * env = std::getenv("LLAMA_SAGUARO_OVERLAP");
+    if (!env || !env[0]) {
+        env = std::getenv("LLAMA_SAGUARO_MODE");
+    }
+    if (env && env[0]) {
         if (std::strcmp(env, "blackwell") == 0 || std::strcmp(env, "dual_stream") == 0 ||
             std::strcmp(env, "blackwell_dual_stream") == 0) {
             return LLAMA_SAGUARO_OVERLAP_BLACKWELL_DUAL_STREAM;
@@ -326,21 +515,49 @@ enum llama_saguaro_overlap_mode llama_saguaro_resolve_overlap_mode(
     return LLAMA_SAGUARO_OVERLAP_UNIFIED_BW_GUARDED;
 }
 
-uint64_t llama_saguaro_hash_prefix(const llama_token * tokens, size_t n_tokens) {
+uint64_t llama_saguaro_hash_prefix_window(
+        const llama_token * tail_tokens,
+        size_t                   n_tail,
+        size_t                   total_len) {
     uint64_t h = 14695981039346656037ULL;
-    if (tokens && n_tokens > 0u) {
-        // Hash up to the last 64 tokens plus total length for O(1) bounded hashing.
-        const size_t start = (n_tokens > 64u) ? (n_tokens - 64u) : 0u;
-        h ^= static_cast<uint64_t>(n_tokens);
+    if (tail_tokens && n_tail > 0u && total_len > 0u) {
+        const size_t use_n = std::min<size_t>(n_tail, kMaxPrefixWindow);
+        const size_t start = n_tail - use_n;
+        h ^= static_cast<uint64_t>(total_len);
         h *= 1099511628211ULL;
-        for (size_t i = start; i < n_tokens; ++i) {
-            h ^= static_cast<uint64_t>(static_cast<uint32_t>(tokens[i]));
+        for (size_t i = start; i < n_tail; ++i) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(tail_tokens[i]));
             h *= 1099511628211ULL;
         }
     }
-    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
-    return h ^ (h >> 31);
+    return splitmix64(h);
+}
+
+uint64_t llama_saguaro_hash_prefix(const llama_token * tokens, size_t n_tokens) {
+    return llama_saguaro_hash_prefix_window(tokens, n_tokens, n_tokens);
+}
+
+uint64_t llama_saguaro_hash_anchor_outcome(
+        int64_t                  anchor_pos,
+        const llama_token * tail_tokens,
+        size_t                   n_tail,
+        int32_t                  draft_step_horizon) {
+    // Key by (anchor_pos, local_suffix_hash[last 16 tokens], draft_step_horizon) so cache keys
+    // remain invariant to leading prompt-prefix framing while preventing cross-sequence collisions.
+    uint64_t h = 0x517cc1b727220a95ULL;
+    h ^= static_cast<uint64_t>(anchor_pos) * 0x9e3779b97f4a7c15ULL;
+    h *= 1099511628211ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(draft_step_horizon)) * 0xbf58476d1ce4e5b9ULL;
+    h *= 1099511628211ULL;
+    if (tail_tokens && n_tail > 0u) {
+        const size_t use_n = std::min<size_t>(n_tail, 16u);
+        const size_t start = n_tail - use_n;
+        for (size_t i = start; i < n_tail; ++i) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(tail_tokens[i]));
+            h *= 1099511628211ULL;
+        }
+    }
+    return splitmix64(h);
 }
 
 struct llama_saguaro_engine * llama_saguaro_create(
@@ -354,6 +571,17 @@ struct llama_saguaro_engine * llama_saguaro_create(
     eng->cfg.fanout_decay      = std::clamp<float>(eng->cfg.fanout_decay, 0.25f, 1.0f);
     eng->cfg.max_cache_entries = std::max<uint32_t>(eng->cfg.max_cache_entries, static_cast<uint32_t>(kNumCacheShards));
     eng->cfg.max_tree_nodes    = std::clamp<int32_t>(eng->cfg.max_tree_nodes, 2, LLAMA_SAGUARO_MAX_TREE_NODES);
+    if (eng->cfg.min_hit_rate_threshold <= 0.0f && eng->cfg.enable_circuit_breaker) {
+        eng->cfg.min_hit_rate_threshold = 0.15f;
+    }
+
+    if (const char * env_cb = std::getenv("LLAMA_SAGUARO_CIRCUIT_BREAKER")) {
+        if (env_cb[0] == '0' || std::strcmp(env_cb, "false") == 0 || std::strcmp(env_cb, "off") == 0) {
+            eng->cfg.enable_circuit_breaker = false;
+        } else if (env_cb[0] == '1' || std::strcmp(env_cb, "true") == 0 || std::strcmp(env_cb, "on") == 0) {
+            eng->cfg.enable_circuit_breaker = true;
+        }
+    }
 
     eng->resolved_mode = llama_saguaro_resolve_overlap_mode(eng->cfg.overlap_mode);
     eng->draft_fn      = draft_fn;
@@ -412,6 +640,21 @@ void llama_saguaro_reset(struct llama_saguaro_engine * engine) {
         engine->shards[s].lru.clear();
     }
     engine->active_entries.store(0u, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(engine->accept_mu);
+        engine->rolling_hits_mask  = 0u;
+        engine->rolling_pos        = 0u;
+        engine->rolling_count      = 0u;
+        engine->breaker_open       = false;
+        engine->breaker_cooldown   = 0u;
+        engine->breaker_probe_rem  = 0u;
+        engine->ema_hit_step_us    = 0.0;
+        engine->ema_miss_step_us   = 0.0;
+        engine->latency_obs_hits   = 0u;
+        engine->latency_obs_misses = 0u;
+        engine->ema_baseline_us    = 0.0;
+        engine->baseline_obs       = 0u;
+    }
 }
 
 bool llama_saguaro_put(
@@ -486,18 +729,84 @@ bool llama_saguaro_lookup(
     const saguaro_key key{ prefix_hash, verified_len, accepted_last_token };
     if (saguaro_lookup_shard_only(engine, key, out_tree)) {
         engine->cache_hits.fetch_add(1, std::memory_order_relaxed);
+        engine->observe_lookup_outcome(true);
         return true;
     }
     if (verified_len != 0) {
         const saguaro_key post_key{ prefix_hash, 0, accepted_last_token };
         if (saguaro_lookup_shard_only(engine, post_key, out_tree)) {
             engine->cache_hits.fetch_add(1, std::memory_order_relaxed);
+            engine->observe_lookup_outcome(true);
             return true;
         }
     }
 
     engine->cache_misses.fetch_add(1, std::memory_order_relaxed);
     engine->host_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    engine->observe_lookup_outcome(false);
+    return false;
+}
+
+bool llama_saguaro_lookup_outcome(
+        struct llama_saguaro_engine * engine,
+        int64_t                            anchor_pos,
+        const llama_token           * tail_prefix,
+        size_t                             n_tail_prefix,
+        size_t                             total_prefix_len,
+        uint64_t                           fallback_pre_hash,
+        int32_t                            fallback_verified_len,
+        llama_token                   accepted_last_token,
+        int32_t                            draft_step_horizon,
+        llama_saguaro_tree          * out_tree) {
+    if (!engine || !out_tree) {
+        return false;
+    }
+    engine->lookups.fetch_add(1, std::memory_order_relaxed);
+
+    if (tail_prefix && n_tail_prefix > 0u) {
+        if (anchor_pos >= 0) {
+            const uint64_t ahash = llama_saguaro_hash_anchor_outcome(
+                    anchor_pos, tail_prefix, n_tail_prefix, draft_step_horizon);
+            const saguaro_key akey{ ahash, 0, accepted_last_token };
+            if (saguaro_lookup_shard_only(engine, akey, out_tree)) {
+                engine->cache_hits.fetch_add(1, std::memory_order_relaxed);
+                engine->observe_lookup_outcome(true);
+                return true;
+            }
+            if (draft_step_horizon != 0) {
+                const uint64_t ahash0 = llama_saguaro_hash_anchor_outcome(
+                        anchor_pos, tail_prefix, n_tail_prefix, 0);
+                const saguaro_key akey0{ ahash0, 0, accepted_last_token };
+                if (saguaro_lookup_shard_only(engine, akey0, out_tree)) {
+                    engine->cache_hits.fetch_add(1, std::memory_order_relaxed);
+                    engine->observe_lookup_outcome(true);
+                    return true;
+                }
+            }
+        }
+
+        const size_t eff_len = (total_prefix_len > 0u) ? total_prefix_len : n_tail_prefix;
+        const uint64_t post_hash = llama_saguaro_hash_prefix_window(tail_prefix, n_tail_prefix, eff_len);
+        const saguaro_key post_key{ post_hash, 0, accepted_last_token };
+        if (saguaro_lookup_shard_only(engine, post_key, out_tree)) {
+            engine->cache_hits.fetch_add(1, std::memory_order_relaxed);
+            engine->observe_lookup_outcome(true);
+            return true;
+        }
+    }
+
+    if (fallback_pre_hash != 0u) {
+        const saguaro_key pre_key{ fallback_pre_hash, fallback_verified_len, accepted_last_token };
+        if (saguaro_lookup_shard_only(engine, pre_key, out_tree)) {
+            engine->cache_hits.fetch_add(1, std::memory_order_relaxed);
+            engine->observe_lookup_outcome(true);
+            return true;
+        }
+    }
+
+    engine->cache_misses.fetch_add(1, std::memory_order_relaxed);
+    engine->host_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    engine->observe_lookup_outcome(false);
     return false;
 }
 
@@ -509,47 +818,52 @@ bool llama_saguaro_lookup_prefix(
         int32_t                            fallback_verified_len,
         llama_token                   accepted_last_token,
         llama_saguaro_tree          * out_tree) {
-    if (!engine || !out_tree) {
-        return false;
-    }
-    engine->lookups.fetch_add(1, std::memory_order_relaxed);
-
-    if (full_prefix && n_full_prefix > 0u) {
-        const uint64_t post_hash = llama_saguaro_hash_prefix(full_prefix, n_full_prefix);
-        const saguaro_key post_key{ post_hash, 0, accepted_last_token };
-        if (saguaro_lookup_shard_only(engine, post_key, out_tree)) {
-            engine->cache_hits.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-    }
-
-    if (fallback_pre_hash != 0u) {
-        const saguaro_key pre_key{ fallback_pre_hash, fallback_verified_len, accepted_last_token };
-        if (saguaro_lookup_shard_only(engine, pre_key, out_tree)) {
-            engine->cache_hits.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-    }
-
-    engine->cache_misses.fetch_add(1, std::memory_order_relaxed);
-    engine->host_fallbacks.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    return llama_saguaro_lookup_outcome(
+            engine,
+            /*anchor_pos=*/ -1,
+            full_prefix,
+            n_full_prefix,
+            n_full_prefix,
+            fallback_pre_hash,
+            fallback_verified_len,
+            accepted_last_token,
+            /*draft_step_horizon=*/ 0,
+            out_tree);
 }
 
-bool llama_saguaro_prefetch_async(
+bool llama_saguaro_prefetch_outcome_async(
         struct llama_saguaro_engine        * engine,
-        const llama_token                  * prefix,
-        int32_t                                   n_prefix,
+        int64_t                                   anchor_pos,
+        const llama_token                  * tail_prefix,
+        int32_t                                   n_tail_prefix,
+        size_t                                    total_prefix_len,
         const llama_token                  * current_draft,
         int32_t                                   n_draft,
+        int32_t                                   draft_step_horizon,
         const llama_saguaro_candidate_alt  * alts,
         int32_t                                   n_alts) {
-    if (!engine || !engine->draft_fn || !prefix || n_prefix <= 0) {
+    if (!engine || !engine->draft_fn || !tail_prefix || n_tail_prefix <= 0) {
         return false;
     }
+
+    int32_t eff_fanout = 0;
+    {
+        std::lock_guard<std::mutex> lk(engine->accept_mu);
+        eff_fanout = engine->current_effective_fanout_locked();
+    }
+    if (eff_fanout <= 0) {
+        engine->prefetch_throttled.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
     const int32_t nd = (current_draft && n_draft > 0) ? n_draft : 0;
+    const int32_t max_b = std::min<int32_t>(engine->cfg.fanout_branches, eff_fanout);
 
     // Build ranked top-B verification outcomes (deduplicated by (verified_len, token)).
+    // Prioritize:
+    //   - Outcome 0: Full-accept (n_accepted == n_draft, either explicit bonus prediction or
+    //     spine-seeded from draft[nd - 1] which populates the bonus-shifted entry)
+    //   - Outcomes 1..B-1: Highest-probability partial-accept / correction-token alternatives
     std::vector<llama_saguaro_candidate_alt> ranked;
     ranked.reserve(static_cast<size_t>(std::max<int32_t>(0, n_alts)) + static_cast<size_t>(nd) + 2u);
 
@@ -574,11 +888,35 @@ bool llama_saguaro_prefetch_async(
             });
     }
 
-    // Fill any remaining fan-out budget with default geometric outcomes derived from current_draft,
-    // prioritizing full-draft acceptance (k = nd) down to partial acceptances (k = 1).
-    if (nd > 0 && static_cast<int32_t>(ranked.size()) < engine->cfg.fanout_branches) {
+    // Ensure full-accept spine seed (vlen = nd - 1, token = draft[nd - 1]) is included so
+    // bonus-shifted full-accept hits even without an explicit bonus prediction alt.
+    if (nd > 0) {
+        bool has_full_alt = false;
+        for (const auto & r : ranked) {
+            if (r.verified_len == nd) {
+                has_full_alt = true;
+                break;
+            }
+        }
+        if (!has_full_alt) {
+            const llama_saguaro_candidate_alt full_seed{ nd - 1, current_draft[nd - 1], 1.0f };
+            bool already = false;
+            for (const auto & r : ranked) {
+                if (r.verified_len == full_seed.verified_len && r.token == full_seed.token) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                ranked.insert(ranked.begin(), full_seed);
+            }
+        }
+    }
+
+    // Fill any remaining fan-out budget with geometric partial-accept outcomes from current_draft.
+    if (nd > 0 && static_cast<int32_t>(ranked.size()) < max_b) {
         for (int32_t k = nd; k >= 1; --k) {
-            if (static_cast<int32_t>(ranked.size()) >= engine->cfg.fanout_branches) {
+            if (static_cast<int32_t>(ranked.size()) >= max_b) {
                 break;
             }
             const float w = static_cast<float>(k) / static_cast<float>(nd);
@@ -587,17 +925,27 @@ bool llama_saguaro_prefetch_async(
     }
 
     if (ranked.empty()) {
-        add_unique(0, prefix[n_prefix - 1], 1.0f);
+        add_unique(0, tail_prefix[n_tail_prefix - 1], 1.0f);
     }
 
-    if (static_cast<int32_t>(ranked.size()) > engine->cfg.fanout_branches) {
-        ranked.resize(static_cast<size_t>(engine->cfg.fanout_branches));
+    if (static_cast<int32_t>(ranked.size()) > max_b) {
+        ranked.resize(static_cast<size_t>(max_b));
     }
+
+    // Keep only the trailing kMaxPrefixWindow tokens for O(1) memory & copy time.
+    const size_t n_in      = static_cast<size_t>(n_tail_prefix);
+    const size_t keep_n    = std::min<size_t>(n_in, kMaxPrefixWindow);
+    const size_t start_off = n_in - keep_n;
+    const size_t eff_total = (total_prefix_len >= n_in) ? total_prefix_len : n_in;
 
     saguaro_prefetch_job job;
-    job.gen         = engine->active_gen.fetch_add(1, std::memory_order_acq_rel) + 1u;
-    job.prefix_hash = llama_saguaro_hash_prefix(prefix, static_cast<size_t>(n_prefix));
-    job.prefix.assign(prefix, prefix + n_prefix);
+    job.gen                   = engine->active_gen.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    job.prefix_hash           = llama_saguaro_hash_prefix_window(tail_prefix + start_off, keep_n, eff_total);
+    job.anchor_pos            = anchor_pos;
+    job.base_prefix_len       = eff_total;
+    job.draft_step_horizon    = draft_step_horizon;
+    job.max_branches_override = max_b;
+    job.prefix.assign(tail_prefix + start_off, tail_prefix + n_in);
     if (nd > 0) {
         job.draft.assign(current_draft, current_draft + nd);
     }
@@ -620,6 +968,27 @@ bool llama_saguaro_prefetch_async(
     }
     engine->work_cv.notify_one();
     return true;
+}
+
+bool llama_saguaro_prefetch_async(
+        struct llama_saguaro_engine        * engine,
+        const llama_token                  * prefix,
+        int32_t                                   n_prefix,
+        const llama_token                  * current_draft,
+        int32_t                                   n_draft,
+        const llama_saguaro_candidate_alt  * alts,
+        int32_t                                   n_alts) {
+    return llama_saguaro_prefetch_outcome_async(
+            engine,
+            /*anchor_pos=*/ -1,
+            prefix,
+            n_prefix,
+            (n_prefix > 0) ? static_cast<size_t>(n_prefix) : 0u,
+            current_draft,
+            n_draft,
+            /*draft_step_horizon=*/ 0,
+            alts,
+            n_alts);
 }
 
 void llama_saguaro_cancel_prefetch(struct llama_saguaro_engine * engine) {
@@ -654,6 +1023,42 @@ void llama_saguaro_observe_accept(
     engine->accept_rate_ema = 0.75 * engine->accept_rate_ema + 0.25 * obs;
 }
 
+void llama_saguaro_observe_step_latency(
+        struct llama_saguaro_engine * engine,
+        double                             step_latency_us,
+        bool                               was_hit) {
+    if (!engine || !std::isfinite(step_latency_us) || step_latency_us <= 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(engine->accept_mu);
+    if (engine->breaker_open && engine->breaker_cooldown > 0u) {
+        // Breaker closed to prefetch -> clean baseline step latency measurement!
+        engine->ema_baseline_us = (engine->baseline_obs == 0u)
+            ? step_latency_us
+            : (0.80 * engine->ema_baseline_us + 0.20 * step_latency_us);
+        engine->baseline_obs++;
+        return;
+    }
+    if (was_hit) {
+        engine->ema_hit_step_us = (engine->latency_obs_hits == 0u)
+            ? step_latency_us
+            : (0.80 * engine->ema_hit_step_us + 0.20 * step_latency_us);
+        engine->latency_obs_hits++;
+    } else {
+        engine->ema_miss_step_us = (engine->latency_obs_misses == 0u)
+            ? step_latency_us
+            : (0.80 * engine->ema_miss_step_us + 0.20 * step_latency_us);
+        engine->latency_obs_misses++;
+        if (engine->baseline_obs < 4u) {
+            // Seed initial baseline from earliest steps before overhead accumulates.
+            engine->ema_baseline_us = (engine->baseline_obs == 0u)
+                ? step_latency_us
+                : (0.75 * engine->ema_baseline_us + 0.25 * step_latency_us);
+            engine->baseline_obs++;
+        }
+    }
+}
+
 void llama_saguaro_get_stats(
         const struct llama_saguaro_engine * engine,
         llama_saguaro_stats               * out_stats) {
@@ -673,8 +1078,15 @@ void llama_saguaro_get_stats(
     out_stats->active_cache_entries = engine->active_entries.load(std::memory_order_relaxed);
     out_stats->max_cache_entries    = engine->cfg.max_cache_entries;
     out_stats->resolved_mode        = engine->resolved_mode;
+    out_stats->circuit_breaker_trips = engine->circuit_breaker_trips.load(std::memory_order_relaxed);
+    out_stats->prefetch_throttled    = engine->prefetch_throttled.load(std::memory_order_relaxed);
     {
-        std::lock_guard<std::mutex> lk(const_cast<std::mutex &>(engine->accept_mu));
+        std::lock_guard<std::mutex> lk(engine->accept_mu);
         out_stats->accept_rate_ema = engine->accept_rate_ema;
+        out_stats->rolling_hit_rate = (engine->rolling_count > 0u)
+            ? (static_cast<double>(popcount16(engine->rolling_hits_mask)) / static_cast<double>(engine->rolling_count))
+            : 0.0;
+        out_stats->effective_fanout_branches = engine->current_effective_fanout_locked();
+        out_stats->circuit_breaker_open      = engine->breaker_open;
     }
 }

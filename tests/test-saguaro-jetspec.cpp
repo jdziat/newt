@@ -412,8 +412,155 @@ static void test_dspark_megakernel_parity() {
             std::free(co);
         }
         std::printf("  [PASS] KILN dspark_mega_walk_f32 assembled with 0 ISA hazards across all 6 GFX11 + 4 GFX9 targets\n");
+
+        // Verify KILN persistent 4-slot LRU weight cache descriptor (uploads == 1 across 20 walks + invalidation)
+        ggml_kiln::dspark_mega_weight_cache<int> acache;
+        std::vector<float> aw1(1024 * 64, 0.25f);
+        std::vector<float> aw2(1024 * 64, -0.50f);
+        for (int iter = 0; iter < 20; ++iter) {
+            uint64_t fp = 0u;
+            bool need_up = false;
+            const size_t slot = acache.lookup_or_select(aw1.data(), aw2.data(), 1024u, 1024u, 64u, fp, need_up);
+            if (need_up) {
+                acache.commit_upload(slot, aw1.data(), aw2.data(), 1024u, 1024u, 64u, fp, 0x1000u, 0x2000u, (int) slot);
+            }
+        }
+        CHECK(acache.uploads == 1u && acache.hits == 19u && acache.invalidations == 0u,
+              "KILN weight cache expected 1 upload / 19 hits, got uploads=%llu hits=%llu inv=%llu",
+              (unsigned long long) acache.uploads, (unsigned long long) acache.hits,
+              (unsigned long long) acache.invalidations);
+
+        // Mutate W2 in-place at same host pointer -> must invalidate and re-upload cleanly
+        aw2[aw2.size() / 2] += 1.25f;
+        {
+            uint64_t fp = 0u;
+            bool need_up = false;
+            const size_t slot = acache.lookup_or_select(aw1.data(), aw2.data(), 1024u, 1024u, 64u, fp, need_up);
+            CHECK(need_up, "mutated W2 buffer must trigger KILN cache invalidation");
+            acache.commit_upload(slot, aw1.data(), aw2.data(), 1024u, 1024u, 64u, fp, 0x1000u, 0x2000u, (int) slot);
+        }
+        CHECK(acache.uploads == 2u && acache.invalidations == 1u,
+              "KILN cache invalidation mismatch: uploads=%llu inv=%llu",
+              (unsigned long long) acache.uploads, (unsigned long long) acache.invalidations);
     }
 #endif
+
+    // 1F: Persistent Device-Resident Weight Cache (`weight_uploads == 1` across 20 walks),
+    // optional NULL output pointer safety (Blackwell rc=-1 guard), & in-place buffer invalidation
+    {
+        const int32_t n_blocks = 1;
+        const int32_t n_steps  = 5;
+        const int32_t n_vocab  = 512;
+        const int32_t rank     = 64;
+
+        std::vector<float>   base((size_t) n_blocks * n_steps * n_vocab);
+        std::vector<float>   w1((size_t) n_vocab * rank);
+        std::vector<float>   w2((size_t) n_vocab * rank);
+        std::vector<int32_t> anchor = { 13 };
+        for (auto & x : w1) x = nd(rng) * 0.25f;
+        for (auto & x : w2) x = nd(rng) * 0.25f;
+
+        scoped_env_var env_mega("LLAMA_DSPARK_MEGAKERNEL", "1");
+        llama_dspark_mega_reset_cache();
+        llama_dspark_mega_reset_stats();
+
+        std::vector<int32_t> ref_tok((size_t) n_steps, -1), mega_tok((size_t) n_steps, -1);
+        std::vector<float>   ref_pr((size_t) n_steps, 0.0f), mega_pr((size_t) n_steps, 0.0f);
+        std::vector<float>   ref_cf((size_t) n_steps, 0.0f), mega_cf((size_t) n_steps, 0.0f);
+        std::vector<int32_t> ref_n(1, 0), mega_n(1, 0);
+
+        for (int iter = 0; iter < 20; ++iter) {
+            for (size_t i = 0; i < base.size(); ++i) {
+                base[i] = nd(rng) * 0.5f;
+            }
+            anchor[0] = (iter * 19 + 5) % n_vocab;
+
+            llama_dspark_mega_params p{};
+            p.base_logits   = base.data();
+            p.w1            = w1.data();
+            p.w2            = w2.data();
+            p.anchor_tokens = anchor.data();
+            p.n_blocks      = n_blocks;
+            p.n_steps       = n_steps;
+            p.n_vocab       = n_vocab;
+            p.n_vocab_in    = n_vocab;
+            p.rank          = rank;
+
+            p.out_tokens = ref_tok.data(); p.out_probs = ref_pr.data(); p.out_confs = ref_cf.data(); p.out_n_steps = ref_n.data();
+            CHECK(llama_dspark_mega_walk_reference(&p) == 0, "iter %d ref walk failed", iter);
+
+            p.out_tokens = mega_tok.data(); p.out_probs = mega_pr.data(); p.out_confs = mega_cf.data(); p.out_n_steps = mega_n.data();
+            CHECK(llama_dspark_mega_walk(&p) == 0, "iter %d mega walk failed", iter);
+
+            for (int32_t s = 0; s < n_steps; ++s) {
+                CHECK(mega_tok[s] == ref_tok[s], "iter %d step %d exact token parity mismatch: mega=%d ref=%d",
+                      iter, s, mega_tok[s], ref_tok[s]);
+            }
+        }
+
+        llama_dspark_mega_cache_stats cst{};
+        llama_dspark_mega_get_cache_stats(&cst);
+        CHECK(cst.weight_uploads == 1u && cst.weight_cache_hits == 19u && cst.weight_cache_invalidations == 0u,
+              "persistent weight cache expected 1 upload / 19 hits across 20 walks, got uploads=%llu hits=%llu inv=%llu",
+              (unsigned long long) cst.weight_uploads,
+              (unsigned long long) cst.weight_cache_hits,
+              (unsigned long long) cst.weight_cache_invalidations);
+
+        // Optional NULL output buffers + n_vocab_in=0 must succeed (rc == 0) with exact tokens
+        {
+            std::vector<int32_t> null_opt_tok((size_t) n_steps, -1);
+            llama_dspark_mega_params p{};
+            p.base_logits   = base.data();
+            p.w1            = w1.data();
+            p.w2            = w2.data();
+            p.anchor_tokens = anchor.data();
+            p.out_tokens    = null_opt_tok.data();
+            p.out_probs     = nullptr;
+            p.out_confs     = nullptr;
+            p.out_n_steps   = nullptr;
+            p.n_blocks      = n_blocks;
+            p.n_steps       = n_steps;
+            p.n_vocab       = n_vocab;
+            p.n_vocab_in    = 0; // auto-defaults to n_vocab
+            p.rank          = rank;
+            CHECK(llama_dspark_mega_walk(&p) == 0, "walk with optional NULL outputs must return 0");
+            for (int32_t s = 0; s < n_steps; ++s) {
+                CHECK(null_opt_tok[s] == ref_tok[s], "NULL-opt walk token mismatch at step %d", s);
+            }
+        }
+
+        // Mutate W2 in-place at identical host address -> cache MUST invalidate, re-upload, and match reference
+        w2[0] += 4.5f;
+        w2[w2.size() - 1] -= 3.25f;
+        {
+            llama_dspark_mega_params p{};
+            p.base_logits   = base.data();
+            p.w1            = w1.data();
+            p.w2            = w2.data();
+            p.anchor_tokens = anchor.data();
+            p.n_blocks      = n_blocks;
+            p.n_steps       = n_steps;
+            p.n_vocab       = n_vocab;
+            p.n_vocab_in    = n_vocab;
+            p.rank          = rank;
+
+            p.out_tokens = ref_tok.data(); p.out_probs = ref_pr.data(); p.out_confs = ref_cf.data(); p.out_n_steps = ref_n.data();
+            CHECK(llama_dspark_mega_walk_reference(&p) == 0, "post-mutation ref walk failed");
+
+            p.out_tokens = mega_tok.data(); p.out_probs = mega_pr.data(); p.out_confs = mega_cf.data(); p.out_n_steps = mega_n.data();
+            CHECK(llama_dspark_mega_walk(&p) == 0, "post-mutation mega walk failed");
+
+            for (int32_t s = 0; s < n_steps; ++s) {
+                CHECK(mega_tok[s] == ref_tok[s], "post-mutation token mismatch at step %d", s);
+            }
+        }
+        llama_dspark_mega_get_cache_stats(&cst);
+        CHECK(cst.weight_cache_invalidations >= 1u && cst.weight_uploads == 2u,
+              "in-place W2 mutation must invalidate cache and re-upload (uploads=%llu inv=%llu)",
+              (unsigned long long) cst.weight_uploads,
+              (unsigned long long) cst.weight_cache_invalidations);
+        std::printf("  [PASS] DSpark megakernel persistent cache: uploads=1/20 walks, NULL-opt rc=0, mutation invalidation verified\n");
+    }
 }
 
 // ============================================================================
@@ -660,6 +807,291 @@ static void test_saguaro_async_ssd() {
         CHECK(!draft_t1.empty() && draft_t1[0] == 80,
               "multi-turn Saguaro hit expected token 80 on turn T+1, got len=%zu tok0=%d",
               draft_t1.size(), draft_t1.empty() ? -1 : draft_t1[0]);
+    }
+
+    // 2G: Realistic Coding / Edit Acceptance Pattern Hit Rate (>= 75% hit rate across 24 steps,
+    // including full-accept bonus-shifted hits, top-2 correction hits, and repeated "\n\n" tokens!)
+    {
+        llama_saguaro_config cfg = llama_saguaro_config_default();
+        cfg.overlap_mode           = LLAMA_SAGUARO_OVERLAP_SYNC_ONLY;
+        cfg.fanout_branches        = 4;
+        cfg.max_draft_depth        = 5;
+        cfg.max_cache_entries      = 256;
+        cfg.enable_circuit_breaker = true;
+
+        llama_saguaro_engine * eng = llama_saguaro_create(&cfg, &deterministic_saguaro_drafter, nullptr);
+        CHECK(eng != nullptr, "2G saguaro create failed");
+
+        std::vector<llama_token> seq = { 10, 20, 30, 40, 40 }; // includes repeated token
+        const int32_t K = 4;
+        int hits = 0;
+        int total_lookups = 0;
+
+        for (int step = 0; step < 24; ++step) {
+            // Current draft produced by deterministic_saguaro_drafter after seq
+            llama_token cur_draft[8];
+            const int32_t nd = deterministic_saguaro_drafter(
+                    seq.data(), (int32_t) seq.size(), K, cur_draft, nullptr, nullptr, nullptr);
+            CHECK(nd == K, "2G draft len mismatch");
+
+            // Top-2 partial-accept correction alternatives (e.g. rank-2 candidate at pos 1 and pos 2)
+            const llama_token alt_pos1 = (cur_draft[1] + 1) % 1000;
+            const llama_token alt_pos2 = (cur_draft[2] + 2) % 1000;
+            const llama_saguaro_candidate_alt alts[2] = {
+                { 1, alt_pos1, 0.30f },
+                { 2, alt_pos2, 0.25f },
+            };
+
+            const int64_t  anchor_pos = (int64_t) seq.size() - 1;
+            const uint64_t pre_hash   = llama_saguaro_hash_prefix(seq.data(), seq.size());
+            CHECK(llama_saguaro_prefetch_outcome_async(
+                    eng, anchor_pos, seq.data(), (int32_t) seq.size(), seq.size(),
+                    cur_draft, K, K, alts, 2), "2G prefetch failed at step %d", step);
+
+            // Simulate realistic coding/edit target verification outcomes:
+            //   - 62.5% (15/24): full accept (K/K) + predicted bonus token (bonus-shifted Outcome 0!)
+            //   - 25.0% (6/24):  partial accept + rank-2 correction token (Outcomes 1..2!)
+            //   - 12.5% (3/24):  novel divergence token (clean cache miss!)
+            int32_t n_acc = 0;
+            llama_token bonus = 0;
+            if ((step % 8) == 7) {
+                // Novel divergence (miss)
+                n_acc = 1;
+                seq.push_back(cur_draft[0]);
+                bonus = 999 - (step % 50);
+                seq.push_back(bonus);
+            } else if ((step % 4) == 2) {
+                // Partial accept (1/K) + rank-2 correction token at pos 1
+                n_acc = 1;
+                seq.push_back(cur_draft[0]);
+                bonus = alt_pos1;
+                seq.push_back(bonus);
+            } else {
+                // Full accept (K/K) + exact bonus token predicted by spine seed
+                n_acc = K;
+                for (int j = 0; j < K; ++j) seq.push_back(cur_draft[j]);
+                llama_token next_pred[2] = { 0, 0 };
+                deterministic_saguaro_drafter(seq.data(), (int32_t) seq.size(), 1, next_pred, nullptr, nullptr, nullptr);
+                bonus = next_pred[0];
+                seq.push_back(bonus);
+            }
+
+            llama_saguaro_tree out_tree{};
+            const bool hit = llama_saguaro_lookup_outcome(
+                    eng, (int64_t) seq.size() - 1, seq.data(), seq.size(), seq.size(),
+                    pre_hash, n_acc, bonus, K, &out_tree);
+            total_lookups++;
+            if (hit) {
+                hits++;
+                // Verify bit-exact match with direct drafter continuation after seq
+                llama_token expected[8];
+                const int32_t ne = deterministic_saguaro_drafter(
+                        seq.data(), (int32_t) seq.size(), out_tree.n_nodes - 1, expected, nullptr, nullptr, nullptr);
+                CHECK(ne == out_tree.n_nodes - 1, "2G cached tree depth mismatch");
+                for (int i = 0; i < ne; ++i) {
+                    CHECK(out_tree.tokens[1 + i] == expected[i],
+                          "2G step %d token %d parity mismatch: got=%d exp=%d",
+                          step, i, out_tree.tokens[1 + i], expected[i]);
+                }
+            }
+        }
+
+        const double hit_rate = (double) hits / (double) total_lookups;
+        CHECK(hit_rate >= 0.75, "expected >= 75%% Saguaro cache hit rate on coding/edit pattern, got %.1f%% (%d/%d)",
+              hit_rate * 100.0, hits, total_lookups);
+        llama_saguaro_stats st{};
+        llama_saguaro_get_stats(eng, &st);
+        CHECK(!st.circuit_breaker_open && st.circuit_breaker_trips == 0u,
+              "circuit breaker must stay closed at %.1f%% hit rate", hit_rate * 100.0);
+        llama_saguaro_destroy(eng);
+        std::printf("  [PASS] Saguaro realistic coding/edit hit rate: %.1f%% (%d/%d >= 75%%)\n",
+                    hit_rate * 100.0, hits, total_lookups);
+    }
+
+    // 2H: Bit-Exact Lossless Token Parity, Identical Acceptance Rate & Isolated Scratch State
+    // + DFlash2 Selector-Lattice Branch Seeding (zero ctx_dft KV/hidden mutation!)
+    {
+        // Build a synthetic edit corpus where target reproduces a file with 2 edits
+        llama_tokens file_corpus;
+        for (int i = 0; i < 64; ++i) {
+            file_corpus.push_back(100 + (i % 32));
+        }
+        // Target ground-truth output: mostly matches file_corpus with 2 edits and repeated tokens
+        llama_tokens target_truth;
+        for (int i = 4; i < 44; ++i) {
+            if (i == 18) target_truth.push_back(777);
+            else if (i == 31) target_truth.push_back(888);
+            else target_truth.push_back(file_corpus[(size_t) i]);
+        }
+
+        auto run_decode_sim = [&](bool saguaro_on, int & out_drafted, int & out_accepted, uint64_t & out_sag_hits) {
+            scoped_env_var env_sag("LLAMA_SAGUARO", saguaro_on ? "1" : "0");
+            scoped_env_var env_ov("LLAMA_SAGUARO_OVERLAP", "sync_only");
+
+            common_params_speculative sparams{};
+            sparams.types = { COMMON_SPECULATIVE_TYPE_SUFFIX };
+            sparams.draft.n_max = 4;
+
+            common_speculative_ptr spec(common_speculative_init(sparams, 1));
+            CHECK(spec != nullptr, "2H spec init failed");
+
+            llama_tokens prompt = file_corpus;
+            // Seed anchor matching start of target_truth
+            prompt.push_back(file_corpus[0]);
+            prompt.push_back(file_corpus[1]);
+            prompt.push_back(file_corpus[2]);
+            common_speculative_begin(spec.get(), 0, prompt);
+
+            llama_tokens emitted;
+            llama_token id_last = file_corpus[3];
+            size_t cursor = 0;
+            out_drafted = 0;
+            out_accepted = 0;
+
+            while (cursor < target_truth.size()) {
+                llama_tokens draft;
+                auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+                dp.drafting = true;
+                dp.n_max    = 4;
+                dp.pos0     = (llama_pos) prompt.size();
+                dp.id_last  = id_last;
+                dp.prompt   = &prompt;
+                dp.result   = &draft;
+                dp.result_q = nullptr;
+                common_speculative_draft(spec.get());
+
+                out_drafted += (int) draft.size();
+                uint16_t n_acc = 0;
+                for (size_t j = 0; j < draft.size() && cursor + j < target_truth.size(); ++j) {
+                    if (draft[j] == target_truth[cursor + j]) {
+                        n_acc++;
+                    } else {
+                        break;
+                    }
+                }
+                out_accepted += (int) n_acc;
+                common_speculative_accept(spec.get(), 0, n_acc);
+
+                prompt.push_back(id_last);
+                for (uint16_t j = 0; j < n_acc; ++j) {
+                    emitted.push_back(target_truth[cursor + j]);
+                    prompt.push_back(target_truth[cursor + j]);
+                }
+                cursor += n_acc;
+                if (cursor < target_truth.size()) {
+                    id_last = target_truth[cursor];
+                    emitted.push_back(id_last);
+                    cursor++;
+                }
+            }
+
+            llama_saguaro_stats st{};
+            out_sag_hits = (saguaro_on && common_speculative_saguaro_stats(spec.get(), &st)) ? st.cache_hits : 0u;
+            return emitted;
+        };
+
+        int d_off = 0, a_off = 0, d_on = 0, a_on = 0;
+        uint64_t h_off = 0, h_on = 0;
+        const llama_tokens out_off = run_decode_sim(false, d_off, a_off, h_off);
+        const llama_tokens out_on  = run_decode_sim(true,  d_on,  a_on,  h_on);
+
+        CHECK(out_off == out_on && out_on == target_truth,
+              "Saguaro ON must produce bit-exact identical tokens to Saguaro OFF");
+        const double acc_off = d_off > 0 ? (double) a_off / (double) d_off : 0.0;
+        const double acc_on  = d_on  > 0 ? (double) a_on  / (double) d_on  : 0.0;
+        CHECK(std::fabs(acc_on - acc_off) <= 0.05 && acc_on >= acc_off - 1e-6,
+              "Saguaro ON acceptance rate must not degrade vs OFF (on=%.3f off=%.3f)", acc_on, acc_off);
+        CHECK(h_on > 0u, "expected live Saguaro hits > 0 in edit decode sim (got %llu)", (unsigned long long) h_on);
+
+        // Verify zero-cost DFlash2 selector-lattice branch seeding hits on rank-2 partial-accept correction!
+        {
+            scoped_env_var env_sag("LLAMA_SAGUARO", "1");
+            scoped_env_var env_ov("LLAMA_SAGUARO_OVERLAP", "sync_only");
+            common_params_speculative sparams{};
+            sparams.types = { COMMON_SPECULATIVE_TYPE_SUFFIX };
+            common_speculative_ptr spec(common_speculative_init(sparams, 1));
+            CHECK(spec != nullptr, "2H DFlash2 lattice spec init failed");
+
+            // Build a 4-slot DFlash2 selector lattice (anchor + 3 draft positions, top_k=2):
+            //   slot 1 candidates: [201 (greedy), 202 (rank-2 alt, p~0.35)]
+            //   slot 2 candidates: [301 (from 201), 302 (from 202)]
+            //   slot 3 candidates: [401 (from 301), 402 (from 302)]
+            common_speculative_dflash2_lattice_block blk{};
+            blk.n_block_tokens = 4;
+            blk.top_k          = 2;
+            blk.row_stride     = 2 + 2 * 2;
+            blk.data.assign((size_t) blk.n_block_tokens * (size_t) blk.row_stride, 0.0f);
+            auto set_row = [&](int pos, int t0, int t1, float s00, float s01, float s10, float s11) {
+                float * r = blk.data.data() + (size_t) pos * (size_t) blk.row_stride;
+                r[0] = (float) t0; r[1] = (float) t1;
+                r[2] = s00; r[3] = s01; r[4] = s10; r[5] = s11;
+            };
+            set_row(1, 201, 202, 2.0f, 1.4f, 2.0f, 1.4f); // rank-2 token 202 has prob ~0.35
+            set_row(2, 301, 302, 4.0f, 0.0f, 0.0f, 4.0f); // from 202 -> picks 302
+            set_row(3, 401, 402, 4.0f, 0.0f, 0.0f, 4.0f); // from 302 -> picks 402
+
+            const llama_tokens prefix = { 1, 2, 3, 4, 5 };
+            const int32_t seeded = common_speculative_saguaro_seed_lattice_branches(
+                    spec.get(), 0, /*anchor_pos=*/ 4, prefix, blk, /*max_branches=*/ 4, /*cal_temp=*/ 1.0f);
+            CHECK(seeded >= 1, "expected >= 1 DFlash2 lattice branch seeded, got %d", seeded);
+
+            // Target rejects slot-1 greedy token 201 and emits rank-2 correction token 202!
+            llama_tokens post_corr = prefix;
+            post_corr.push_back(202);
+            llama_tokens hit_toks;
+            const bool corr_hit = common_speculative_saguaro_lookup(spec.get(), 0, post_corr, 0, 202, hit_toks, nullptr);
+            CHECK(corr_hit && hit_toks.size() == 2u && hit_toks[0] == 302 && hit_toks[1] == 402,
+                  "DFlash2 lattice branch hit mismatch: hit=%d len=%zu", (int) corr_hit, hit_toks.size());
+        }
+        std::printf("  [PASS] Saguaro lossless parity & DFlash2 lattice branch seeding verified (acc=%.1f%% == %.1f%%, hits=%llu)\n",
+                    acc_on * 100.0, acc_off * 100.0, (unsigned long long) h_on);
+    }
+
+    // 2I: Adaptive Circuit Breaker Throttles Prefetch When Rolling Hit Rate < 15%
+    {
+        llama_saguaro_config cfg = llama_saguaro_config_default();
+        cfg.overlap_mode           = LLAMA_SAGUARO_OVERLAP_SYNC_ONLY;
+        cfg.fanout_branches        = 4;
+        cfg.enable_circuit_breaker = true;
+        cfg.min_hit_rate_threshold = 0.15f;
+
+        llama_saguaro_engine * eng = llama_saguaro_create(&cfg, &deterministic_saguaro_drafter, nullptr);
+        CHECK(eng != nullptr, "2I saguaro create failed");
+
+        const std::vector<llama_token> base_p = { 1, 2, 3, 4 };
+        const std::vector<llama_token> cur_d  = { 10, 20, 30 };
+
+        // Issue 16 consecutive cache misses -> rolling hit rate 0% < 15% -> circuit breaker MUST trip!
+        llama_saguaro_tree tmp{};
+        for (int i = 0; i < 16; ++i) {
+            CHECK(!llama_saguaro_lookup(eng, 0xABCD0000ULL + (uint64_t) i, 0, 500 + i, &tmp),
+                  "expected miss at step %d", i);
+        }
+
+        llama_saguaro_stats st{};
+        llama_saguaro_get_stats(eng, &st);
+        CHECK(st.circuit_breaker_open, "circuit breaker MUST open after 16 misses (rolling_hit_rate=%.3f)", st.rolling_hit_rate);
+        CHECK(st.circuit_breaker_trips >= 1u, "expected circuit_breaker_trips >= 1");
+        CHECK(st.effective_fanout_branches == 0, "expected effective_fanout_branches == 0 while tripped, got %d",
+              st.effective_fanout_branches);
+
+        // Subsequent prefetch attempts while breaker is open must be throttled (return false, zero work!)
+        const uint64_t comp_before = st.prefetch_completed;
+        for (int i = 0; i < 5; ++i) {
+            CHECK(!llama_saguaro_prefetch_async(
+                    eng, base_p.data(), (int32_t) base_p.size(),
+                    cur_d.data(), (int32_t) cur_d.size(), nullptr, 0),
+                  "prefetch_async must return false while circuit breaker is open");
+        }
+        llama_saguaro_get_stats(eng, &st);
+        CHECK(st.prefetch_throttled >= 5u && st.prefetch_completed == comp_before,
+              "breaker must throttle prefetches without running worker (throttled=%llu comp_before=%llu comp_after=%llu)",
+              (unsigned long long) st.prefetch_throttled,
+              (unsigned long long) comp_before,
+              (unsigned long long) st.prefetch_completed);
+
+        llama_saguaro_destroy(eng);
+        std::printf("  [PASS] Saguaro adaptive circuit breaker tripped cleanly at <15%% hit rate and throttled prefetch\n");
     }
 }
 

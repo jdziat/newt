@@ -283,6 +283,21 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // (optional) zero-cost neural branch seeding into Saguaro cache from already-computed draft state
+    // (never mutates live ctx_dft KV or hidden-state buffers).
+    virtual int32_t seed_saguaro_branches(
+            llama_seq_id                /*seq_id*/,
+            llama_saguaro_engine * /*saguaro*/,
+            int64_t                     /*anchor_pos*/,
+            const llama_token    * /*tail_prefix*/,
+            size_t                      /*n_tail*/,
+            size_t                      /*total_len*/,
+            uint64_t                    /*pre_hash*/,
+            int32_t                     /*horizon*/,
+            int32_t                     /*max_branches*/) const {
+        return 0;
+    }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2723,6 +2738,168 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<llama_token> last_pred_child;
     common_token_recycle_tts recycle_tts;
 
+    // Isolated CPU snapshot of Block 0 selector lattice for zero-cost Saguaro branch seeding
+    // (read-only after draft(); never touches live ctx_dft KV or hidden-state buffers).
+    std::vector<common_speculative_dflash2_lattice_block> last_lattice_blk0;
+    float last_cal_temp = 1.0f;
+
+    static int32_t seed_lattice_branches_into_saguaro(
+            const common_speculative_dflash2_lattice_block & blk0,
+            llama_saguaro_engine                      * saguaro,
+            int64_t                                          anchor_pos,
+            const llama_token                         * tail_prefix,
+            size_t                                           n_tail,
+            size_t                                           total_len,
+            uint64_t                                         pre_hash,
+            int32_t                                          horizon,
+            int32_t                                          max_branches,
+            float                                            cal_temp) {
+        if (!saguaro || !tail_prefix || n_tail == 0u || max_branches <= 0 ||
+            blk0.n_block_tokens < 3 || blk0.top_k < 2 || blk0.data.empty()) {
+            return 0;
+        }
+        const int32_t L     = blk0.n_block_tokens;
+        const int32_t top_k = blk0.top_k;
+        const float   temp  = std::max(0.05f, cal_temp);
+
+        std::vector<llama_token> g_toks;
+        std::vector<int32_t>     g_k;
+        common_speculative_dflash2_greedy_tail_prob(blk0, temp, &g_toks, &g_k);
+        if ((int32_t) g_toks.size() < L - 1 || (int32_t) g_k.size() < L - 1) {
+            return 0;
+        }
+
+        struct branch_cand {
+            float       prob;
+            int32_t     pos;    // block slot index in [1 .. L - 2]
+            int32_t     k_idx;  // candidate rank index in row `pos`
+            llama_token tok;
+        };
+        std::vector<branch_cand> cands;
+        const int32_t max_pos = std::min<int32_t>(L - 2, 8);
+        cands.reserve((size_t) max_pos);
+
+        for (int32_t pos = 1; pos <= max_pos; ++pos) {
+            const int32_t prev_k = (pos == 1) ? 0 : g_k[(size_t) (pos - 2)];
+            const float * row    = blk0.data.data() + (size_t) pos * (size_t) blk0.row_stride;
+            const float * scores = row + top_k + (size_t) prev_k * (size_t) top_k;
+            const int32_t best_k = g_k[(size_t) (pos - 1)];
+
+            float s_max = scores[0];
+            for (int32_t k = 1; k < top_k; ++k) {
+                if (scores[k] > s_max) s_max = scores[k];
+            }
+            float sum_e = 0.0f;
+            int32_t alt_k = -1;
+            float   alt_s = -1e30f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                sum_e += std::exp((scores[k] - s_max) / temp);
+                if (k != best_k && scores[k] > alt_s && (llama_token) row[k] != g_toks[(size_t) (pos - 1)]) {
+                    alt_s = scores[k];
+                    alt_k = k;
+                }
+            }
+            if (alt_k >= 0 && sum_e > 0.0f) {
+                const float p_alt = std::exp((alt_s - s_max) / temp) / sum_e;
+                if (p_alt >= 0.06f) {
+                    cands.push_back({ p_alt, pos, alt_k, (llama_token) row[alt_k] });
+                }
+            }
+        }
+
+        if (cands.empty()) {
+            return 0;
+        }
+        std::sort(cands.begin(), cands.end(), [](const branch_cand & a, const branch_cand & b) {
+            return a.prob > b.prob;
+        });
+
+        const int32_t n_emit = std::min<int32_t>((int32_t) cands.size(), max_branches);
+        std::vector<llama_token> work_tail;
+        work_tail.reserve(n_tail + (size_t) L + 2u);
+        int32_t seeded = 0;
+
+        for (int32_t bi = 0; bi < n_emit; ++bi) {
+            const auto & bc = cands[(size_t) bi];
+            llama_saguaro_tree tree{};
+            tree.n_nodes             = 1;
+            tree.tokens[0]           = bc.tok;
+            tree.parents[0]          = -1;
+            tree.depths[0]           = 0;
+            tree.probs[0]            = 1.0f;
+            tree.verified_len        = bc.pos - 1;
+            tree.accepted_last_token = bc.tok;
+            tree.prefix_hash         = pre_hash;
+
+            int32_t pred_k = bc.k_idx;
+            for (int32_t j = bc.pos + 1; j < L && tree.n_nodes < LLAMA_SAGUARO_MAX_TREE_NODES; ++j) {
+                const float * row    = blk0.data.data() + (size_t) j * (size_t) blk0.row_stride;
+                const float * scores = row + top_k + (size_t) pred_k * (size_t) top_k;
+                int32_t next_k = 0;
+                float   s_max  = scores[0];
+                for (int32_t k = 1; k < top_k; ++k) {
+                    if (scores[k] > s_max) { s_max = scores[k]; next_k = k; }
+                }
+                float sum_e = 0.0f;
+                for (int32_t k = 0; k < top_k; ++k) {
+                    sum_e += std::exp((scores[k] - s_max) / temp);
+                }
+                const float p_next = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+                const int32_t idx = tree.n_nodes++;
+                tree.tokens[idx]  = (llama_token) row[next_k];
+                tree.parents[idx] = idx - 1;
+                tree.depths[idx]  = idx;
+                tree.probs[idx]   = std::clamp(p_next, 0.05f, 1.0f);
+                pred_k = next_k;
+            }
+
+            if (tree.n_nodes < 2) {
+                continue;
+            }
+
+            work_tail.assign(tail_prefix, tail_prefix + n_tail);
+            for (int32_t p = 0; p < bc.pos - 1; ++p) {
+                work_tail.push_back(g_toks[(size_t) p]);
+            }
+            work_tail.push_back(bc.tok);
+
+            const size_t   work_total = total_len + (size_t) bc.pos;
+            const uint64_t post_hash  = llama_saguaro_hash_prefix_window(
+                    work_tail.data(), work_tail.size(), work_total);
+            llama_saguaro_put(saguaro, post_hash, 0, bc.tok, &tree);
+            if (pre_hash != 0u) {
+                llama_saguaro_put(saguaro, pre_hash, bc.pos - 1, bc.tok, &tree);
+            }
+            if (anchor_pos >= 0) {
+                const uint64_t ahash = llama_saguaro_hash_anchor_outcome(
+                        anchor_pos + bc.pos, work_tail.data(), work_tail.size(), horizon);
+                if (ahash != post_hash) {
+                    llama_saguaro_put(saguaro, ahash, 0, bc.tok, &tree);
+                }
+            }
+            seeded++;
+        }
+        return seeded;
+    }
+
+    int32_t seed_saguaro_branches(
+            llama_seq_id                seq_id,
+            llama_saguaro_engine * saguaro,
+            int64_t                     anchor_pos,
+            const llama_token    * tail_prefix,
+            size_t                      n_tail,
+            size_t                      total_len,
+            uint64_t                    pre_hash,
+            int32_t                     horizon,
+            int32_t                     max_branches) const override {
+        if (seq_id < 0 || (size_t) seq_id >= last_lattice_blk0.size()) {
+            return 0;
+        }
+        return seed_lattice_branches_into_saguaro(
+                last_lattice_blk0[(size_t) seq_id], saguaro, anchor_pos,
+                tail_prefix, n_tail, total_len, pre_hash, horizon, max_branches, last_cal_temp);
+    }
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
@@ -2742,6 +2919,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         tts_obs_len.assign(n_seq, 0);
         last_root_tok.assign(n_seq, -1);
         last_pred_child.assign(n_seq, -1);
+        last_lattice_blk0.resize(n_seq);
 
         const int32_t n_blocks_cfg = std::clamp<int32_t>(params.draft.dflash2_blocks, 1, 4);
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
@@ -2774,6 +2952,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             tts_obs_len[seq_id]            = 0;
             last_root_tok[seq_id]          = -1;
             last_pred_child[seq_id]        = -1;
+            if ((size_t) seq_id < last_lattice_blk0.size()) {
+                last_lattice_blk0[(size_t) seq_id] = {};
+            }
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -3058,6 +3239,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
             auto blk0 = copy_lattice_block(lattice_0, i_block_beg[seq_id], n_block[seq_id], /*apply_remask_splice=*/true);
+            if ((size_t) seq_id < last_lattice_blk0.size()) {
+                last_lattice_blk0[(size_t) seq_id] = blk0;
+                last_cal_temp                      = cal_temp;
+            }
             if (n_blocks_cfg >= 2) {
                 std::vector<llama_token> g_toks;
                 const float p_tail = common_speculative_dflash2_greedy_tail_prob(blk0, cal_temp, &g_toks);
@@ -8030,12 +8215,18 @@ struct common_speculative {
     std::vector<llama_spmoe_prefetch_hints> spmoe_last_hints;
 
     // Saguaro Async Speculative Speculative Decoding (LLAMA_SAGUARO=1)
+    // Strictly isolated scratch suffix trees per sequence: never touches live ctx_dft KV,
+    // DSpark hidden states, or main-thread tier0_trees during async pre-speculation.
     bool saguaro_enabled = false;
     std::unique_ptr<llama_saguaro_engine, void (*)(llama_saguaro_engine *)> saguaro{
         nullptr, &llama_saguaro_destroy
     };
+    std::vector<std::unique_ptr<llama_suffix_tree, void (*)(llama_suffix_tree *)>> saguaro_scratch_trees;
     std::vector<bool>     saguaro_last_used;
     std::vector<int32_t>  saguaro_last_verified_len;
+    std::vector<uint64_t> saguaro_last_pre_hash;
+    std::vector<int64_t>  saguaro_last_step_us;
+    std::atomic<int32_t>  saguaro_active_seq{0};
     std::mutex            saguaro_cb_mu;
 
     // JetSpec++ Causal Parallel Tree Drafter + inter-block foresight state
@@ -8047,7 +8238,7 @@ struct common_speculative {
     std::vector<bool>               jetspec_last_used;
 
     ~common_speculative() {
-        // Destroy Saguaro worker thread first so callbacks never touch destroyed suffix trees.
+        // Destroy Saguaro worker thread first so callbacks never touch destroyed scratch trees.
         saguaro.reset();
         if (jetspec_owns && jetspec_model) {
             llama_jetspec_destroy(jetspec_model);
@@ -8056,7 +8247,10 @@ struct common_speculative {
     }
 };
 
-// Thread-safe CPU suffix-backed async draft callback used by Saguaro pre-speculation worker.
+// Thread-safe isolated CPU suffix-backed async draft callback used by Saguaro pre-speculation worker.
+// Reads ONLY from isolated saguaro_scratch_trees (never mutates live ctx_dft KV/hidden states or
+// contends with main-thread tier0_trees), and enforces strict quality gating when neural drafters
+// are active so low-confidence 1-token suffix guesses never override DSpark/DFlash2.
 static int32_t common_speculative_saguaro_async_draft_cb(
         const llama_token * prefix,
         int32_t                  n_prefix,
@@ -8073,16 +8267,37 @@ static int32_t common_speculative_saguaro_async_draft_cb(
         return -1;
     }
     std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
-    if (spec->tier0_trees.empty() || !spec->tier0_trees[0]) {
+    const int32_t sid = spec->saguaro_active_seq.load(std::memory_order_relaxed);
+    llama_suffix_tree * stree = nullptr;
+    if (sid >= 0 && (size_t) sid < spec->saguaro_scratch_trees.size() && spec->saguaro_scratch_trees[(size_t) sid]) {
+        stree = spec->saguaro_scratch_trees[(size_t) sid].get();
+    } else if (!spec->saguaro_scratch_trees.empty() && spec->saguaro_scratch_trees[0]) {
+        stree = spec->saguaro_scratch_trees[0].get();
+    }
+    if (!stree) {
         return 0;
     }
     llama_suffix_match sm{};
     const int32_t k_cap = std::min<int32_t>(max_depth, LLAMA_SUFFIX_MAX_DRAFT_TOKENS);
     if (!llama_suffix_tree_lookup(
-            spec->tier0_trees[0].get(), prefix, static_cast<size_t>(n_prefix), k_cap, &sm) ||
+            stree, prefix, static_cast<size_t>(n_prefix), k_cap, &sm) ||
         sm.n_draft <= 0) {
         return 0;
     }
+
+    // Quality gate: when a neural drafter (DSpark / DFlash2 / draft model) is present,
+    // only populate Saguaro cache with high-confidence suffix matches so acceptance rate
+    // never collapses below neural baseline.
+    if (spec->has_neural) {
+        const bool from_pred    = (sm.source == LLAMA_SUFFIX_SRC_PREDICTION);
+        const float conf_thresh = from_pred ? 0.55f : 0.80f;
+        const int32_t min_ml    = from_pred ? 1 : 4;
+        const int32_t min_emit  = from_pred ? 1 : 3;
+        if (sm.confidence < conf_thresh || sm.match_len < min_ml || sm.n_draft < min_emit) {
+            return 0;
+        }
+    }
+
     const int32_t n_emit = std::min<int32_t>(sm.n_draft, max_depth);
     for (int32_t i = 0; i < n_emit; ++i) {
         out_tokens[i] = sm.draft_tokens[i];
@@ -8942,8 +9157,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .spmoe_last_hints = */ std::vector<llama_spmoe_prefetch_hints>(n_seq),
         /* .saguaro_enabled         = */ false,
         /* .saguaro                 = */ { nullptr, &llama_saguaro_destroy },
+        /* .saguaro_scratch_trees   = */ {},
         /* .saguaro_last_used       = */ std::vector<bool>(n_seq, false),
         /* .saguaro_last_verified_len = */ std::vector<int32_t>(n_seq, 0),
+        /* .saguaro_last_pre_hash   = */ std::vector<uint64_t>(n_seq, 0u),
+        /* .saguaro_last_step_us    = */ std::vector<int64_t>(n_seq, 0),
+        /* .saguaro_active_seq      = */ { 0 },
         /* .saguaro_cb_mu           = */ {},
         /* .jetspec_model           = */ nullptr,
         /* .jetspec_owns            = */ false,
@@ -8994,6 +9213,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         result->tier0_trees.emplace_back(
                 llama_suffix_tree_create(&sfx_cfg),
                 &llama_suffix_tree_destroy);
+    }
+    if (result->saguaro_enabled) {
+        result->saguaro_scratch_trees.reserve(n_seq);
+        for (uint32_t i = 0; i < n_seq; ++i) {
+            result->saguaro_scratch_trees.emplace_back(
+                    llama_suffix_tree_create(&sfx_cfg),
+                    &llama_suffix_tree_destroy);
+        }
     }
 
     // Initialize SP-MoE + Cascade controller calibrated to target model MoE geometry
@@ -9117,7 +9344,6 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 
     if (seq_id >= 0 && (size_t) seq_id < spec->tier0_trees.size() && spec->tier0_trees[(size_t) seq_id]) {
-        std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
         llama_suffix_tree_sync_source(
                 spec->tier0_trees[(size_t) seq_id].get(),
                 LLAMA_SUFFIX_SRC_PROMPT,
@@ -9128,9 +9354,20 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         spec->last_draft_len[(size_t) seq_id]  = 0;
     }
 
+    if (seq_id >= 0 && (size_t) seq_id < spec->saguaro_scratch_trees.size() && spec->saguaro_scratch_trees[(size_t) seq_id]) {
+        std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
+        llama_suffix_tree_sync_source(
+                spec->saguaro_scratch_trees[(size_t) seq_id].get(),
+                LLAMA_SUFFIX_SRC_PROMPT,
+                prompt.data(),
+                prompt.size());
+    }
+
     if (seq_id >= 0 && (size_t) seq_id < spec->saguaro_last_used.size()) {
         spec->saguaro_last_used[(size_t) seq_id]         = false;
         spec->saguaro_last_verified_len[(size_t) seq_id] = 0;
+        spec->saguaro_last_pre_hash[(size_t) seq_id]     = 0u;
+        spec->saguaro_last_step_us[(size_t) seq_id]      = 0;
         spec->jetspec_has_foresight[(size_t) seq_id]     = false;
         spec->jetspec_last_used[(size_t) seq_id]         = false;
     }
@@ -9237,45 +9474,217 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     // Saguaro Async SSD cache lookup: O(1) lossless hit on pre-speculated verification outcome!
-    auto build_saguaro_full_prefix = [](const llama_tokens & prompt, llama_token id_last) {
-        llama_tokens full;
-        full.reserve(prompt.size() + 1u);
-        full.assign(prompt.begin(), prompt.end());
-        if (full.empty() || full.back() != id_last) {
-            full.push_back(id_last);
+    // Uses an O(1) bounded 64-token stack window (zero full-prompt heap allocation per step),
+    // never drops repeated id_last tokens (e.g. "\n\n"), never bypasses probabilistic rejection
+    // sampling (dp.result_q != nullptr), and never blocks the main thread on worker locks.
+    auto build_saguaro_tail_window = [](
+            const llama_tokens & prompt,
+            llama_token          id_last,
+            llama_pos            pos0,
+            llama_token     out_buf[65],
+            size_t             & out_total_len) -> size_t {
+        const size_t n_pr = prompt.size();
+        // When pos0 == n_pr (standard server-context contract: prompt has [0..pos0-1], id_last is at pos0),
+        // ALWAYS append id_last even if prompt.back() == id_last (repeated tokens like "\n\n" or spaces).
+        const bool need_push = (n_pr == 0u) || ((llama_pos) n_pr <= pos0) || (prompt.back() != id_last);
+        const size_t max_pr  = need_push ? 63u : 64u;
+        const size_t tail_pr = std::min<size_t>(n_pr, max_pr);
+        const size_t start_i = n_pr - tail_pr;
+        for (size_t j = 0; j < tail_pr; ++j) {
+            out_buf[j] = prompt[start_i + j];
         }
-        return full;
+        size_t n_out = tail_pr;
+        if (need_push) {
+            out_buf[n_out++] = id_last;
+        }
+        out_total_len = n_pr + (need_push ? 1u : 0u);
+        return n_out;
+    };
+
+    auto sync_saguaro_scratch_nonblocking = [&](llama_seq_id seq_id, const llama_tokens & prompt) {
+        if (!spec->saguaro_enabled || seq_id < 0 || (size_t) seq_id >= spec->saguaro_scratch_trees.size() ||
+            !spec->saguaro_scratch_trees[(size_t) seq_id]) {
+            return;
+        }
+        std::unique_lock<std::mutex> lk(spec->saguaro_cb_mu, std::try_to_lock);
+        if (lk.owns_lock()) {
+            llama_suffix_tree_sync_source(
+                    spec->saguaro_scratch_trees[(size_t) seq_id].get(),
+                    LLAMA_SUFFIX_SRC_PROMPT,
+                    prompt.data(),
+                    prompt.size());
+        }
+    };
+
+    auto launch_saguaro_prefetch_window = [&](
+            llama_seq_id                                       seq_id,
+            const common_speculative_draft_params            & dp,
+            const llama_tokens                               & draft_spine,
+            const std::vector<std::vector<llama_token_data>> * draft_q,
+            const common_speculative_impl                    * neural_impl) {
+        if (!spec->saguaro_enabled || !spec->saguaro || dp.prompt == nullptr || draft_spine.empty()) {
+            return;
+        }
+        // Only prefetch on greedy / exact-match paths where Saguaro lookup can legally hit.
+        if (dp.result_q != nullptr) {
+            return;
+        }
+        llama_token tail_buf[65];
+        size_t total_len = 0;
+        const size_t n_tail = build_saguaro_tail_window(*dp.prompt, dp.id_last, dp.pos0, tail_buf, total_len);
+        if (n_tail == 0u) {
+            return;
+        }
+        const uint64_t pre_hash = llama_saguaro_hash_prefix_window(tail_buf, n_tail, total_len);
+        const int32_t  horizon  = (dp.n_max > 0) ? dp.n_max : (int32_t) draft_spine.size();
+        const int64_t  anchor_p = (dp.pos0 >= 0) ? (int64_t) dp.pos0 : (int64_t) (total_len - 1u);
+
+        if (seq_id >= 0 && (size_t) seq_id < spec->saguaro_last_pre_hash.size()) {
+            spec->saguaro_last_pre_hash[(size_t) seq_id] = pre_hash;
+            spec->saguaro_active_seq.store((int32_t) seq_id, std::memory_order_relaxed);
+        }
+
+        // 1. Zero-cost neural branch seeding (e.g. DFlash2 selector lattice rank-2 alternatives)
+        //    directly into Saguaro cache without touching live ctx_dft KV/hidden states.
+        if (neural_impl != nullptr) {
+            neural_impl->seed_saguaro_branches(
+                    seq_id, spec->saguaro.get(), anchor_p, tail_buf, n_tail, total_len, pre_hash, horizon, 4);
+        }
+
+        // 2. Non-blocking scratch suffix sync (never stalls main thread if worker is busy).
+        sync_saguaro_scratch_nonblocking(seq_id, *dp.prompt);
+
+        // 3. Build top-B candidate verification alternatives:
+        //    - Exclude impossible (vlen=pos, token=draft[pos]) self-collisions from draft_q
+        //    - Predict full-accept bonus token (vlen = n_draft) from isolated scratch suffix tree
+        std::vector<llama_saguaro_candidate_alt> alts;
+        if (draft_q && !draft_q->empty()) {
+            const size_t n_pos = std::min(draft_q->size(), draft_spine.size());
+            for (size_t pos = 0; pos < n_pos; ++pos) {
+                const auto & cands = (*draft_q)[pos];
+                for (size_t c = 0; c < std::min<size_t>(cands.size(), 3u); ++c) {
+                    if (cands[c].id == draft_spine[pos]) {
+                        continue; // If target matches draft[pos], verification advances past pos!
+                    }
+                    llama_saguaro_candidate_alt alt{};
+                    alt.verified_len = (int32_t) pos;
+                    alt.token        = cands[c].id;
+                    alt.prob         = (cands[c].p > 0.0f) ? cands[c].p : 0.20f;
+                    alts.push_back(alt);
+                }
+            }
+        }
+        if (seq_id >= 0 && (size_t) seq_id < spec->saguaro_scratch_trees.size() &&
+            spec->saguaro_scratch_trees[(size_t) seq_id]) {
+            std::unique_lock<std::mutex> lk(spec->saguaro_cb_mu, std::try_to_lock);
+            if (lk.owns_lock()) {
+                std::vector<llama_token> full_acc;
+                full_acc.reserve(n_tail + draft_spine.size());
+                full_acc.assign(tail_buf, tail_buf + n_tail);
+                full_acc.insert(full_acc.end(), draft_spine.begin(), draft_spine.end());
+                llama_suffix_match bm{};
+                if (llama_suffix_tree_lookup(
+                        spec->saguaro_scratch_trees[(size_t) seq_id].get(),
+                        full_acc.data(), full_acc.size(), 1, &bm) && bm.n_draft > 0) {
+                    const bool ok_qual = !spec->has_neural ||
+                            bm.source == LLAMA_SUFFIX_SRC_PREDICTION ||
+                            (bm.confidence >= 0.75f && bm.match_len >= 4);
+                    if (ok_qual) {
+                        llama_saguaro_candidate_alt alt{};
+                        alt.verified_len = (int32_t) draft_spine.size();
+                        alt.token        = bm.draft_tokens[0];
+                        alt.prob         = 0.95f;
+                        alts.push_back(alt);
+                    }
+                }
+            }
+        }
+
+        llama_saguaro_prefetch_outcome_async(
+                spec->saguaro.get(),
+                anchor_p,
+                tail_buf,
+                (int32_t) n_tail,
+                total_len,
+                draft_spine.data(),
+                (int32_t) draft_spine.size(),
+                horizon,
+                alts.empty() ? nullptr : alts.data(),
+                (int32_t) alts.size());
     };
 
     if (spec->saguaro_enabled && spec->saguaro && spec->synth_probs.empty()) {
         int n_remaining = 0;
+        const int64_t now_us = ggml_time_us();
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
-            spec->saguaro_last_used[(size_t) seq_id] = false;
-            if (dp.prompt != nullptr && dp.result != nullptr) {
-                llama_tokens sag_toks;
-                common_speculative_verify_tree sag_tree;
-                const int32_t vlen = spec->saguaro_last_verified_len[(size_t) seq_id];
-                const llama_tokens full_cur = build_saguaro_full_prefix(*dp.prompt, dp.id_last);
-                if (common_speculative_saguaro_lookup(
-                        spec, seq_id, full_cur, vlen, dp.id_last, sag_toks,
-                        dp.result_tree ? &sag_tree : nullptr) && !sag_toks.empty()) {
-                    if (dp.n_max > 0 && (int32_t) sag_toks.size() > dp.n_max) {
-                        sag_toks.resize((size_t) dp.n_max);
+            const bool prev_hit = ((size_t) seq_id < spec->saguaro_last_used.size()) && spec->saguaro_last_used[(size_t) seq_id];
+            if ((size_t) seq_id < spec->saguaro_last_step_us.size() && spec->saguaro_last_step_us[(size_t) seq_id] > 0) {
+                const double step_us = (double) (now_us - spec->saguaro_last_step_us[(size_t) seq_id]);
+                if (step_us > 100.0 && step_us < 2000000.0) {
+                    llama_saguaro_observe_step_latency(spec->saguaro.get(), step_us, prev_hit);
+                }
+            }
+            spec->saguaro_last_step_us[(size_t) seq_id] = now_us;
+            spec->saguaro_last_used[(size_t) seq_id]    = false;
+
+            // Never short-circuit probabilistic rejection sampling (dp.result_q != nullptr).
+            if (dp.prompt != nullptr && dp.result != nullptr && dp.result_q == nullptr) {
+                llama_token tail_buf[65];
+                size_t total_len = 0;
+                const size_t n_tail = build_saguaro_tail_window(*dp.prompt, dp.id_last, dp.pos0, tail_buf, total_len);
+                const int32_t  vlen     = spec->saguaro_last_verified_len[(size_t) seq_id];
+                const uint64_t pre_hash = spec->saguaro_last_pre_hash[(size_t) seq_id];
+                const int64_t  anchor_p = (dp.pos0 >= 0) ? (int64_t) dp.pos0 : (int64_t) (total_len > 0u ? total_len - 1u : 0u);
+                const int32_t  horizon  = (dp.n_max > 0) ? dp.n_max : 0;
+
+                llama_saguaro_tree st{};
+                if (n_tail > 0u && llama_saguaro_lookup_outcome(
+                        spec->saguaro.get(),
+                        anchor_p,
+                        tail_buf,
+                        n_tail,
+                        total_len,
+                        pre_hash,
+                        vlen,
+                        dp.id_last,
+                        horizon,
+                        &st) && st.n_nodes >= 2) {
+                    llama_tokens sag_toks;
+                    int32_t cur = 0;
+                    while (true) {
+                        int32_t next = -1;
+                        for (int32_t u = cur + 1; u < st.n_nodes; ++u) {
+                            if (st.parents[u] == cur) {
+                                next = u;
+                                break;
+                            }
+                        }
+                        if (next < 0) break;
+                        sag_toks.push_back(st.tokens[next]);
+                        cur = next;
                     }
-                    *dp.result = sag_toks;
-                    if (dp.result_tree && !sag_tree.empty()) {
-                        *dp.result_tree = std::move(sag_tree);
+                    if (!sag_toks.empty()) {
+                        if (dp.n_max > 0 && (int32_t) sag_toks.size() > dp.n_max) {
+                            sag_toks.resize((size_t) dp.n_max);
+                        }
+                        *dp.result = sag_toks;
+                        if (dp.result_tree) {
+                            const int32_t n_copy = std::min<int32_t>(st.n_nodes, (int32_t) sag_toks.size() + 1);
+                            dp.result_tree->tokens.assign(st.tokens, st.tokens + n_copy);
+                            dp.result_tree->parents.assign(st.parents, st.parents + n_copy);
+                            dp.result_tree->depths.assign(st.depths, st.depths + n_copy);
+                        }
+                        dp.drafting = false;
+                        spec->impl_last[(size_t) seq_id]         = nullptr;
+                        spec->saguaro_last_used[(size_t) seq_id] = true;
+                        spec->last_draft_len[(size_t) seq_id]    = (int32_t) dp.result->size();
+                        launch_saguaro_prefetch_window(seq_id, dp, *dp.result, nullptr, nullptr);
+                        continue;
                     }
-                    dp.drafting = false;
-                    spec->impl_last[(size_t) seq_id]         = nullptr;
-                    spec->saguaro_last_used[(size_t) seq_id] = true;
-                    spec->last_draft_len[(size_t) seq_id]    = (int32_t) dp.result->size();
-                    common_speculative_saguaro_prefetch_async(spec, seq_id, full_cur, *dp.result, nullptr);
-                    continue;
                 }
             }
             n_remaining++;
@@ -9304,7 +9713,6 @@ void common_speculative_draft(common_speculative * spec) {
             const bool has_pred = llama_suffix_tree_has_prediction(stree);
 
             if (stree != nullptr && (dp.result_q == nullptr || has_pred) && dp.prompt != nullptr) {
-                std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
                 llama_suffix_tree_sync_source(stree, LLAMA_SUFFIX_SRC_PROMPT, dp.prompt->data(), dp.prompt->size());
 
                 const size_t tail_n = std::min<size_t>(dp.prompt->size(), 64u);
@@ -9358,8 +9766,7 @@ void common_speculative_draft(common_speculative * spec) {
                                     &spec->spmoe_last_hints[(size_t) seq_id]);
                         }
                         if (spec->saguaro_enabled && spec->saguaro && dp.prompt != nullptr && !dp.result->empty()) {
-                            const llama_tokens full_cur = build_saguaro_full_prefix(*dp.prompt, dp.id_last);
-                            common_speculative_saguaro_prefetch_async(spec, seq_id, full_cur, *dp.result, nullptr);
+                            launch_saguaro_prefetch_window(seq_id, dp, *dp.result, nullptr, nullptr);
                         }
                         continue;
                     }
@@ -9437,6 +9844,28 @@ void common_speculative_draft(common_speculative * spec) {
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += n_tree_draft;
+
+                    if (spec->saguaro_enabled && spec->saguaro && dp.prompt != nullptr && dp.result_tree->tokens.size() >= 2) {
+                        // Extract greedy spine from verified DDTree so DFlash2/tree drafters also populate
+                        // Saguaro cache (both lattice correction branches and full-accept outcomes).
+                        llama_tokens tree_spine;
+                        int32_t cur_n = 0;
+                        while (true) {
+                            int32_t child = -1;
+                            for (size_t u = (size_t) cur_n + 1; u < dp.result_tree->tokens.size(); ++u) {
+                                if (dp.result_tree->parents[u] == cur_n) {
+                                    child = (int32_t) u;
+                                    break;
+                                }
+                            }
+                            if (child < 0) break;
+                            tree_spine.push_back(dp.result_tree->tokens[(size_t) child]);
+                            cur_n = child;
+                        }
+                        if (!tree_spine.empty()) {
+                            launch_saguaro_prefetch_window(seq_id, dp, tree_spine, nullptr, impl.get());
+                        }
+                    }
                 } else {
                     if (suffix_impl && impl.get() != suffix_impl) {
                         suffix_impl->try_extend_neural_draft(seq_id, dp, result, (double) draft_elapsed_us / 1000.0);
@@ -9476,8 +9905,7 @@ void common_speculative_draft(common_speculative * spec) {
                         impl->n_gen_tokens += result.size();
 
                         if (spec->saguaro_enabled && spec->saguaro && dp.prompt != nullptr) {
-                            const llama_tokens full_cur = build_saguaro_full_prefix(*dp.prompt, dp.id_last);
-                            common_speculative_saguaro_prefetch_async(spec, seq_id, full_cur, result, dp.result_q);
+                            launch_saguaro_prefetch_window(seq_id, dp, result, dp.result_q, impl.get());
                         }
                     }
                 }
@@ -9551,8 +9979,7 @@ void common_speculative_draft(common_speculative * spec) {
                             spec->jetspec_last_used[(size_t) seq_id] = true;
                             spec->last_draft_len[(size_t) seq_id]    = (int32_t) dp.result->size();
                             if (spec->saguaro_enabled && spec->saguaro && dp.prompt != nullptr && !dp.result->empty()) {
-                                const llama_tokens full_cur = build_saguaro_full_prefix(*dp.prompt, dp.id_last);
-                                common_speculative_saguaro_prefetch_async(spec, seq_id, full_cur, *dp.result, nullptr);
+                                launch_saguaro_prefetch_window(seq_id, dp, *dp.result, nullptr, nullptr);
                             }
                         }
                     }
@@ -9733,11 +10160,12 @@ void common_speculative_print_stats(const common_speculative * spec) {
     if (spec->saguaro_enabled && spec->saguaro) {
         llama_saguaro_stats st{};
         llama_saguaro_get_stats(spec->saguaro.get(), &st);
-        SPC_INF("statistics %16s: mode=%s lookups=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64 " fallbacks=%" PRIu64 " prefetch_done=%" PRIu64 " cancelled=%" PRIu64 " cache=%u/%u\n",
+        SPC_INF("statistics %16s: mode=%s lookups=%" PRIu64 " hits=%" PRIu64 " misses=%" PRIu64 " fallbacks=%" PRIu64 " prefetch_done=%" PRIu64 " cancelled=%" PRIu64 " throttled=%" PRIu64 " breaker_trips=%" PRIu64 " cache=%u/%u\n",
                 "saguaro-ssd",
                 llama_saguaro_overlap_mode_name(st.resolved_mode),
                 st.lookups, st.cache_hits, st.cache_misses, st.host_fallbacks,
                 st.prefetch_completed, st.prefetch_cancelled,
+                st.prefetch_throttled, st.circuit_breaker_trips,
                 st.active_cache_entries, st.max_cache_entries);
     }
 }
@@ -10344,6 +10772,17 @@ void common_speculative_seed_prediction(
                 pred_tokens.data(),
                 pred_tokens.size());
     }
+    if ((size_t) seq_id < spec->saguaro_scratch_trees.size() && spec->saguaro_scratch_trees[(size_t) seq_id]) {
+        std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
+        llama_suffix_tree_clear_source(spec->saguaro_scratch_trees[(size_t) seq_id].get(), LLAMA_SUFFIX_SRC_PREDICTION);
+        if (!pred_tokens.empty()) {
+            llama_suffix_tree_append(
+                    spec->saguaro_scratch_trees[(size_t) seq_id].get(),
+                    LLAMA_SUFFIX_SRC_PREDICTION,
+                    pred_tokens.data(),
+                    pred_tokens.size());
+        }
+    }
 }
 
 void common_speculative_clear_prediction(common_speculative * spec, llama_seq_id seq_id) {
@@ -10351,6 +10790,10 @@ void common_speculative_clear_prediction(common_speculative * spec, llama_seq_id
         return;
     }
     llama_suffix_tree_clear_source(spec->tier0_trees[(size_t) seq_id].get(), LLAMA_SUFFIX_SRC_PREDICTION);
+    if ((size_t) seq_id < spec->saguaro_scratch_trees.size() && spec->saguaro_scratch_trees[(size_t) seq_id]) {
+        std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
+        llama_suffix_tree_clear_source(spec->saguaro_scratch_trees[(size_t) seq_id].get(), LLAMA_SUFFIX_SRC_PREDICTION);
+    }
 }
 
 void common_speculative_seed_cls_spans(
@@ -10368,6 +10811,17 @@ void common_speculative_seed_cls_spans(
                 cls_tokens.data(),
                 cls_tokens.size());
     }
+    if ((size_t) seq_id < spec->saguaro_scratch_trees.size() && spec->saguaro_scratch_trees[(size_t) seq_id]) {
+        std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
+        llama_suffix_tree_clear_source(spec->saguaro_scratch_trees[(size_t) seq_id].get(), LLAMA_SUFFIX_SRC_REPO_CLS);
+        if (!cls_tokens.empty()) {
+            llama_suffix_tree_append(
+                    spec->saguaro_scratch_trees[(size_t) seq_id].get(),
+                    LLAMA_SUFFIX_SRC_REPO_CLS,
+                    cls_tokens.data(),
+                    cls_tokens.size());
+        }
+    }
 }
 
 void common_speculative_append_history(
@@ -10383,6 +10837,16 @@ void common_speculative_append_history(
             LLAMA_SUFFIX_SRC_HISTORY,
             hist_tokens.data(),
             hist_tokens.size());
+    if ((size_t) seq_id < spec->saguaro_scratch_trees.size() && spec->saguaro_scratch_trees[(size_t) seq_id]) {
+        std::unique_lock<std::mutex> lk(spec->saguaro_cb_mu, std::try_to_lock);
+        if (lk.owns_lock()) {
+            llama_suffix_tree_append(
+                    spec->saguaro_scratch_trees[(size_t) seq_id].get(),
+                    LLAMA_SUFFIX_SRC_HISTORY,
+                    hist_tokens.data(),
+                    hist_tokens.size());
+        }
+    }
 }
 
 bool common_speculative_last_was_prediction(const common_speculative * spec, llama_seq_id seq_id) {
@@ -10530,9 +10994,14 @@ bool common_speculative_saguaro_prefetch_async(
         const llama_tokens                               & prefix,
         const llama_tokens                               & current_draft,
         const std::vector<std::vector<llama_token_data>> * draft_q) {
-    (void) seq_id;
     if (!spec || !spec->saguaro_enabled || !spec->saguaro || prefix.empty()) {
         return false;
+    }
+
+    const uint64_t pre_hash = llama_saguaro_hash_prefix(prefix.data(), prefix.size());
+    if (seq_id >= 0 && (size_t) seq_id < spec->saguaro_last_pre_hash.size()) {
+        spec->saguaro_last_pre_hash[(size_t) seq_id] = pre_hash;
+        spec->saguaro_active_seq.store((int32_t) seq_id, std::memory_order_relaxed);
     }
 
     std::vector<llama_saguaro_candidate_alt> alts;
@@ -10540,8 +11009,10 @@ bool common_speculative_saguaro_prefetch_async(
         const size_t n_pos = std::min(draft_q->size(), current_draft.size());
         for (size_t pos = 0; pos < n_pos; ++pos) {
             const auto & cands = (*draft_q)[pos];
-            const size_t top_c = std::min<size_t>(cands.size(), 2u);
-            for (size_t c = 0; c < top_c; ++c) {
+            for (size_t c = 0; c < std::min<size_t>(cands.size(), 3u); ++c) {
+                if (cands[c].id == current_draft[pos]) {
+                    continue;
+                }
                 llama_saguaro_candidate_alt alt{};
                 alt.verified_len = (int32_t) pos;
                 alt.token        = cands[c].id;
@@ -10549,9 +11020,9 @@ bool common_speculative_saguaro_prefetch_async(
                 alts.push_back(alt);
             }
         }
-    } else if (!current_draft.empty() && seq_id >= 0 && (size_t) seq_id < spec->tier0_trees.size() &&
-               spec->tier0_trees[(size_t) seq_id]) {
-        // Predict likely bonus token after full draft acceptance (vlen = n_draft) using Tier-0 suffix tree
+    } else if (!current_draft.empty() && seq_id >= 0 && (size_t) seq_id < spec->saguaro_scratch_trees.size() &&
+               spec->saguaro_scratch_trees[(size_t) seq_id]) {
+        // Predict likely bonus token after full draft acceptance (vlen = n_draft) using isolated scratch tree
         // so turn T+1 (prompt_T || draft || bonus) hits Saguaro in O(1).
         llama_tokens full_acc;
         full_acc.reserve(prefix.size() + current_draft.size());
@@ -10562,7 +11033,7 @@ bool common_speculative_saguaro_prefetch_async(
         {
             std::lock_guard<std::mutex> lk(spec->saguaro_cb_mu);
             has_bonus = llama_suffix_tree_lookup(
-                    spec->tier0_trees[(size_t) seq_id].get(),
+                    spec->saguaro_scratch_trees[(size_t) seq_id].get(),
                     full_acc.data(), full_acc.size(), 1, &bm) && bm.n_draft > 0;
         }
         if (has_bonus) {
@@ -10582,6 +11053,36 @@ bool common_speculative_saguaro_prefetch_async(
             (int32_t) current_draft.size(),
             alts.empty() ? nullptr : alts.data(),
             (int32_t) alts.size());
+}
+
+int32_t common_speculative_saguaro_seed_lattice_branches(
+        common_speculative                             * spec,
+        llama_seq_id                                     seq_id,
+        int64_t                                          anchor_pos,
+        const llama_tokens                             & prefix,
+        const common_speculative_dflash2_lattice_block & blk0,
+        int32_t                                          max_branches,
+        float                                            cal_temp) {
+    if (!spec || !spec->saguaro_enabled || !spec->saguaro || prefix.empty()) {
+        return 0;
+    }
+    const size_t keep_n    = std::min<size_t>(prefix.size(), 64u);
+    const size_t start_off = prefix.size() - keep_n;
+    const uint64_t pre_hash = llama_saguaro_hash_prefix(prefix.data(), prefix.size());
+    if (seq_id >= 0 && (size_t) seq_id < spec->saguaro_last_pre_hash.size()) {
+        spec->saguaro_last_pre_hash[(size_t) seq_id] = pre_hash;
+    }
+    return common_speculative_impl_draft_dflash2::seed_lattice_branches_into_saguaro(
+            blk0,
+            spec->saguaro.get(),
+            anchor_pos,
+            prefix.data() + start_off,
+            keep_n,
+            prefix.size(),
+            pre_hash,
+            /*horizon=*/ blk0.n_block_tokens > 1 ? blk0.n_block_tokens - 1 : 0,
+            max_branches,
+            cal_temp);
 }
 
 bool common_speculative_saguaro_stats(
