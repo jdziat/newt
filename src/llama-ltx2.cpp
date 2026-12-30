@@ -500,6 +500,64 @@ struct ltx2_sparse_step_scope {
 thread_local bool  ltx2_sparse_step_scope::allow_sparse       = true;
 thread_local float ltx2_sparse_step_scope::step_topk_override = -1.0f;
 
+// Thread-local active TaylorSeer step context so denoise steps automatically
+// tighten stacked TaylorSeer + SPARSE_ATTN anchor top-K without process-global
+// races or signature changes.
+struct ltx2_active_taylor_hint {
+    const struct ltx2_taylor_state * owner             = nullptr;
+    enum ltx2_taylor_profile         profile           = LTX2_TAYLOR_OFF;
+    int                              n_steps           = 0;
+    int                              last_checked_step = -1;
+};
+
+static thread_local ltx2_active_taylor_hint g_tl_taylor_hint = {};
+
+float ltx2_stacked_taylor_sparse_topk(float base_topk,
+                                      int   taylor_profile,
+                                      int   step,
+                                      int   n_steps,
+                                      float sigma) {
+    if (base_topk >= 0.999f || taylor_profile == (int) LTX2_TAYLOR_OFF) {
+        return base_topk;
+    }
+    if (n_steps > 0 && n_steps <= 12) {
+        // Final refinement step (N-1, e.g. step 7 of 8-step LinearQuadratic with
+        // dt = 0.4219 = 42% of the trajectory) has no later step to recover from
+        // sparse approximation error: keep it 100% dense (still running our fast
+        // F16 KV FlashAttention path!).
+        if (step >= n_steps - 1 || (step < 0 && sigma <= 0.50f)) {
+            return 1.0f;
+        }
+        // Intermediate late anchor steps (e.g. step 5 in turbo, step 6 in balanced)
+        // directly seed TaylorSeer derivative extrapolation for skipped steps:
+        // raise the sparse top-K floor to 0.72 so the extrapolated tangent stays
+        // high-PSNR while preserving sparse KV compaction.
+        return std::max(base_topk, 0.72f);
+    }
+    return base_topk;
+}
+
+static float ltx2_resolve_step_sparse_topk(float timestep,
+                                           enum ltx2_sigma_sampler sampler,
+                                           enum ltx2_taylor_profile ctx_prof) {
+    const float base = ltx2_sparse_attn_topk_for_sigma(
+        timestep, sampler, ltx2_sparse_attn_topk_ratio());
+    if (base >= 0.999f) {
+        return base;
+    }
+    if (g_tl_taylor_hint.owner != nullptr && g_tl_taylor_hint.profile != LTX2_TAYLOR_OFF) {
+        return ltx2_stacked_taylor_sparse_topk(
+            base, (int) g_tl_taylor_hint.profile,
+            g_tl_taylor_hint.last_checked_step, g_tl_taylor_hint.n_steps, timestep);
+    }
+    const enum ltx2_taylor_profile eff_prof =
+        (ctx_prof != LTX2_TAYLOR_OFF) ? ctx_prof : ltx2_taylor_profile_from_env();
+    if (eff_prof != LTX2_TAYLOR_OFF) {
+        return ltx2_stacked_taylor_sparse_topk(base, (int) eff_prof, -1, 8, timestep);
+    }
+    return base;
+}
+
 float ltx2_sparse_attn_topk_for_sigma(float sigma, enum ltx2_sigma_sampler sampler, float base_topk_ratio) {
     const float base = std::isfinite(base_topk_ratio) ? std::clamp(base_topk_ratio, 0.05f, 1.0f) : 0.65f;
     if (base >= 0.999f) {
@@ -5437,8 +5495,8 @@ bool ltx2_denoise_step_cond_ranges(
         default: break;
     }
 
-    const float step_sparse_topk = ltx2_sparse_attn_topk_for_sigma(
-        timestep, m->sched.sampler, ltx2_sparse_attn_topk_ratio());
+    const float step_sparse_topk = ltx2_resolve_step_sparse_topk(
+        timestep, m->sched.sampler, m->taylor_profile);
 
     for (int i = 0; i < c.num_layers; i++) {
         // Keep early input-encoding layers (0..7) and final detail-reconstruction
@@ -5824,8 +5882,8 @@ bool ltx2_build_dit_step_graph(
         default: break;
     }
 
-    const float step_sparse_topk = ltx2_sparse_attn_topk_for_sigma(
-        timestep, m->sched.sampler, ltx2_sparse_attn_topk_ratio());
+    const float step_sparse_topk = ltx2_resolve_step_sparse_topk(
+        timestep, m->sched.sampler, m->taylor_profile);
 
     const struct ltx2_block_weights * blks = blocks_override ? blocks_override : m->blocks.data();
     for (int i = 0; i < c.num_layers; i++) {
@@ -6159,10 +6217,16 @@ struct ltx2_taylor_state * ltx2_taylor_state_create(struct ltx2_taylor_config cf
         st->video_hist[i].resize(video_elems, 0.0f);
         st->audio_hist[i].resize(audio_elems, 0.0f);
     }
+    if (cfg.order > 0) {
+        g_tl_taylor_hint = { st, cfg.profile, n_steps, -1 };
+    }
     return st;
 }
 
 void ltx2_taylor_state_free(struct ltx2_taylor_state * st) {
+    if (st && g_tl_taylor_hint.owner == st) {
+        g_tl_taylor_hint = {};
+    }
     delete st;
 }
 
@@ -6173,10 +6237,17 @@ void ltx2_taylor_state_reset(struct ltx2_taylor_state * st, int n_steps) {
     st->history_count      = 0;
     st->steps_computed     = 0;
     st->steps_extrapolated = 0;
+    if (g_tl_taylor_hint.owner == st) {
+        g_tl_taylor_hint.n_steps           = n_steps;
+        g_tl_taylor_hint.last_checked_step = -1;
+    }
 }
 
 bool ltx2_taylor_state_should_compute(const struct ltx2_taylor_state * st, int step) {
     if (!st) { return true; }
+    if (st->cfg.order > 0) {
+        g_tl_taylor_hint = { st, st->cfg.profile, st->n_steps, step };
+    }
     if (st->history_count < 2) {
         return true;
     }

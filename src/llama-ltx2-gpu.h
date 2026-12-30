@@ -183,12 +183,24 @@ int ltx2_gpu_last_run_off_device(void);
 // (LLAMA_LTX2_CPU_STAGES, or the audio chain on CUDA) never reaches
 // ltx2_gpu_run at all, so it is excluded by construction rather than by an
 // exception list that could drift.
-// Would the audio chain reach the accelerator here? False when it is pinned
-// host-side, so a backend-parity check can skip instead of comparing the CPU
-// against itself. See ltx2_stage_forced_to_cpu for why the pin exists -- BOTH
-// reasons (the Vulkan numerics divergence and the CUDA-family CONCAT grid cap)
-// are in that one predicate, so this answer is correct on every backend.
+// Would the audio chain reach the accelerator here? True whenever a GPU device
+// is selected and the audio stage is not explicitly pinned host-side via
+// LLAMA_LTX2_CPU_STAGES=audio, LLAMA_LTX2_AUDIO_CPU=1, or
+// LLAMA_LTX2_AUDIO_ON_GPU=0.
 bool ltx2_audio_would_use_gpu(void);
+
+// Resolve the effective block-sparse top-K ratio when TaylorSeer forecasting
+// and GPU sparse attention are stacked on short distilled schedules
+// (n_steps <= 12). Preserves `base_topk` unchanged when TaylorSeer is OFF or
+// on full schedules, keeps the final refinement step (N-1) 100% dense (using
+// fast F16 KV FlashAttention), and raises intermediate Taylor anchor steps to
+// at least 0.72 so sparse approximation error does not corrupt extrapolated
+// derivatives.
+float ltx2_stacked_taylor_sparse_topk(float base_topk,
+                                      int   taylor_profile,
+                                      int   step,
+                                      int   n_steps,
+                                      float sigma);
 
 // Fold one scheduled graph into the census above, and print any refusals.
 //

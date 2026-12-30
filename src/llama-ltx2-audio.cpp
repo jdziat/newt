@@ -84,6 +84,18 @@ static struct ggml_tensor * aud_f32(struct ggml_context * ctx, struct ggml_tenso
     return t;
 }
 
+// Request exact full-FP32 tiled matmul on Vulkan (`matmul_f32_f32_exact`)
+// without colliding with GGML_HINT_SRC0_IS_HADAMARD (= 1 in op_params[1]).
+// ggml_mul_mat_get_exact checks `op_params[1] != 0`, while every backend's
+// FWHT path checks `op_params[1] == GGML_HINT_SRC0_IS_HADAMARD (1)`, so
+// value 2 selects exact FP32 tiles on Vulkan and is safely ignored by CPU,
+// CUDA, and Metal.
+static void aud_set_exact_f32_matmul(struct ggml_tensor * t) {
+    if (!t || t->op != GGML_OP_MUL_MAT) { return; }
+    ggml_prec_set_acc(t, GGML_PREC_F32);
+    t->op_params[1] = 2;
+}
+
 struct ggml_tensor * ltx2_audio_pad_replicate(
     struct ggml_context * ctx, struct ggml_tensor * x, int left, int right
 ) {
@@ -94,24 +106,22 @@ struct ggml_tensor * ltx2_audio_pad_replicate(
     struct ggml_tensor * out = x;
     if (left > 0) {
         struct ggml_tensor * first = ggml_cont(ctx, ggml_view_2d(ctx, x, 1, C, x->nb[1], 0));
-        struct ggml_tensor * blk = first;
-        for (int i = 1; i < left; i++) { blk = ggml_concat(ctx, blk, first, 0); }
+        struct ggml_tensor * blk   = (left == 1) ? first : ggml_repeat_4d(ctx, first, left, C, 1, 1);
         out = ggml_concat(ctx, blk, out, 0);
     }
     if (right > 0) {
         struct ggml_tensor * last = ggml_cont(ctx, ggml_view_2d(ctx, x, 1, C, x->nb[1],
                                                                 (size_t) (T - 1) * x->nb[0]));
-        struct ggml_tensor * blk = last;
-        for (int i = 1; i < right; i++) { blk = ggml_concat(ctx, blk, last, 0); }
+        struct ggml_tensor * blk  = (right == 1) ? last : ggml_repeat_4d(ctx, last, right, C, 1, 1);
         out = ggml_concat(ctx, out, blk, 0);
     }
     return out;
 }
 
 // conv1d over [T, IC] with a [K, IC, OC] kernel. This is ggml_conv_1d's body
-// with ONE change: the im2col buffer is F32 rather than the hardcoded F16.
-// F16 costs ~3 decimal digits on every activation, which is invisible in a
-// shape assertion and shows up as a noise floor in a parity comparison.
+// with TWO changes: the im2col buffer is F32 rather than the hardcoded F16,
+// and ggml_mul_mat_set_exact(r, true) selects full FP32 exact tiles on Vulkan
+// (eliminating FP16 operand staging noise).
 static struct ggml_tensor * aud_conv1d(
     struct ggml_context * ctx, struct ggml_tensor * x,
     struct ggml_tensor * w, struct ggml_tensor * b, int s0, int p0, int d0
@@ -125,6 +135,7 @@ static struct ggml_tensor * aud_conv1d(
         ctx,
         ggml_reshape_2d(ctx, im, im->ne[0], im->ne[1] * im->ne[2]),
         ggml_reshape_2d(ctx, w,  w->ne[0] * w->ne[1], w->ne[2]));   // [OW, OC]
+    aud_set_exact_f32_matmul(r);
     if (b) {
         r = ggml_add(ctx, r, ggml_reshape_2d(ctx, aud_f32(ctx, b), 1, ggml_nelements(b)));
     }
@@ -151,6 +162,7 @@ static struct ggml_tensor * aud_conv1d_shared(
         ctx,
         ggml_reshape_2d(ctx, im, im->ne[0], im->ne[1] * im->ne[2]),
         ggml_reshape_2d(ctx, w,  w->ne[0] * w->ne[1], w->ne[2]));   // [OW*C, OC]
+    aud_set_exact_f32_matmul(r);
     if (OC == 1) {
         return ggml_reshape_2d(ctx, r, OW, C);
     }
@@ -220,32 +232,52 @@ struct ggml_tensor * ltx2_audio_snake_beta(
                                      ggml_scale_bias(ctx, b, 1.0f, 1e-9f)));
 }
 
-struct ggml_tensor * ltx2_audio_conv_transpose_1d(
+// GEMM + parallel col2im_1d ConvTranspose1d using a pre-transposed [Cin, K*Cout]
+// F32 weight matrix. Supported natively on Vulkan, CUDA, Metal, and CPU,
+// replacing the single-workgroup-per-channel conv_transpose_1d shader with a
+// full tiled GEMM + parallel gather-scatter (and built-in symmetric pad trim).
+static struct ggml_tensor * aud_conv_transpose_1d_ex(
     struct ggml_context * ctx, struct ggml_tensor * x,
-    struct ggml_tensor * w, struct ggml_tensor * b, int stride, int pad
+    struct ggml_tensor * w_t, struct ggml_tensor * b,
+    int64_t K, int64_t Cout, int stride, int pad
 ) {
-    if (!x || !w) { return nullptr; }
+    if (!x || !w_t || stride < 1 || pad < 0 || K < 1 || Cout < 1) { return nullptr; }
     if (!ggml_is_contiguous(x)) { x = ggml_cont(ctx, x); }
-    // GGML's own conv_transpose_1d asserts p0 == 0, so PyTorch's `padding`
-    // (which trims BOTH ends of the unpadded result) is applied by hand.
-    struct ggml_tensor * y = ggml_conv_transpose_1d(ctx, aud_f32(ctx, w), x, stride, 0, 1);
-    if (pad > 0) {
-        const int64_t L = y->ne[0] - 2 * (int64_t) pad;
-        if (L <= 0) {
-            fprintf(stderr, "ltx2_audio_conv_transpose_1d: padding %d trims away the whole "
-                            "%lld-sample result\n", pad, (long long) y->ne[0]);
-            return nullptr;
-        }
-        y = ggml_cont(ctx, ggml_view_2d(ctx, y, L, y->ne[1], y->nb[1],
-                                        (size_t) pad * y->nb[0]));
+    const int64_t L_in  = x->ne[0];
+    const int64_t L_raw = (L_in - 1) * (int64_t) stride + K;
+    const int64_t L_out = L_raw - 2 * (int64_t) pad;
+    if (L_out <= 0) {
+        fprintf(stderr, "ltx2_audio_conv_transpose_1d: padding %d trims away the whole "
+                        "%lld-sample result\n", pad, (long long) L_raw);
+        return nullptr;
     }
+    struct ggml_tensor * x_t  = ggml_cont(ctx, ggml_transpose(ctx, x)); // [Cin, L_in]
+    struct ggml_tensor * cols = ggml_mul_mat(ctx, w_t, x_t);            // [K*Cout, L_in]
+    aud_set_exact_f32_matmul(cols);
+    struct ggml_tensor * y    = ggml_col2im_1d(ctx, cols, stride, (int) Cout, pad); // [L_out, Cout]
     if (b) {
         y = ggml_add(ctx, y, ggml_reshape_2d(ctx, aud_f32(ctx, b), 1, ggml_nelements(b)));
     }
     return y;
 }
 
+struct ggml_tensor * ltx2_audio_conv_transpose_1d(
+    struct ggml_context * ctx, struct ggml_tensor * x,
+    struct ggml_tensor * w, struct ggml_tensor * b, int stride, int pad
+) {
+    if (!x || !w) { return nullptr; }
+    struct ggml_tensor * wf = aud_f32(ctx, w);
+    const int64_t K    = wf->ne[0];
+    const int64_t Cout = wf->ne[1];
+    const int64_t Cin  = wf->ne[2];
+    if (!ggml_is_contiguous(wf)) { wf = ggml_cont(ctx, wf); }
+    struct ggml_tensor * w_t = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, wf, K * Cout, Cin)));
+    return aud_conv_transpose_1d_ex(ctx, x, w_t, b, K, Cout, stride, pad);
+}
+
 // 2-D conv on [W=mel, H=time, C, 1]: CAUSAL (k-1, 0) along H, zeros along W.
+// Lowered explicitly with F32 im2col + exact F32 mul_mat (ggml_conv_2d hardcodes
+// F16 im2col for F32 weights, which introduces ~2e-3 noise on Vulkan).
 static struct ggml_tensor * aud_conv2d_causal(
     struct ggml_context * ctx, struct ggml_tensor * x,
     struct ggml_tensor * w, struct ggml_tensor * b, int causal_h
@@ -257,7 +289,16 @@ static struct ggml_tensor * aud_conv2d_causal(
     if (kw > 1 || kh > 1) {
         x = ggml_pad_ext(ctx, x, kw / 2, kw / 2, ph_top, ph_bot, 0, 0, 0, 0);
     }
-    struct ggml_tensor * y = ggml_conv_2d(ctx, aud_f32(ctx, w), x, 1, 1, 0, 0, 1, 1);
+    if (!ggml_is_contiguous(x)) { x = ggml_cont(ctx, x); }
+    struct ggml_tensor * wf = aud_f32(ctx, w);
+    struct ggml_tensor * im = ggml_im2col(ctx, wf, x, 1, 1, 0, 0, 1, 1, true, GGML_TYPE_F32);
+    struct ggml_tensor * y  = ggml_mul_mat(
+        ctx,
+        ggml_reshape_2d(ctx, im, im->ne[0], im->ne[3] * im->ne[2] * im->ne[1]),
+        ggml_reshape_2d(ctx, wf, wf->ne[0] * wf->ne[1] * wf->ne[2], wf->ne[3]));
+    aud_set_exact_f32_matmul(y);
+    y = ggml_reshape_4d(ctx, y, im->ne[1], im->ne[2], im->ne[3], wf->ne[3]);
+    y = ggml_cont(ctx, ggml_permute(ctx, y, 0, 1, 3, 2));
     if (b) {
         y = ggml_add(ctx, y, ggml_reshape_4d(ctx, aud_f32(ctx, b), 1, 1, ggml_nelements(b), 1));
     }
@@ -294,14 +335,16 @@ static struct ggml_tensor * aud_pixel_norm(struct ggml_context * ctx, struct ggm
 static struct ggml_tensor * aud_upsample_2x(struct ggml_context * ctx, struct ggml_tensor * x) {
     if (!ggml_is_contiguous(x)) { x = ggml_cont(ctx, x); }
     const int64_t W = x->ne[0], H = x->ne[1], C = x->ne[2];
+    // Keep H and C in separate dimensions [ne2=H, ne3=C] rather than folding
+    // H*C into ne2 so CUDA concat grid dimensions never exceed 65535 even on
+    // multi-minute clips.
     // mel axis: [W, H, C] -> [2W, H, C]
-    struct ggml_tensor * r = ggml_reshape_4d(ctx, x, 1, W, H * C, 1);
-    r = ggml_concat(ctx, r, r, 0);                                   // [2, W, H*C, 1]
+    struct ggml_tensor * r = ggml_reshape_4d(ctx, x, 1, W, H, C);
+    r = ggml_concat(ctx, r, r, 0);                                   // [2, W, H, C]
     r = ggml_reshape_4d(ctx, ggml_cont(ctx, r), 2 * W, H, C, 1);
-    // time axis: [2W, H, C] -> [2W, 2H, C]. Duplicating rows is a concat on a
-    // unit axis inserted between W and H, the same trick one rank up.
-    struct ggml_tensor * s = ggml_reshape_4d(ctx, r, 2 * W, 1, H * C, 1);
-    s = ggml_concat(ctx, s, s, 1);                                   // [2W, 2, H*C, 1]
+    // time axis: [2W, H, C] -> [2W, 2H, C].
+    struct ggml_tensor * s = ggml_reshape_4d(ctx, r, 2 * W, 1, H, C);
+    s = ggml_concat(ctx, s, s, 1);                                   // [2W, 2, H, C]
     return ggml_reshape_4d(ctx, ggml_cont(ctx, s), 2 * W, 2 * H, C, 1);
 }
 
@@ -325,7 +368,13 @@ static struct ggml_tensor * aud_drop_first_row(struct ggml_context * ctx, struct
 
 namespace {
 
-struct aud_conv_w { struct ggml_tensor * w = nullptr; struct ggml_tensor * b = nullptr; };
+struct aud_conv_w {
+    struct ggml_tensor * w   = nullptr;
+    struct ggml_tensor * b   = nullptr;
+    struct ggml_tensor * w_t = nullptr;     // pre-transposed [Cin, K*Cout] F32 for ConvTranspose1d
+    int64_t k    = 0;
+    int64_t cout = 0;
+};
 
 struct aud_res_w {
     aud_conv_w c1, c2, nin;
@@ -333,9 +382,11 @@ struct aud_res_w {
 };
 
 struct aud_act_w {
-    struct ggml_tensor * alpha = nullptr;
-    struct ggml_tensor * beta  = nullptr;
-    struct ggml_tensor * filt  = nullptr;   // the DownSample1d lowpass, as stored
+    struct ggml_tensor * alpha     = nullptr;
+    struct ggml_tensor * beta      = nullptr;
+    struct ggml_tensor * filt      = nullptr;   // the DownSample1d lowpass, as stored / F32
+    struct ggml_tensor * a_eff     = nullptr;   // precomputed [1, C] F32: logscale ? exp(alpha) : alpha
+    struct ggml_tensor * inv_b_eff = nullptr;   // precomputed [1, C] F32: 1 / ((logscale ? exp(beta) : beta) + 1e-9)
 };
 
 struct aud_amp_w {                          // one AMPBlock1
@@ -431,7 +482,8 @@ struct aud_source {
 
 struct ltx2_audio_vae {
     struct ggml_context * ctx_w     = nullptr;
-    struct ggml_context * ctx_extra = nullptr;   // derived tensors (polyphase kernel)
+    struct ggml_context * ctx_f32   = nullptr;   // pre-widened F32 decode weights + derived kernels (uploaded once to GPU)
+    struct ggml_context * ctx_extra = nullptr;   // legacy / unused when ctx_f32 holds derived tensors
     struct gguf_context * gguf      = nullptr;
 
     struct ltx2_audio_config cfg = {};
@@ -452,7 +504,8 @@ struct ltx2_audio_vae {
 
     struct ggml_tensor * mel_basis     = nullptr;   // ne [n_freq, n_mels]
     struct ggml_tensor * stft_basis    = nullptr;   // ne [n_fft, 1, 2*n_freq]
-    struct ggml_tensor * up_kernel     = nullptr;   // derived polyphase [7, 1, 2]
+    struct ggml_tensor * up_kernel     = nullptr;   // derived polyphase [7, 1, 2] F32
+    struct ggml_tensor * down_filter   = nullptr;   // shared 12-tap [12, 1, 1] F32
 
     std::vector<float> latent_mean, latent_std;
 
@@ -583,9 +636,10 @@ int ltx2_audio_missing_preconditions(const struct ltx2_audio_vae * a) {
 
 void ltx2_audio_free(struct ltx2_audio_vae * a) {
     if (!a) { return; }
-    // The device buffers point into ctx_w's tensors; free them first.
+    // The device buffers point into ctx_f32's tensors; free them first.
     ltx2_gpu_free(a->gpu);
     if (a->gguf)      { gguf_free(a->gguf); }
+    if (a->ctx_f32)   { ggml_free(a->ctx_f32); }
     if (a->ctx_w)     { ggml_free(a->ctx_w); }
     if (a->ctx_extra) { ggml_free(a->ctx_extra); }
     delete a;
@@ -979,11 +1033,140 @@ struct ltx2_audio_vae * ltx2_audio_load(const char * path) {
             return bail("the anti-alias filters are missing or not " +
                         std::to_string(LTX2_AUDIO_RESAMPLE_K) + " taps");
         }
-        struct ggml_init_params ip = { (size_t) 16 * 1024, nullptr, /*.no_alloc =*/ false };
-        a->ctx_extra = ggml_init(ip);
-        if (!a->ctx_extra) { return bail("could not allocate the derived-tensor context"); }
-        a->up_kernel = ltx2_audio_build_up_kernel(a->ctx_extra, ref.data(), (int) ref.size());
+        // Store the verified filter taps temporarily until ctx_f32 is built below.
+        // Pre-widening all decode weights + derived kernels into ctx_f32 eliminates
+        // ~1,100 in-graph BF16->F32 CPY nodes, avoids per-run host staging, and
+        // enables Vulkan fused SnakeBeta + pre-transposed GEMM+col2im_1d upsampling.
+        size_t f32_bytes = 0;
+        auto add_sz = [&](int64_t nelems) {
+            f32_bytes += ggml_tensor_overhead() +
+                         GGML_PAD((size_t) nelems * sizeof(float), GGML_MEM_ALIGN) + 64;
+        };
+        auto add_t = [&](struct ggml_tensor * t) { if (t) { add_sz(ggml_nelements(t)); } };
+        auto add_conv = [&](const aud_conv_w & cw) { add_t(cw.w); add_t(cw.b); };
+        auto add_res  = [&](const aud_res_w & rw) {
+            add_conv(rw.c1); add_conv(rw.c2); if (rw.has_nin) { add_conv(rw.nin); }
+        };
+        auto add_act = [&](const aud_act_w & aw) {
+            add_t(aw.alpha); add_t(aw.beta);
+        };
+        auto add_gen = [&](const aud_gen_w & gw) {
+            add_conv(gw.conv_pre);
+            for (const auto & u : gw.ups) { add_conv(u); }
+            for (const auto & r : gw.rb) {
+                for (const auto & c1 : r.c1) { add_conv(c1); }
+                for (const auto & c2 : r.c2) { add_conv(c2); }
+                for (const auto & a1 : r.a1) { add_act(a1); }
+                for (const auto & a2 : r.a2) { add_act(a2); }
+            }
+            add_act(gw.act_post);
+            add_conv(gw.conv_post);
+        };
+        add_conv(a->vae_conv_in);
+        add_res(a->vae_mid1);
+        add_res(a->vae_mid2);
+        for (const auto & lvl : a->vae_up) { for (const auto & r : lvl) { add_res(r); } }
+        for (const auto & u : a->vae_up_conv) { add_conv(u); }
+        add_conv(a->vae_conv_out);
+        add_gen(a->voc);
+        add_gen(a->bwe);
+        add_t(a->mel_basis);
+        add_t(a->stft_basis);
+        add_sz((LTX2_AUDIO_RESAMPLE_K / 2 + 1) * 2); // up_kernel [7, 1, 2]
+        add_sz(LTX2_AUDIO_RESAMPLE_K);               // down_filter [12, 1, 1]
+
+        struct ggml_init_params ip = { f32_bytes + 1024 * 1024, nullptr, /*.no_alloc =*/ false };
+        a->ctx_f32 = ggml_init(ip);
+        if (!a->ctx_f32) { return bail("could not allocate the F32 decode weight context"); }
+
+        auto widen_t = [&](struct ggml_tensor * & t) -> bool {
+            if (!t) { return true; }
+            std::vector<float> tmp;
+            if (!aud_read_f32(t, tmp)) { return false; }
+            struct ggml_tensor * dst = ggml_new_tensor(a->ctx_f32, GGML_TYPE_F32, ggml_n_dims(t), t->ne);
+            if (!dst) { return false; }
+            ggml_set_name(dst, ggml_get_name(t));
+            memcpy(dst->data, tmp.data(), tmp.size() * sizeof(float));
+            t = dst;
+            return true;
+        };
+        auto widen_conv = [&](aud_conv_w & cw) -> bool {
+            return widen_t(cw.w) && widen_t(cw.b);
+        };
+        auto widen_convT = [&](aud_conv_w & cw) -> bool {
+            if (!cw.w) { return false; }
+            const int64_t K    = cw.w->ne[0];
+            const int64_t Cout = cw.w->ne[1];
+            const int64_t Cin  = cw.w->ne[2];
+            std::vector<float> tmp;
+            if (!aud_read_f32(cw.w, tmp)) { return false; }
+            struct ggml_tensor * wt = ggml_new_tensor_2d(a->ctx_f32, GGML_TYPE_F32, Cin, K * Cout);
+            if (!wt) { return false; }
+            ggml_set_name(wt, ggml_get_name(cw.w));
+            float * d = (float *) wt->data;
+            for (int64_t ic = 0; ic < Cin; ic++) {
+                for (int64_t oc = 0; oc < Cout; oc++) {
+                    for (int64_t k = 0; k < K; k++) {
+                        d[(size_t) ((oc * K + k) * Cin + ic)] =
+                            tmp[(size_t) ((ic * Cout + oc) * K + k)];
+                    }
+                }
+            }
+            cw.w_t  = wt;
+            cw.k    = K;
+            cw.cout = Cout;
+            return widen_t(cw.b);
+        };
+        auto widen_res = [&](aud_res_w & rw) -> bool {
+            return widen_conv(rw.c1) && widen_conv(rw.c2) && (!rw.has_nin || widen_conv(rw.nin));
+        };
+
+        a->up_kernel = ltx2_audio_build_up_kernel(a->ctx_f32, ref.data(), (int) ref.size());
         if (!a->up_kernel) { return bail("could not build the polyphase up-sampling kernel"); }
+        a->down_filter = ggml_new_tensor_3d(a->ctx_f32, GGML_TYPE_F32, LTX2_AUDIO_RESAMPLE_K, 1, 1);
+        if (!a->down_filter) { return bail("could not build the shared lowpass filter tensor"); }
+        memcpy(a->down_filter->data, ref.data(), ref.size() * sizeof(float));
+
+        const int logscale = c.snake_logscale;
+        auto widen_act = [&](aud_act_w & aw) -> bool {
+            std::vector<float> al, be;
+            if (!aud_read_f32(aw.alpha, al) || !aud_read_f32(aw.beta, be)) { return false; }
+            const int64_t C = (int64_t) al.size();
+            struct ggml_tensor * ta = ggml_new_tensor_2d(a->ctx_f32, GGML_TYPE_F32, 1, C);
+            struct ggml_tensor * tb = ggml_new_tensor_2d(a->ctx_f32, GGML_TYPE_F32, 1, C);
+            if (!ta || !tb) { return false; }
+            float * da = (float *) ta->data;
+            float * db = (float *) tb->data;
+            for (int64_t ci = 0; ci < C; ci++) {
+                const double av = logscale ? exp((double) al[(size_t) ci]) : (double) al[(size_t) ci];
+                const double bv = logscale ? exp((double) be[(size_t) ci]) : (double) be[(size_t) ci];
+                da[ci] = (float) av;
+                db[ci] = (float) (1.0 / (bv + 1e-9));
+            }
+            aw.a_eff     = ta;
+            aw.inv_b_eff = tb;
+            aw.filt      = a->down_filter;
+            return true;
+        };
+        auto widen_gen = [&](aud_gen_w & gw) -> bool {
+            if (!widen_conv(gw.conv_pre)) { return false; }
+            for (auto & u : gw.ups) { if (!widen_convT(u)) { return false; } }
+            for (auto & r : gw.rb) {
+                for (auto & c1 : r.c1) { if (!widen_conv(c1)) { return false; } }
+                for (auto & c2 : r.c2) { if (!widen_conv(c2)) { return false; } }
+                for (auto & a1 : r.a1) { if (!widen_act(a1))  { return false; } }
+                for (auto & a2 : r.a2) { if (!widen_act(a2))  { return false; } }
+            }
+            return widen_act(gw.act_post) && widen_conv(gw.conv_post);
+        };
+
+        bool wok = widen_conv(a->vae_conv_in) && widen_res(a->vae_mid1) && widen_res(a->vae_mid2);
+        for (auto & lvl : a->vae_up) { for (auto & r : lvl) { wok = wok && widen_res(r); } }
+        for (auto & u : a->vae_up_conv) { wok = wok && widen_conv(u); }
+        wok = wok && widen_conv(a->vae_conv_out) &&
+              widen_gen(a->voc) && widen_gen(a->bwe) &&
+              widen_t(a->mel_basis) && widen_t(a->stft_basis);
+        if (!wok) { return bail("failed to widen audio decode weights to F32"); }
     }
 
     // ---- per-channel statistics -------------------------------------------
@@ -1096,7 +1279,7 @@ struct aud_run {
         gf = ggml_new_graph_custom(ctx, n_nodes, false);
         ggml_build_forward_expand(gf, out);
 
-        if (a && ltx2_gpu_prepare(a->gpu, a->ctx_w, a->n_threads, "audio", "audio chain")) {
+        if (a && ltx2_gpu_prepare(a->gpu, a->ctx_f32 ? a->ctx_f32 : a->ctx_w, a->n_threads, "audio", "audio chain")) {
             std::vector<std::pair<struct ggml_tensor *, const void *>> ins;
             ins.reserve(inputs.size());
             for (const auto & in : inputs) { ins.push_back({ in.first, (const void *) in.second }); }
@@ -1313,7 +1496,15 @@ static struct ggml_tensor * aud_act1d(
 ) {
     x = ltx2_audio_antialias_up(ctx, x, a->up_kernel);
     if (!x) { return nullptr; }
-    x = ltx2_audio_snake_beta(ctx, x, act.alpha, act.beta, a->cfg.snake_logscale);
+    if (act.a_eff && act.inv_b_eff) {
+        // Exact 5-op SnakeBeta pattern matched by ggml-vulkan's fused
+        // pipeline_snake_f32 shader: x + sin(x * a_eff)^2 * inv_b_eff.
+        if (!ggml_is_contiguous(x)) { x = ggml_cont(ctx, x); }
+        struct ggml_tensor * s = ggml_sin(ctx, ggml_mul(ctx, x, act.a_eff));
+        x = ggml_add(ctx, x, ggml_mul(ctx, ggml_sqr(ctx, s), act.inv_b_eff));
+    } else {
+        x = ltx2_audio_snake_beta(ctx, x, act.alpha, act.beta, a->cfg.snake_logscale);
+    }
     if (!x) { return nullptr; }
     return ltx2_audio_antialias_down(ctx, x, act.filt);
 }
@@ -1326,8 +1517,14 @@ static struct ggml_tensor * aud_generator(
     if (!x) { return nullptr; }
     const size_t n_k = g.rkern.size();
     for (size_t i = 0; i < g.ups.size(); i++) {
-        x = ltx2_audio_conv_transpose_1d(ctx, x, g.ups[i].w, g.ups[i].b,
+        if (g.ups[i].w_t) {
+            x = aud_conv_transpose_1d_ex(ctx, x, g.ups[i].w_t, g.ups[i].b,
+                                         g.ups[i].k, g.ups[i].cout,
                                          g.rates[i], (g.ukern[i] - g.rates[i]) / 2);
+        } else {
+            x = ltx2_audio_conv_transpose_1d(ctx, x, g.ups[i].w, g.ups[i].b,
+                                             g.rates[i], (g.ukern[i] - g.rates[i]) / 2);
+        }
         if (!x) { return nullptr; }
         struct ggml_tensor * acc = nullptr;
         for (size_t j = 0; j < n_k; j++) {
@@ -1574,6 +1771,7 @@ static bool aud_mel_of_pcm(struct ltx2_audio_vae * a, const float * pcm, int n_f
     struct ggml_tensor * mag = ggml_sqrt(ctx, ggml_add(ctx, ggml_sqr(ctx, re), ggml_sqr(ctx, im)));
     struct ggml_tensor * y = ggml_mul_mat(ctx, aud_f32(ctx, a->mel_basis),
                                           ggml_reshape_2d(ctx, mag, n_freq, nT * CH));
+    aud_set_exact_f32_matmul(y);
     y = ggml_log(ctx, ggml_clamp(ctx, y, c.mel_clip, 3.4e38f));   // [mel_bins, nT*CH]
     ggml_set_output(y);
 

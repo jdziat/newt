@@ -8,8 +8,10 @@
 #include "llama-ltx2.h"
 #include "llama-ltx2-gpu.h"
 #include "kiln-kernels-ltx2-sparse.hpp"
+#include "gguf.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1035,6 +1037,453 @@ static int test_gpu_sparse_attention_graph_no_custom3_and_parity() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// 7. Live GPU Audio Chain (Audio VAE + BigVGAN Vocoder + Causal STFT/Mel + BWE)
+//    Zero Vulkan0 Refused Nodes, Exact CPU-vs-GPU Parity (max_abs < 1e-3,
+//    cos >= 0.9999), LLAMA_LTX2_AUDIO_CPU=1 Fallback, & Real GPU Speedup!
+// ---------------------------------------------------------------------------
+static int test_gpu_audio_chain_vulkan_parity_and_speedup() {
+    // Verify LLAMA_LTX2_AUDIO_CPU=1 cleanly pins audio to CPU
+    setenv("LLAMA_LTX2_AUDIO_CPU", "1", 1);
+    CHECK(!ltx2_audio_would_use_gpu(), "LLAMA_LTX2_AUDIO_CPU=1 must disable GPU audio offload");
+    unsetenv("LLAMA_LTX2_AUDIO_CPU");
+
+    const bool has_gpu = ltx2_audio_would_use_gpu();
+
+    // Build a valid, structurally faithful LTX-2.5 Audio GGUF (BF16 weights) in /tmp
+    // with Audio VAE decoder (3 levels, causal 2D convs, pixel_norm, 2x upsample),
+    // BigVGAN 16 kHz vocoder (5 upsamples [5,4,2,2,2] = 160x, SnakeBeta, AMP blocks),
+    // causal STFT + Mel basis, and BWE 48 kHz residual generator ([6,5,2,2,2] = 240x).
+    const std::string gguf_path = "/tmp/test_ltx2_audio_waveg_g3.gguf";
+    {
+        struct gguf_context * g = gguf_init_empty();
+        CHECK(g != nullptr, "gguf_init_empty");
+
+        gguf_set_val_str(g, "ltx2.vae_kind", "audio");
+        gguf_set_val_u32(g, "ltx2.audio.sample_rate",        16000);
+        gguf_set_val_u32(g, "ltx2.audio.output_sample_rate", 48000);
+        gguf_set_val_u32(g, "ltx2.audio.channels",           2);
+        gguf_set_val_u32(g, "ltx2.audio.latent_channels",    128);
+        gguf_set_val_u32(g, "ltx2.audio.z_channels",         8);
+        gguf_set_val_u32(g, "ltx2.audio.mel_bins",           64);
+        gguf_set_val_u32(g, "ltx2.audio.mel_latent_bins",    16);
+        gguf_set_val_u32(g, "ltx2.audio.vae_num_res_blocks", 1);
+        gguf_set_val_u32(g, "ltx2.audio.vae_num_levels",     3);
+        gguf_set_val_u32(g, "ltx2.audio.hop_length",         160);
+        gguf_set_val_u32(g, "ltx2.audio.bwe.hop_length",     80);
+        gguf_set_val_u32(g, "ltx2.audio.bwe.n_fft",          512);
+        gguf_set_val_u32(g, "ltx2.audio.bwe.upsample_total", 240);
+        gguf_set_val_u32(g, "ltx2.audio.bwe.is_residual",    1);
+        gguf_set_val_u32(g, "ltx2.audio.snake_logscale",     1);
+        gguf_set_val_f32(g, "ltx2.audio.norm_eps",           1e-6f);
+        gguf_set_val_f32(g, "ltx2.audio.mel_clip",           1e-5f);
+
+        const int32_t voc_rates[5] = { 5, 4, 2, 2, 2 };
+        const int32_t voc_ukern[5] = { 11, 8, 4, 4, 4 };
+        const int32_t bwe_rates[5] = { 6, 5, 2, 2, 2 };
+        const int32_t bwe_ukern[5] = { 12, 11, 4, 4, 4 };
+        const int32_t rkern[2]     = { 3, 7 };
+        const int32_t rdil[4]      = { 1, 3, 1, 3 };
+
+        auto set_gen_kv = [&](const char * tag, const int32_t * rates, const int32_t * ukern, int init_ch) {
+            const std::string p = std::string("ltx2.audio.") + tag + ".";
+            gguf_set_arr_data(g, (p + "upsample_rates").c_str(),     GGUF_TYPE_INT32, rates, 5);
+            gguf_set_arr_data(g, (p + "upsample_kernels").c_str(),   GGUF_TYPE_INT32, ukern, 5);
+            gguf_set_arr_data(g, (p + "resblock_kernels").c_str(),   GGUF_TYPE_INT32, rkern, 2);
+            gguf_set_arr_data(g, (p + "resblock_dilations").c_str(), GGUF_TYPE_INT32, rdil,  4);
+            gguf_set_val_u32 (g, (p + "initial_channels").c_str(),   (uint32_t) init_ch);
+            gguf_set_val_u32 (g, (p + "use_tanh_at_final").c_str(),  0);
+            gguf_set_val_u32 (g, (p + "use_bias_at_final").c_str(),  1);
+            gguf_set_val_u32 (g, (p + "apply_final_activation").c_str(), 1);
+            gguf_set_val_u32 (g, (p + "config_apply_final_activation").c_str(), 1);
+        };
+        set_gen_kv("vocoder", voc_rates, voc_ukern, 256);
+        set_gen_kv("bwe",     bwe_rates, bwe_ukern, 256);
+
+        const size_t ctx_mem = 128ull * 1024 * 1024;
+        struct ggml_init_params gp = { ctx_mem, nullptr, /*no_alloc=*/ false };
+        struct ggml_context * wctx = ggml_init(gp);
+        CHECK(wctx != nullptr, "synthetic audio weight ggml_init");
+
+        std::mt19937 rng(20261230);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+
+        auto add_bf16 = [&](const std::string & name, std::vector<int64_t> dims, float scale, float bias = 0.0f) {
+            struct ggml_tensor * t = ggml_new_tensor(wctx, GGML_TYPE_BF16, (int) dims.size(), dims.data());
+            ggml_set_name(t, name.c_str());
+            uint16_t * dst = (uint16_t *) t->data;
+            const int64_t n = ggml_nelements(t);
+            for (int64_t i = 0; i < n; ++i) {
+                const float v = bias + scale * nd(rng);
+                uint32_t bits = 0;
+                std::memcpy(&bits, &v, sizeof(bits));
+                dst[i] = (uint16_t) (bits >> 16);
+            }
+            gguf_add_tensor(g, t);
+        };
+        auto add_f32_arr = [&](const std::string & name, std::vector<int64_t> dims, const std::vector<float> & vals) {
+            struct ggml_tensor * t = ggml_new_tensor(wctx, GGML_TYPE_F32, (int) dims.size(), dims.data());
+            ggml_set_name(t, name.c_str());
+            std::memcpy(t->data, vals.data(), vals.size() * sizeof(float));
+            gguf_add_tensor(g, t);
+        };
+
+        // Shared 12-tap anti-alias lowpass filter (sums to ~1.0)
+        const std::vector<float> filt12 = {
+            -0.008f, -0.015f, 0.020f, 0.075f, 0.178f, 0.250f,
+             0.250f,  0.178f, 0.075f, 0.020f, -0.015f, -0.008f
+        };
+
+        auto add_conv2d = [&](const std::string & p, int64_t ic, int64_t oc, int64_t k) {
+            const float sc = 0.85f / std::sqrt((float) (ic * k * k));
+            add_bf16(p + ".conv.weight", { k, k, ic, oc }, sc);
+            add_bf16(p + ".conv.bias",   { oc }, 0.05f);
+        };
+        auto add_conv1d = [&](const std::string & p, int64_t ic, int64_t oc, int64_t k) {
+            const float sc = 0.85f / std::sqrt((float) (ic * k));
+            add_bf16(p + ".weight", { k, ic, oc }, sc);
+            add_bf16(p + ".bias",   { oc }, 0.05f);
+        };
+        auto add_convT1d = [&](const std::string & p, int64_t cin, int64_t cout, int64_t k) {
+            const float sc = 0.90f / std::sqrt((float) (cin * k));
+            add_bf16(p + ".weight", { k, cout, cin }, sc);
+            add_bf16(p + ".bias",   { cout }, 0.05f);
+        };
+        auto add_act = [&](const std::string & p, int64_t ch) {
+            add_bf16(p + ".act.alpha", { ch }, 0.25f, 0.0f);
+            add_bf16(p + ".act.beta",  { ch }, 0.25f, 0.0f);
+            add_f32_arr(p + ".downsample.lowpass.filter", { 12, 1, 1 }, filt12);
+            add_f32_arr(p + ".upsample.filter",           { 12, 1, 1 }, filt12);
+        };
+
+        // Audio VAE Decoder (channels 128 -> 128 -> 64 -> 32 -> 2)
+        int ch = 128;
+        add_conv2d("audio_vae.decoder.conv_in", 8, ch, 3);
+        for (int m = 1; m <= 2; ++m) {
+            const std::string mp = "audio_vae.decoder.mid.block_" + std::to_string(m);
+            add_conv2d(mp + ".conv1", ch, ch, 3);
+            add_conv2d(mp + ".conv2", ch, ch, 3);
+        }
+        const int lvl_ch[3] = { 128, 64, 32 };
+        for (int lev = 2; lev >= 0; --lev) {
+            const int oc = lvl_ch[2 - lev];
+            for (int b = 0; b <= 1; ++b) {
+                const std::string bp = "audio_vae.decoder.up." + std::to_string(lev) + ".block." + std::to_string(b);
+                add_conv2d(bp + ".conv1", ch, oc, 3);
+                add_conv2d(bp + ".conv2", oc, oc, 3);
+                if (oc != ch) {
+                    add_conv2d(bp + ".nin_shortcut", ch, oc, 1);
+                }
+                ch = oc;
+            }
+            if (lev != 0) {
+                add_conv2d("audio_vae.decoder.up." + std::to_string(lev) + ".upsample.conv", ch, ch, 3);
+            }
+        }
+        add_conv2d("audio_vae.decoder.conv_out", ch, 2, 3);
+
+        // Two BigVGAN generators (vocoder + bwe_generator)
+        auto add_generator = [&](const std::string & p, const int32_t * ukern, int init_ch) {
+            int gc = init_ch;
+            add_conv1d(p + ".conv_pre", 128, gc, 7);
+            for (int i = 0; i < 5; ++i) {
+                add_convT1d(p + ".ups." + std::to_string(i), gc, gc / 2, ukern[i]);
+                gc /= 2;
+                for (int j = 0; j < 2; ++j) {
+                    const std::string rp = p + ".resblocks." + std::to_string(i * 2 + j);
+                    for (int l = 0; l < 2; ++l) {
+                        add_conv1d(rp + ".convs1." + std::to_string(l), gc, gc, rkern[j]);
+                        add_conv1d(rp + ".convs2." + std::to_string(l), gc, gc, rkern[j]);
+                        add_act(rp + ".acts1." + std::to_string(l), gc);
+                        add_act(rp + ".acts2." + std::to_string(l), gc);
+                    }
+                }
+            }
+            add_act(p + ".act_post", gc);
+            add_conv1d(p + ".conv_post", gc, 2, 7);
+        };
+        add_generator("vocoder.vocoder",       voc_ukern, 256);
+        add_generator("vocoder.bwe_generator", bwe_ukern, 256);
+
+        // Mel & STFT bases
+        {
+            std::vector<float> mb(257 * 64, 0.0f);
+            for (int m = 0; m < 64; ++m) {
+                for (int f = 0; f < 4; ++f) {
+                    mb[(size_t) m * 257 + (size_t) (m * 4 + f)] = 0.25f;
+                }
+            }
+            add_f32_arr("vocoder.mel_stft.mel_basis", { 257, 64 }, mb);
+
+            std::vector<float> sb(512 * 514, 0.0f);
+            for (int f = 0; f < 257; ++f) {
+                for (int n = 0; n < 512; ++n) {
+                    const double ang = 2.0 * 3.14159265358979323846 * (double) f * (double) n / 512.0;
+                    const double win = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * (double) n / 512.0);
+                    sb[(size_t) f * 512 + n]         = (float) (win * std::cos(ang) * 0.05);
+                    sb[(size_t) (257 + f) * 512 + n] = (float) (-win * std::sin(ang) * 0.05);
+                }
+            }
+            add_f32_arr("vocoder.mel_stft.stft_fn.forward_basis", { 512, 1, 514 }, sb);
+        }
+
+        // Per-channel stats
+        std::vector<float> mean_v(128, 0.05f), std_v(128, 0.85f);
+        add_f32_arr("audio_vae.per_channel_statistics.mean-of-means", { 128 }, mean_v);
+        add_f32_arr("audio_vae.per_channel_statistics.std-of-means",  { 128 }, std_v);
+
+        CHECK(gguf_write_to_file(g, gguf_path.c_str(), false), "gguf_write_to_file");
+        gguf_free(g);
+        ggml_free(wctx);
+    }
+
+    // LTX-2.5 512x320x25f audio latent length: 26 latent frames -> 101 mel frames
+    // -> 16,160 16 kHz samples -> 48,480 48 kHz samples!
+    const int64_t T_lat = 26;
+    struct ggml_init_params lp = { 1024 * 1024, nullptr, /*no_alloc=*/ false };
+    struct ggml_context * lctx = ggml_init(lp);
+    CHECK(lctx != nullptr, "audio latent ctx");
+    struct ggml_tensor * latent = ggml_new_tensor_2d(lctx, GGML_TYPE_F32, 128, T_lat);
+    {
+        std::mt19937 lrng(987654);
+        std::normal_distribution<float> lnd(0.0f, 0.8f);
+        float * ld = (float *) latent->data;
+        for (int64_t i = 0; i < ggml_nelements(latent); ++i) { ld[i] = lnd(lrng); }
+    }
+
+    struct audio_run_out {
+        std::vector<float> mel, p16, p48;
+        double ms_mel = 0.0, ms_voc = 0.0, ms_bwe = 0.0, ms_tot = 0.0;
+    };
+
+    auto run_chain = [&](bool force_cpu, audio_run_out & out) -> bool {
+        if (force_cpu) { setenv("LLAMA_LTX2_AUDIO_CPU", "1", 1); }
+        else           { unsetenv("LLAMA_LTX2_AUDIO_CPU"); }
+
+        struct ltx2_audio_vae * a = ltx2_audio_load(gguf_path.c_str());
+        if (!a) { unsetenv("LLAMA_LTX2_AUDIO_CPU"); return false; }
+        ltx2_audio_set_n_threads(a, 8);
+        if (!ltx2_audio_set_latent_space(a, LTX2_LATENT_NORMALIZED) ||
+            !ltx2_audio_set_bandwidth_extension(a, 1)) {
+            ltx2_audio_free(a);
+            unsetenv("LLAMA_LTX2_AUDIO_CPU");
+            return false;
+        }
+
+        // Warmup run (uploads weights on GPU once so steady-state warm render timing is measured)
+        {
+            float * wm = nullptr; float * w16 = nullptr; float * w48 = nullptr;
+            int wT = 0, wn16 = 0, wn48 = 0;
+            bool ok = ltx2_audio_decode_mel(a, latent, &wm, &wT) &&
+                      ltx2_audio_vocode(a, wm, wT, &w16, &wn16) &&
+                      ltx2_audio_extend(a, w16, wn16, &w48, &wn48);
+            free(wm); free(w16); free(w48);
+            if (!ok) {
+                ltx2_audio_free(a);
+                unsetenv("LLAMA_LTX2_AUDIO_CPU");
+                return false;
+            }
+        }
+
+        if (!force_cpu) { ltx2_gpu_census_reset(); }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        float * mel = nullptr; float * p16 = nullptr; float * p48 = nullptr;
+        int T = 0, n16 = 0, n48 = 0;
+        bool ok = ltx2_audio_decode_mel(a, latent, &mel, &T);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (ok) { ok = ltx2_audio_vocode(a, mel, T, &p16, &n16); }
+        const auto t2 = std::chrono::steady_clock::now();
+        if (ok) { ok = ltx2_audio_extend(a, p16, n16, &p48, &n48); }
+        const auto t3 = std::chrono::steady_clock::now();
+
+        if (ok) {
+            out.ms_mel = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            out.ms_voc = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            out.ms_bwe = std::chrono::duration<double, std::milli>(t3 - t2).count();
+            out.ms_tot = std::chrono::duration<double, std::milli>(t3 - t0).count();
+            out.mel.assign(mel, mel + (size_t) T   * 128);
+            out.p16.assign(p16, p16 + (size_t) n16 * 2);
+            out.p48.assign(p48, p48 + (size_t) n48 * 2);
+        }
+        free(mel); free(p16); free(p48);
+        ltx2_audio_free(a);
+        unsetenv("LLAMA_LTX2_AUDIO_CPU");
+        return ok;
+    };
+
+    audio_run_out cpu_out;
+    CHECK(run_chain(/*force_cpu=*/ true, cpu_out), "CPU audio reference chain failed");
+    CHECK(cpu_out.mel.size() == 101 * 128 && cpu_out.p16.size() == 16160 * 2 && cpu_out.p48.size() == 48480 * 2,
+          "audio output shapes must match 26 -> 101 mel -> 16160 @ 16kHz -> 48480 @ 48kHz");
+
+    if (has_gpu) {
+        audio_run_out gpu_out;
+        CHECK(run_chain(/*force_cpu=*/ false, gpu_out), "GPU audio chain failed");
+
+        const int accel_runs = ltx2_gpu_accel_runs();
+        const int refused    = ltx2_gpu_refused_total();
+        const int off_dev    = ltx2_gpu_off_device_total();
+        CHECK(accel_runs >= 4, "all 4 audio stages (VAE, vocoder, STFT/mel, BWE) must run accelerated");
+        CHECK(refused == 0,    "GPU audio chain MUST have 0 refused nodes!");
+        CHECK(off_dev == 0,    "GPU audio chain MUST have 0 off-device nodes!");
+
+        auto max_abs = [](const std::vector<float> & a, const std::vector<float> & b) {
+            double m = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                m = std::max(m, std::fabs((double) a[i] - (double) b[i]));
+            }
+            return m;
+        };
+        auto vec_rms = [](const std::vector<float> & v) {
+            double ss = 0.0;
+            for (float x : v) { ss += (double) x * (double) x; }
+            return std::sqrt(ss / (double) std::max<size_t>(1, v.size()));
+        };
+
+        const double rms_mel = vec_rms(cpu_out.mel);
+        const double rms_16  = vec_rms(cpu_out.p16);
+        const double rms_48  = vec_rms(cpu_out.p48);
+        const double err_mel = max_abs(cpu_out.mel, gpu_out.mel);
+        const double err_16  = max_abs(cpu_out.p16, gpu_out.p16);
+        const double err_48  = max_abs(cpu_out.p48, gpu_out.p48);
+        const double cos_mel = cosine_sim(cpu_out.mel, gpu_out.mel);
+        const double cos_16  = cosine_sim(cpu_out.p16, gpu_out.p16);
+        const double cos_48  = cosine_sim(cpu_out.p48, gpu_out.p48);
+        const double speedup = cpu_out.ms_tot / std::max(gpu_out.ms_tot, 1e-3);
+
+        std::printf("  Audio Chain CPU (8t):  total=%7.1f ms (vae=%5.1f voc=%6.1f bwe=%6.1f)\n",
+                    cpu_out.ms_tot, cpu_out.ms_mel, cpu_out.ms_voc, cpu_out.ms_bwe);
+        std::printf("  Audio Chain GPU (VK0): total=%7.1f ms (vae=%5.1f voc=%6.1f bwe=%6.1f) -> %.2fx speedup!\n",
+                    gpu_out.ms_tot, gpu_out.ms_mel, gpu_out.ms_voc, gpu_out.ms_bwe, speedup);
+        std::printf("  Signal RMS:        mel=%.4f | pcm16=%.4f | pcm48=%.4f\n", rms_mel, rms_16, rms_48);
+        std::printf("  Parity CPU vs GPU: mel max=%.3e cos=%.7f | pcm16 max=%.3e cos=%.7f | pcm48 max=%.3e cos=%.7f\n",
+                    err_mel, cos_mel, err_16, cos_16, err_48, cos_48);
+        std::printf("  GPU Census: runs=%d refused=%d off_device=%d\n", accel_runs, refused, off_dev);
+
+        CHECK(rms_mel > 0.05 && rms_16 > 0.01 && rms_48 > 0.01,
+              "synthetic audio signals must have realistic non-trivial RMS");
+        CHECK(err_mel < 1e-3 && err_16 < 1e-3 && err_48 < 1e-3,
+              "GPU audio chain max_abs_err vs CPU MUST be < 1e-3 on mel, pcm16, and pcm48!");
+        CHECK(cos_mel >= 0.9999 && cos_16 >= 0.9999 && cos_48 >= 0.9999,
+              "GPU audio chain cosine similarity vs CPU MUST be >= 0.9999 on mel, pcm16, and pcm48!");
+        CHECK(gpu_out.ms_tot < cpu_out.ms_tot,
+              "GPU audio chain must be measurably faster than CPU!");
+    } else {
+        std::printf("  (no GPU device on host; verified CPU audio chain in %.1f ms)\n", cpu_out.ms_tot);
+    }
+
+    std::remove(gguf_path.c_str());
+    ggml_free(lctx);
+    std::printf("[PASS] test_gpu_audio_chain_vulkan_parity_and_speedup\n");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Stacked TaylorSeer + SPARSE_ATTN Anchor Top-K Protection (8-Step Distilled)
+// ---------------------------------------------------------------------------
+static int test_stacked_taylor_sparse_anchor_schedule() {
+    struct ltx2_scheduler_config sc = {};
+    sc.sampler = LTX2_SIGMA_LINEAR_QUADRATIC;
+    float sig8[9] = {};
+    CHECK(ltx2_sigma_schedule(&sc, 8, sig8, 9) == 9, "8-step LQ sigmas");
+
+    // 1. Standalone SPARSE_ATTN (TaylorSeer OFF): exact 0.65 preserved on steps 5, 6, 7.
+    for (int s = 5; s < 8; ++s) {
+        const float base = ltx2_sparse_attn_topk_for_sigma(sig8[s], LTX2_SIGMA_LINEAR_QUADRATIC, 0.65f);
+        const float eff  = ltx2_stacked_taylor_sparse_topk(base, (int) LTX2_TAYLOR_OFF, s, 8, sig8[s]);
+        CHECK(std::fabs(eff - 0.65f) < 1e-6f, "standalone sparse must preserve 0.65 on steps 5..7");
+    }
+
+    // 2. Stacked turbo + sparse (n_steps = 8):
+    //    - steps 0..1 (sigma >= 0.95): dense (1.0)
+    //    - step 5 (mid anchor): raised to >= 0.72 so Taylor tangent isn't corrupted
+    //    - step 7 (final refinement step, dt = 0.4219): 100% dense (1.0, fast F16 KV!)
+    for (auto prof : { LTX2_TAYLOR_BALANCED, LTX2_TAYLOR_TURBO }) {
+        const float b5 = ltx2_sparse_attn_topk_for_sigma(sig8[5], LTX2_SIGMA_LINEAR_QUADRATIC, 0.65f);
+        const float b7 = ltx2_sparse_attn_topk_for_sigma(sig8[7], LTX2_SIGMA_LINEAR_QUADRATIC, 0.65f);
+        const float r5 = ltx2_stacked_taylor_sparse_topk(b5, (int) prof, 5, 8, sig8[5]);
+        const float r7 = ltx2_stacked_taylor_sparse_topk(b7, (int) prof, 7, 8, sig8[7]);
+        CHECK(r5 >= 0.72f - 1e-6f && r5 < 0.999f, "stacked mid-anchor step 5 must raise topk >= 0.72 while staying sparse");
+        CHECK(r7 >= 0.999f, "stacked final refinement step 7 must stay 100% dense (fast F16 KV)");
+    }
+
+    // 3. Full schedule (n_steps = 24): base top-K preserved unchanged.
+    {
+        const float r20 = ltx2_stacked_taylor_sparse_topk(0.65f, (int) LTX2_TAYLOR_TURBO, 20, 24, 0.30f);
+        CHECK(std::fabs(r20 - 0.65f) < 1e-6f, "24-step full schedule preserves base sparse topk");
+    }
+
+    // 4. Quantitative stacked PSNR simulation on 8-step LinearQuadratic turbo:
+    //    compare raw 0.65 on {5, 7} vs protected (0.72 on step 5, dense on step 7).
+    {
+        const size_t N = 512;
+        std::mt19937 rng(20261231);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> z0(N), base_v(N), sp_noise(N);
+        for (size_t i = 0; i < N; ++i) {
+            z0[i]       = nd(rng);
+            base_v[i]   = nd(rng);
+            sp_noise[i] = nd(rng);
+        }
+        auto sim = [&](bool use_taylor, bool use_sparse, bool protect_anchors, std::vector<float> & z_out) {
+            z_out = z0;
+            struct ltx2_taylor_state * st = use_taylor
+                ? ltx2_taylor_state_create(ltx2_taylor_config_for_profile(LTX2_TAYLOR_TURBO), 8, N, 0)
+                : nullptr;
+            std::vector<float> vel(N);
+            for (int s = 0; s < 8; ++s) {
+                const float sig = sig8[s];
+                const float dt  = sig - sig8[s + 1];
+                bool ex = false;
+                if (st && !ltx2_taylor_state_should_compute(st, s)) {
+                    ex = ltx2_taylor_state_forecast(st, s, sig, vel.data(), N, nullptr, 0);
+                }
+                if (!ex) {
+                    float topk = 1.0f;
+                    if (use_sparse) {
+                        topk = ltx2_sparse_attn_topk_for_sigma(sig, LTX2_SIGMA_LINEAR_QUADRATIC, 0.65f);
+                        if (protect_anchors && use_taylor) {
+                            topk = ltx2_stacked_taylor_sparse_topk(topk, (int) LTX2_TAYLOR_TURBO, s, 8, sig);
+                        }
+                    }
+                    const float err_amp = (1.0f - topk) * 0.25f;
+                    for (size_t i = 0; i < N; ++i) {
+                        vel[i] = base_v[i] * (0.7f + 0.35f * sig)
+                               + 0.15f * std::sin(3.5f * sig + 0.13f * (float) i)
+                               + err_amp * sp_noise[i];
+                    }
+                    if (st) { ltx2_taylor_state_record(st, s, sig, vel.data(), N, nullptr, 0); }
+                }
+                for (size_t i = 0; i < N; ++i) { z_out[i] -= dt * vel[i]; }
+            }
+            ltx2_taylor_state_free(st);
+        };
+        auto psnr_db = [](const std::vector<float> & a, const std::vector<float> & b) {
+            double mse = 0.0, peak = 1e-6;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const double d = (double) a[i] - (double) b[i];
+                mse += d * d;
+                peak = std::max(peak, std::fabs((double) b[i]));
+            }
+            mse /= (double) a.size();
+            return 10.0 * std::log10((peak * peak) / std::max(mse, 1e-18));
+        };
+        std::vector<float> z_ref, z_raw, z_prot;
+        sim(false, false, false, z_ref);
+        sim(true,  true,  false, z_raw);
+        sim(true,  true,  true,  z_prot);
+        const double psnr_raw  = psnr_db(z_raw,  z_ref);
+        const double psnr_prot = psnr_db(z_prot, z_ref);
+        std::printf("  Stacked 8-step turbo+sparse PSNR: raw(0.65 on {5,7})=%.2f dB -> protected(0.72 on 5, dense on 7)=%.2f dB (+%.2f dB)\n",
+                    psnr_raw, psnr_prot, psnr_prot - psnr_raw);
+        CHECK(psnr_prot > psnr_raw + 3.0, "protected stacked anchor schedule must lift PSNR by > 3 dB");
+    }
+
+    std::printf("[PASS] test_stacked_taylor_sparse_anchor_schedule\n");
+    return 0;
+}
+
 int main() {
     if (test_taylor_profiles_and_anchors() != 0)                      { return 1; }
     if (test_taylor_polynomial_exactness() != 0)                      { return 1; }
@@ -1042,6 +1491,8 @@ int main() {
     if (test_convrot_and_taylor_step() != 0)                          { return 1; }
     if (test_taylor_8step_linear_quadratic_stability() != 0)          { return 1; }
     if (test_gpu_sparse_attention_graph_no_custom3_and_parity() != 0) { return 1; }
+    if (test_gpu_audio_chain_vulkan_parity_and_speedup() != 0)        { return 1; }
+    if (test_stacked_taylor_sparse_anchor_schedule() != 0)            { return 1; }
     std::printf("ALL test-ltx2-taylor-sparse TESTS PASSED\n");
     return 0;
 }
