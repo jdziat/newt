@@ -10,6 +10,7 @@
 #include "../ggml-mxfp4-eden.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -102,6 +103,75 @@ static __device__ __forceinline__ uint8_t quartet_ceil_e8m0_code(float s0) {
 }
 
 // ============================================================================
+// Shared Typed Load/Store & Blackwell 128x4 Scale-Factor Swizzle Helpers
+// ============================================================================
+
+enum quartet2_dtype_tag {
+    Q2_F32  = 0,
+    Q2_F16  = 1,
+    Q2_BF16 = 2,
+};
+
+static int quartet2_ggml_type_to_tag(int ggml_t) {
+    if (ggml_t == GGML_TYPE_F32)  return Q2_F32;
+    if (ggml_t == GGML_TYPE_F16)  return Q2_F16;
+    if (ggml_t == GGML_TYPE_BF16) return Q2_BF16;
+    return -1;
+}
+
+template <int DTYPE>
+static __device__ __forceinline__ float quartet2_load_elem(const void * ptr, uint64_t idx) {
+    if constexpr (DTYPE == Q2_F32) {
+        return reinterpret_cast<const float *>(ptr)[idx];
+    } else if constexpr (DTYPE == Q2_F16) {
+        return __half2float(reinterpret_cast<const half *>(ptr)[idx]);
+    } else {
+        const uint16_t bits = reinterpret_cast<const uint16_t *>(ptr)[idx];
+        return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+    }
+}
+
+static __device__ __forceinline__ uint16_t quartet2_f32_to_bf16_bits(float val) {
+    uint32_t u = __float_as_uint(val);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    u += 0x00007FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+template <int DTYPE>
+static __device__ __forceinline__ void quartet2_store_elem(void * ptr, uint64_t idx, float val) {
+    if constexpr (DTYPE == Q2_F32) {
+        reinterpret_cast<float *>(ptr)[idx] = val;
+    } else if constexpr (DTYPE == Q2_F16) {
+        reinterpret_cast<half *>(ptr)[idx] = __float2half_rn(val);
+    } else {
+        reinterpret_cast<uint16_t *>(ptr)[idx] = quartet2_f32_to_bf16_bits(val);
+    }
+}
+
+// Direct Blackwell 128x4 scale-factor swizzle offset in uint32_t units (4 consecutive UE4M3 scales
+// for one 64-element K-block ct = k_blk64 at row r, where n_ct = K_pad / 64).
+// Matches blaslt.cu k_blaslt_nvfp4_swizzle_128x4 byte-for-byte:
+//   byte_off = ((r/128) * n_ct + ct) * 512 + (r%32) * 16 + ((r%128)/32) * 4 + c_in
+//   u32_off  = ((r/128) * n_ct + ct) * 128 + (r%32) * 4  + ((r%128)/32)
+static __device__ __forceinline__ int64_t quartet_nvfp4_swizzle_u32_offset(
+        int r, int ct, int n_ct) {
+    const int rt      = r >> 7;
+    const int r_tile  = r & 127;
+    const int r_group = r_tile >> 5;
+    const int r_lane  = r_tile & 31;
+    return ((int64_t) (rt * n_ct + ct) << 7) + (r_lane << 2) + r_group;
+}
+
+// Fixed power-of-2 single-pass scale for normalized forward activations & weights:
+// UE4M3 normal range [2^-6, 448] / 4.0 covers block amax [0.0234, 672.0] with full 3-bit mantissa
+// (and unbiased subnormal SR down to 0.0029), eliminating both global amax reduction passes.
+static constexpr float QUARTET_NVFP4_FAST_G       = 4.0f;
+static constexpr float QUARTET_NVFP4_FAST_INV_G2  = 1.0f / (QUARTET_NVFP4_FAST_G * QUARTET_NVFP4_FAST_G);
+
+// ============================================================================
 // Tensor-Level Amax Reduction (Zero Host Sync for 2-Level NVFP4 Scaling)
 // ============================================================================
 
@@ -160,16 +230,377 @@ static __global__ void quartet_reduce_amax_kernel(const float * __restrict__ x,
 }
 
 // ============================================================================
+// Fused Single-Pass Online Quartet-II NVFP4 Quantize + Direct 128x4 Swizzle
+// ============================================================================
+
+// Single-pass dual-matrix FP32 kernel: quantizes BOTH A[M, K] and B[N, K] (non-transposed)
+// in ONE launch using 128-bit float4 loads, in-register 4-pt + 2-shuffle 16-pt randomized FWHT,
+// overflow-safe MS-EDEN UE4M3 stochastic rounding, 0-shuffle coalesced uint16_t E2M1 packing,
+// and direct Blackwell 128x4 swizzled uint32_t scale writes (with automatic padded-row zeroing).
+template <bool SWIZZLE>
+__launch_bounds__(256)
+static __global__ void quartet_nvfp4_quant_swizzle_f32_dual_kernel(
+        const float * __restrict__ src_a,
+        uint32_t * __restrict__    out_qa,
+        uint32_t * __restrict__    out_sca,
+        const float * __restrict__ d_amax_a,
+        int                        M,
+        uint32_t                   sr_stream_a,
+        const float * __restrict__ src_b,
+        uint32_t * __restrict__    out_qb,
+        uint32_t * __restrict__    out_scb,
+        const float * __restrict__ d_amax_b,
+        int                        N,
+        uint32_t                   sr_stream_b,
+        int                        K,
+        int                        K_pad,
+        uint32_t                   seed,
+        int                        use_hadamard) {
+    const int k128        = blockIdx.x;
+    const int warp_id     = threadIdx.x >> 5; // 0..7 (8 rows per CTA)
+    const int lane        = threadIdx.x & 31; // 0..31 (128 elems = 2 x 64-elem K-blocks)
+    const int lane4       = lane & 3;         // 0..3 (4 lanes = 16-elem NVFP4 block)
+    const int sub_in_128  = lane >> 2;        // 0..7
+    const int sc_in_64    = sub_in_128 & 3;   // 0..3
+    const int n_ct        = K_pad >> 6;
+    const int64_t n_sub16 = K_pad >> 4;
+    const int rows_a_grid = SWIZZLE ? ((M + 127) & ~127) : ((M + 7) & ~7);
+    const int rows_b_grid = SWIZZLE ? ((N + 127) & ~127) : ((N + 7) & ~7);
+    const int total_by    = (rows_a_grid + rows_b_grid) >> 3;
+
+    const float g_a = (d_amax_a != nullptr)
+        ? ((*d_amax_a > 1e-30f) ? (QUARTET_NVFP4_AMAX_TARGET / *d_amax_a) : 1.0f)
+        : QUARTET_NVFP4_FAST_G;
+    const float g_b = (d_amax_b != nullptr)
+        ? ((*d_amax_b > 1e-30f) ? (QUARTET_NVFP4_AMAX_TARGET / *d_amax_b) : 1.0f)
+        : QUARTET_NVFP4_FAST_G;
+
+    const bool a_vec_ok = ((reinterpret_cast<uintptr_t>(src_a) & 15u) == 0u) && ((K & 3) == 0);
+    const bool b_vec_ok = ((reinterpret_cast<uintptr_t>(src_b) & 15u) == 0u) && ((K & 3) == 0);
+
+    const int      sub_global = k128 * 8 + sub_in_128;
+    const uint32_t s4         = use_hadamard
+        ? ((ggml_mxfp4_rand32(seed, (uint64_t) sub_global, 0u) >> (lane4 * 4)) & 0xFu)
+        : 0u;
+    const int k4 = k128 * 128 + lane * 4;
+
+    for (int by = blockIdx.y; by < total_by; by += gridDim.y) {
+        const int  r_all = by * 8 + warp_id;
+        const bool is_b  = (r_all >= rows_a_grid);
+        const int  r     = is_b ? (r_all - rows_a_grid) : r_all;
+        const int  rows  = is_b ? N : M;
+        uint32_t * out_sc = is_b ? out_scb : out_sca;
+
+        if (r >= rows) {
+            if constexpr (SWIZZLE) {
+                if ((lane & 15) == 0) {
+                    const int ct = k128 * 2 + (lane >> 4);
+                    out_sc[quartet_nvfp4_swizzle_u32_offset(r, ct, n_ct)] = 0u;
+                }
+            }
+            continue;
+        }
+
+        const float *  src       = is_b ? src_b       : src_a;
+        uint32_t *     out_q     = is_b ? out_qb      : out_qa;
+        const float    g         = is_b ? g_b         : g_a;
+        const uint32_t sr_stream = is_b ? sr_stream_b : sr_stream_a;
+        const bool     vec_ok    = is_b ? b_vec_ok    : a_vec_ok;
+
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        const int64_t row_off = (int64_t) r * K;
+        if (k4 + 4 <= K && vec_ok) {
+            const float4 raw = *reinterpret_cast<const float4 *>(src + row_off + k4);
+            v0 = isfinite(raw.x) ? (raw.x * g) : 0.0f;
+            v1 = isfinite(raw.y) ? (raw.y * g) : 0.0f;
+            v2 = isfinite(raw.z) ? (raw.z * g) : 0.0f;
+            v3 = isfinite(raw.w) ? (raw.w * g) : 0.0f;
+        } else {
+            if (k4 + 0 < K) { const float x = src[row_off + k4 + 0]; if (isfinite(x)) v0 = x * g; }
+            if (k4 + 1 < K) { const float x = src[row_off + k4 + 1]; if (isfinite(x)) v1 = x * g; }
+            if (k4 + 2 < K) { const float x = src[row_off + k4 + 2]; if (isfinite(x)) v2 = x * g; }
+            if (k4 + 3 < K) { const float x = src[row_off + k4 + 3]; if (isfinite(x)) v3 = x * g; }
+        }
+
+        if (use_hadamard) {
+            v0 = (s4 & 1u) ? v0 : -v0;
+            v1 = (s4 & 2u) ? v1 : -v1;
+            v2 = (s4 & 4u) ? v2 : -v2;
+            v3 = (s4 & 8u) ? v3 : -v3;
+
+            const float a0 = v0 + v1, a1 = v0 - v1;
+            const float a2 = v2 + v3, a3 = v2 - v3;
+            v0 = a0 + a2; v1 = a1 + a3;
+            v2 = a0 - a2; v3 = a1 - a3;
+
+#pragma unroll
+            for (int delta = 1; delta < 4; delta <<= 1) {
+                const bool  low = ((lane4 & delta) == 0);
+                const float p0  = __shfl_xor_sync(0xFFFFFFFFu, v0, delta, 4);
+                const float p1  = __shfl_xor_sync(0xFFFFFFFFu, v1, delta, 4);
+                const float p2  = __shfl_xor_sync(0xFFFFFFFFu, v2, delta, 4);
+                const float p3  = __shfl_xor_sync(0xFFFFFFFFu, v3, delta, 4);
+                v0 = low ? (v0 + p0) : (p0 - v0);
+                v1 = low ? (v1 + p1) : (p1 - v1);
+                v2 = low ? (v2 + p2) : (p2 - v2);
+                v3 = low ? (v3 + p3) : (p3 - v3);
+            }
+            v0 *= 0.25f; v1 *= 0.25f; v2 *= 0.25f; v3 *= 0.25f;
+        }
+
+        float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
+
+        uint8_t n0 = 0u, n1 = 0u, n2 = 0u, n3 = 0u;
+        float   vn2 = 0.0f, vnq = 0.0f, s0 = 0.0f;
+        if (amax > 1e-30f) {
+            s0                 = amax * (1.0f / 6.0f);
+            const float inv_s0 = 1.0f / s0;
+            const float x0 = v0 * inv_s0, x1 = v1 * inv_s0, x2 = v2 * inv_s0, x3 = v3 * inv_s0;
+            const float q0 = quartet_e2m1_rtn_encode(x0, n0);
+            const float q1 = quartet_e2m1_rtn_encode(x1, n1);
+            const float q2 = quartet_e2m1_rtn_encode(x2, n2);
+            const float q3 = quartet_e2m1_rtn_encode(x3, n3);
+            vn2 = __fmaf_rn(x0, x0, __fmaf_rn(x1, x1, __fmaf_rn(x2, x2, x3 * x3)));
+            vnq = __fmaf_rn(x0, q0, __fmaf_rn(x1, q1, __fmaf_rn(x2, q2, x3 * q3)));
+        }
+
+        vn2 += __shfl_xor_sync(0xFFFFFFFFu, vn2, 2, 4);
+        vn2 += __shfl_xor_sync(0xFFFFFFFFu, vn2, 1, 4);
+        vnq += __shfl_xor_sync(0xFFFFFFFFu, vnq, 2, 4);
+        vnq += __shfl_xor_sync(0xFFFFFFFFu, vnq, 1, 4);
+
+        uint8_t sc_code = 0u;
+        if (lane4 == 0 && amax > 1e-30f) {
+            float corr = (vnq > 1e-12f) ? (vn2 / vnq) : 1.0f;
+            if (!isfinite(corr)) corr = 1.0f;
+            corr = fminf(2.0f, fmaxf(0.5f, corr));
+            const float    s_eden = s0 * corr;
+            const uint64_t sr_id  = (uint64_t) r * (uint64_t) n_sub16 + (uint64_t) sub_global;
+            const float    u01    = ggml_mxfp4_u01(seed, sr_id, sr_stream);
+            sc_code               = quartet_sr_ue4m3_code(s_eden, u01);
+        }
+
+        // Coalesced 64-byte write (32 x uint16_t = 128 E2M1 nibbles) with zero shuffles.
+        const uint16_t p16 = static_cast<uint16_t>(
+            (uint32_t) n0 | ((uint32_t) n1 << 4) | ((uint32_t) n2 << 8) | ((uint32_t) n3 << 12));
+        reinterpret_cast<uint16_t *>(out_q)[(int64_t) r * (K_pad >> 2) + (int64_t) k128 * 32 + lane] = p16;
+
+        // Pack 4 UE4M3 scales for each 64-element K-block and write directly to 128x4 swizzled offset.
+        uint32_t s_lane = (lane4 == 0) ? ((uint32_t) sc_code << (sc_in_64 * 8)) : 0u;
+        s_lane |= __shfl_xor_sync(0xFFFFFFFFu, s_lane, 4, 16);
+        s_lane |= __shfl_xor_sync(0xFFFFFFFFu, s_lane, 8, 16);
+        if ((lane & 15) == 0) {
+            const int ct = k128 * 2 + (lane >> 4);
+            if constexpr (SWIZZLE) {
+                out_sc[quartet_nvfp4_swizzle_u32_offset(r, ct, n_ct)] = s_lane;
+            } else {
+                out_sc[(int64_t) r * n_ct + ct] = s_lane;
+            }
+        }
+    }
+}
+
+// Single-pass dual-matrix 16-bit (BF16 / F16) kernel: quantizes BOTH A[M, K] and B[N, K]
+// in ONE launch using 128-bit uint4 (= 8 BF16/F16 elems/lane!) loads, in-register 8-pt +
+// 1-shuffle 16-pt randomized FWHT, MS-EDEN UE4M3 stochastic rounding, 0-shuffle coalesced
+// uint32_t E2M1 packing, and direct Blackwell 128x4 swizzled uint32_t scale writes.
+template <int DTYPE_IN, bool SWIZZLE>
+__launch_bounds__(256)
+static __global__ void quartet_nvfp4_quant_swizzle_16b_dual_kernel(
+        const void * __restrict__  src_a,
+        uint32_t * __restrict__    out_qa,
+        uint32_t * __restrict__    out_sca,
+        const float * __restrict__ d_amax_a,
+        int                        M,
+        uint32_t                   sr_stream_a,
+        const void * __restrict__  src_b,
+        uint32_t * __restrict__    out_qb,
+        uint32_t * __restrict__    out_scb,
+        const float * __restrict__ d_amax_b,
+        int                        N,
+        uint32_t                   sr_stream_b,
+        int                        K,
+        int                        K_pad,
+        uint32_t                   seed,
+        int                        use_hadamard) {
+    const int      k128        = blockIdx.x;
+    const int      hw_in_cta   = threadIdx.x >> 4;          // 0..15 (16 rows per CTA)
+    const int      l16         = threadIdx.x & 15;          // 0..15 (128 elems = 2 x 64-elem K-blocks)
+    const int      hw_in_warp  = (threadIdx.x >> 4) & 1;    // 0 or 1
+    const unsigned hw_mask     = (hw_in_warp == 0) ? 0x0000FFFFu : 0xFFFF0000u;
+    const int      pair_lane   = l16 & 1;                   // 0 or 1 (2 lanes = 16-elem NVFP4 block)
+    const int      sub_in_128  = l16 >> 1;                  // 0..7
+    const int      sc_in_64    = sub_in_128 & 3;            // 0..3
+    const int      n_ct        = K_pad >> 6;
+    const int64_t  n_sub16     = K_pad >> 4;
+    const int      rows_a_grid = SWIZZLE ? ((M + 127) & ~127) : ((M + 15) & ~15);
+    const int      rows_b_grid = SWIZZLE ? ((N + 127) & ~127) : ((N + 15) & ~15);
+    const int      total_by    = (rows_a_grid + rows_b_grid) >> 4;
+
+    const float g_a = (d_amax_a != nullptr)
+        ? ((*d_amax_a > 1e-30f) ? (QUARTET_NVFP4_AMAX_TARGET / *d_amax_a) : 1.0f)
+        : QUARTET_NVFP4_FAST_G;
+    const float g_b = (d_amax_b != nullptr)
+        ? ((*d_amax_b > 1e-30f) ? (QUARTET_NVFP4_AMAX_TARGET / *d_amax_b) : 1.0f)
+        : QUARTET_NVFP4_FAST_G;
+
+    const bool a_vec_ok = ((reinterpret_cast<uintptr_t>(src_a) & 15u) == 0u) && ((K & 7) == 0);
+    const bool b_vec_ok = ((reinterpret_cast<uintptr_t>(src_b) & 15u) == 0u) && ((K & 7) == 0);
+
+    const int      sub_global = k128 * 8 + sub_in_128;
+    const uint32_t s8         = use_hadamard
+        ? ((ggml_mxfp4_rand32(seed, (uint64_t) sub_global, 0u) >> (pair_lane * 8)) & 0xFFu)
+        : 0u;
+    const int k8 = k128 * 128 + l16 * 8;
+
+    for (int by = blockIdx.y; by < total_by; by += gridDim.y) {
+        const int  r_all  = by * 16 + hw_in_cta;
+        const bool is_b   = (r_all >= rows_a_grid);
+        const int  r      = is_b ? (r_all - rows_a_grid) : r_all;
+        const int  rows   = is_b ? N : M;
+        uint32_t * out_sc = is_b ? out_scb : out_sca;
+
+        if (r >= rows) {
+            if constexpr (SWIZZLE) {
+                if ((l16 & 7) == 0) {
+                    const int ct = k128 * 2 + (l16 >> 3);
+                    out_sc[quartet_nvfp4_swizzle_u32_offset(r, ct, n_ct)] = 0u;
+                }
+            }
+            continue;
+        }
+
+        const void *   src       = is_b ? src_b       : src_a;
+        uint32_t *     out_q     = is_b ? out_qb      : out_qa;
+        const float    g         = is_b ? g_b         : g_a;
+        const uint32_t sr_stream = is_b ? sr_stream_b : sr_stream_a;
+        const bool     vec_ok    = is_b ? b_vec_ok    : a_vec_ok;
+
+        float v[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        const int64_t row_off = (int64_t) r * K;
+        if (k8 + 8 <= K && vec_ok) {
+            const uint4 u = *reinterpret_cast<const uint4 *>(
+                reinterpret_cast<const uint16_t *>(src) + row_off + k8);
+            const uint32_t words[4] = { u.x, u.y, u.z, u.w };
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if constexpr (DTYPE_IN == Q2_F16) {
+                    half2 h2;
+                    memcpy(&h2, &words[w], sizeof(half2));
+                    const float2 f2 = __half22float2(h2);
+                    v[2 * w + 0] = isfinite(f2.x) ? (f2.x * g) : 0.0f;
+                    v[2 * w + 1] = isfinite(f2.y) ? (f2.y * g) : 0.0f;
+                } else {
+                    const float f0 = __uint_as_float(words[w] << 16);
+                    const float f1 = __uint_as_float(words[w] & 0xFFFF0000u);
+                    v[2 * w + 0] = isfinite(f0) ? (f0 * g) : 0.0f;
+                    v[2 * w + 1] = isfinite(f1) ? (f1 * g) : 0.0f;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (k8 + j < K) {
+                    const float x = quartet2_load_elem<DTYPE_IN>(src, (uint64_t) (row_off + k8 + j));
+                    if (isfinite(x)) v[j] = x * g;
+                }
+            }
+        }
+
+        if (use_hadamard) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[j] = ((s8 >> j) & 1u) ? v[j] : -v[j];
+            }
+            // In-register 8-point FWHT (len = 1, 2, 4: zero shuffles)
+            const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+            const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+            const float a4 = v[4] + v[5], a5 = v[4] - v[5];
+            const float a6 = v[6] + v[7], a7 = v[6] - v[7];
+
+            const float b0 = a0 + a2, b2 = a0 - a2;
+            const float b1 = a1 + a3, b3 = a1 - a3;
+            const float b4 = a4 + a6, b6 = a4 - a6;
+            const float b5 = a5 + a7, b7 = a5 - a7;
+
+            v[0] = b0 + b4; v[4] = b0 - b4;
+            v[1] = b1 + b5; v[5] = b1 - b5;
+            v[2] = b2 + b6; v[6] = b2 - b6;
+            v[3] = b3 + b7; v[7] = b3 - b7;
+
+            // Cross-lane stage (len = 8: 1 shuffle across pair_lane 0 <-> 1)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float peer = __shfl_xor_sync(hw_mask, v[j], 1, 2);
+                v[j] = ((pair_lane == 0) ? (v[j] + peer) : (peer - v[j])) * 0.25f;
+            }
+        }
+
+        float amax = fmaxf(
+            fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+            fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+        amax = fmaxf(amax, __shfl_xor_sync(hw_mask, amax, 1, 2));
+
+        uint32_t packed_8nib = 0u;
+        float    vn2 = 0.0f, vnq = 0.0f, s0 = 0.0f;
+        if (amax > 1e-30f) {
+            s0                 = amax * (1.0f / 6.0f);
+            const float inv_s0 = 1.0f / s0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float xj = v[j] * inv_s0;
+                uint8_t nib = 0u;
+                const float qj = quartet_e2m1_rtn_encode(xj, nib);
+                packed_8nib |= ((uint32_t) nib) << (j * 4);
+                vn2 = __fmaf_rn(xj, xj, vn2);
+                vnq = __fmaf_rn(xj, qj, vnq);
+            }
+        }
+
+        vn2 += __shfl_xor_sync(hw_mask, vn2, 1, 2);
+        vnq += __shfl_xor_sync(hw_mask, vnq, 1, 2);
+
+        uint8_t sc_code = 0u;
+        if (pair_lane == 0 && amax > 1e-30f) {
+            float corr = (vnq > 1e-12f) ? (vn2 / vnq) : 1.0f;
+            if (!isfinite(corr)) corr = 1.0f;
+            corr = fminf(2.0f, fmaxf(0.5f, corr));
+            const float    s_eden = s0 * corr;
+            const uint64_t sr_id  = (uint64_t) r * (uint64_t) n_sub16 + (uint64_t) sub_global;
+            const float    u01    = ggml_mxfp4_u01(seed, sr_id, sr_stream);
+            sc_code               = quartet_sr_ue4m3_code(s_eden, u01);
+        }
+
+        // Coalesced 64-byte write (16 x uint32_t = 128 E2M1 nibbles) with zero shuffles.
+        out_q[(int64_t) r * (K_pad >> 3) + (int64_t) k128 * 16 + l16] = packed_8nib;
+
+        // Gather 4 UE4M3 scales per 64-element K-block into l16==0 and l16==8 and write directly.
+        uint32_t s_lane = (pair_lane == 0) ? ((uint32_t) sc_code << (sc_in_64 * 8)) : 0u;
+        s_lane |= __shfl_xor_sync(hw_mask, s_lane, 2, 8);
+        s_lane |= __shfl_xor_sync(hw_mask, s_lane, 4, 8);
+        if ((l16 & 7) == 0) {
+            const int ct = k128 * 2 + (l16 >> 3);
+            if constexpr (SWIZZLE) {
+                out_sc[quartet_nvfp4_swizzle_u32_offset(r, ct, n_ct)] = s_lane;
+            } else {
+                out_sc[(int64_t) r * n_ct + ct] = s_lane;
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Online Quartet II MS-EDEN Quantizers (NVFP4 B=16 UE4M3 & MXFP4 B=32 E8M0)
 // ============================================================================
 
 // Quantizes logical matrix [rows, K] (if !TRANSPOSE, src is [rows, K]; if TRANSPOSE, src is [K, rows])
-// into packed E2M1 + UE4M3 microscales for mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.
-//   out_q  : [rows, K_pad / 8]  of uint32_t (8 sequential E2M1 nibbles per uint32)
-//   out_sc : [rows, K_pad / 64] of uint32_t (4 UE4M3 scale bytes per uint32)
+// into packed E2M1 + UE4M3 microscales (linear when !SWIZZLE, or direct Blackwell 128x4 swizzled
+// with automatic zero-padding for rows <= r < rows_pad when SWIZZLE).
 // Shared Hadamard sign s_b depends ONLY on (seed, sub_global) so Q^T Q = I cancels across A and B.
 // MS-EDEN stochastic rounding draw u01 depends on (seed, r, sub_global, sr_stream) so A and B are independent.
-template <bool TRANSPOSE>
+template <bool TRANSPOSE, bool SWIZZLE = false>
 static __global__ void quartet_quantize_nvfp4_kernel(
         const float * __restrict__ src,
         uint32_t * __restrict__    out_q,
@@ -181,13 +612,21 @@ static __global__ void quartet_quantize_nvfp4_kernel(
         uint32_t                   seed,
         uint32_t                   sr_stream,
         int                        use_hadamard) {
-    const int r = blockIdx.y * blockDim.y + threadIdx.y;
+    const int r       = blockIdx.y * blockDim.y + threadIdx.y;
+    const int k_blk64 = blockIdx.x;
+    const int lane    = threadIdx.x;     // 0..31
+    const int n_ct    = K_pad >> 6;
+
     if (r >= rows) {
+        if constexpr (SWIZZLE) {
+            const int rows_pad = (rows + 127) & ~127;
+            if (r < rows_pad && lane == 0) {
+                out_sc[quartet_nvfp4_swizzle_u32_offset(r, k_blk64, n_ct)] = 0u;
+            }
+        }
         return;
     }
 
-    const int k_blk64 = blockIdx.x;
-    const int lane    = threadIdx.x;     // 0..31
     const int half_id = lane >> 4;       // 0 or 1 (two 16-element sub-blocks in parallel)
     const int lane16  = lane & 15;       // 0..15
 
@@ -234,23 +673,29 @@ static __global__ void quartet_quantize_nvfp4_kernel(
         if (amax > 1e-30f) {
             const float s0     = amax * (1.0f / 6.0f);
             const float inv_s0 = 1.0f / s0;
-            const float qi     = quartet_e2m1_rtn_encode(v * inv_s0, nib);
+            const float vn     = v * inv_s0;
+            const float qi     = quartet_e2m1_rtn_encode(vn, nib);
 
-            // Quartet II MS-EDEN radial projection: s_eden = s0 * (u^T u) / (u^T (s0 * q))
+            // Quartet II MS-EDEN radial projection: s_eden = s0 * (vn^T vn) / (vn^T q)
             // Use the active half-warp mask so a zero sibling half-warp never violates CUDA shuffle mask semantics.
             const unsigned half_mask = (half_id == 0) ? 0x0000FFFFu : 0xFFFF0000u;
-            float u2 = v * v;
-            float uq = v * (s0 * qi);
+            float vn2 = vn * vn;
+            float vnq = vn * qi;
 #pragma unroll
             for (int mask = 8; mask > 0; mask >>= 1) {
-                u2 += __shfl_xor_sync(half_mask, u2, mask, 16);
-                uq += __shfl_xor_sync(half_mask, uq, mask, 16);
+                vn2 += __shfl_xor_sync(half_mask, vn2, mask, 16);
+                vnq += __shfl_xor_sync(half_mask, vnq, mask, 16);
             }
 
-            const float    s_eden      = (uq > 1e-30f) ? (s0 * (u2 / uq)) : s0;
-            const uint64_t sr_block_id = (uint64_t) r * (uint64_t) n_sub16_per_row + (uint64_t) sub_global;
-            const float    u01         = ggml_mxfp4_u01(seed, sr_block_id, sr_stream);
-            sc_code                    = quartet_sr_ue4m3_code(s_eden, u01);
+            if (lane16 == 0) {
+                float corr = (vnq > 1e-12f) ? (vn2 / vnq) : 1.0f;
+                if (!isfinite(corr)) corr = 1.0f;
+                corr = fminf(2.0f, fmaxf(0.5f, corr));
+                const float    s_eden      = s0 * corr;
+                const uint64_t sr_block_id = (uint64_t) r * (uint64_t) n_sub16_per_row + (uint64_t) sub_global;
+                const float    u01         = ggml_mxfp4_u01(seed, sr_block_id, sr_stream);
+                sc_code                    = quartet_sr_ue4m3_code(s_eden, u01);
+            }
         }
 
         // Pack 8 consecutive E2M1 nibbles into 1 uint32 via 3 warp shuffles.
@@ -268,11 +713,16 @@ static __global__ void quartet_quantize_nvfp4_kernel(
     }
 
     if (lane == 0) {
-        out_sc[(int64_t) r * (K_pad >> 6) + k_blk64] =
+        const uint32_t packed_sc =
             ((uint32_t) scales[0])       |
             ((uint32_t) scales[1] <<  8) |
             ((uint32_t) scales[2] << 16) |
             ((uint32_t) scales[3] << 24);
+        if constexpr (SWIZZLE) {
+            out_sc[quartet_nvfp4_swizzle_u32_offset(r, k_blk64, n_ct)] = packed_sc;
+        } else {
+            out_sc[(int64_t) r * n_ct + k_blk64] = packed_sc;
+        }
     }
 }
 
@@ -438,16 +888,17 @@ static __device__ __forceinline__ void quartet_load_stage(
 }
 #endif // BLACKWELL_MMA_AVAILABLE
 
-template <bool IS_NVFP4>
+template <bool IS_NVFP4, bool OUT_BF16 = false>
 __launch_bounds__(256, 2)
 static __global__ void quartet_fp4_gemm_blackwell_kernel(
         const uint32_t * __restrict__ A_q,
         const uint32_t * __restrict__ A_sc,
         const uint32_t * __restrict__ B_q,
         const uint32_t * __restrict__ B_sc,
-        float * __restrict__          C,
+        void * __restrict__           C,
         const float * __restrict__    d_amax_A,
         const float * __restrict__    d_amax_B,
+        float                         fixed_out_scale,
         int                           M,
         int                           N,
         int                           K_pad) {
@@ -535,9 +986,9 @@ static __global__ void quartet_fp4_gemm_blackwell_kernel(
     }
 
     // Apply epilogue scale:
-    //   - NVFP4: inverse of 2-level tensor amax scaling (d_amax_A[0], d_amax_B[0])
+    //   - NVFP4: inverse of 2-level tensor amax scaling (d_amax_A[0], d_amax_B[0]) or fixed_out_scale
     //   - MXFP4: Quartet II per-row FP32 MS-EDEN radial scale (d_eden_A[r].x / d_eden_A[r].y) * (d_eden_B[c].x / d_eden_B[c].y)
-    float out_scale = 1.0f;
+    float out_scale = fixed_out_scale;
     float ca[2][2]  = { { 1.0f, 1.0f }, { 1.0f, 1.0f } };
     if constexpr (IS_NVFP4) {
         if (d_amax_A != nullptr && d_amax_B != nullptr) {
@@ -590,13 +1041,18 @@ static __global__ void quartet_fp4_gemm_blackwell_kernel(
                 const int c = n_block + n_warp + ni * 8  + tile<16, 8, float>::get_j(l);
                 if (r < M && c < N) {
                     const float s = IS_NVFP4 ? out_scale : (ca[mi][l >> 1] * cb[l & 1]);
-                    C[(int64_t) r * N + c] = acc[mi][ni].x[l] * s;
+                    const float val = acc[mi][ni].x[l] * s;
+                    if constexpr (OUT_BF16) {
+                        reinterpret_cast<uint16_t *>(C)[(int64_t) r * N + c] = quartet2_f32_to_bf16_bits(val);
+                    } else {
+                        reinterpret_cast<float *>(C)[(int64_t) r * N + c] = val;
+                    }
                 }
             }
         }
     }
 #else
-    GGML_UNUSED_VARS(A_q, A_sc, B_q, B_sc, C, d_amax_A, d_amax_B, M, N, K_pad);
+    GGML_UNUSED_VARS(A_q, A_sc, B_q, B_sc, C, d_amax_A, d_amax_B, fixed_out_scale, M, N, K_pad);
     NO_DEVICE_CODE;
 #endif
 }
@@ -605,15 +1061,16 @@ static __global__ void quartet_fp4_gemm_blackwell_kernel(
 // Software E2M1 FMA Fallback GEMM (Compiles & Passes on All < sm_120 GPUs)
 // ============================================================================
 
-template <bool IS_NVFP4>
+template <bool IS_NVFP4, bool OUT_BF16 = false>
 static __global__ void quartet_fp4_gemm_fallback_kernel(
         const uint32_t * __restrict__ A_q,
         const uint32_t * __restrict__ A_sc,
         const uint32_t * __restrict__ B_q,
         const uint32_t * __restrict__ B_sc,
-        float * __restrict__          C,
+        void * __restrict__           C,
         const float * __restrict__    d_amax_A,
         const float * __restrict__    d_amax_B,
+        float                         fixed_out_scale,
         int                           M,
         int                           N,
         int                           K_pad) {
@@ -689,7 +1146,7 @@ static __global__ void quartet_fp4_gemm_fallback_kernel(
     }
 
     if (r < M && c < N) {
-        float out_scale = 1.0f;
+        float out_scale = fixed_out_scale;
         if constexpr (IS_NVFP4) {
             if (d_amax_A != nullptr && d_amax_B != nullptr) {
                 const float amax_a = *d_amax_A;
@@ -708,12 +1165,17 @@ static __global__ void quartet_fp4_gemm_fallback_kernel(
                 out_scale = ca * cb;
             }
         }
-        C[(int64_t) r * N + c] = acc * out_scale;
+        const float val = acc * out_scale;
+        if constexpr (OUT_BF16) {
+            reinterpret_cast<uint16_t *>(C)[(int64_t) r * N + c] = quartet2_f32_to_bf16_bits(val);
+        } else {
+            reinterpret_cast<float *>(C)[(int64_t) r * N + c] = val;
+        }
     }
 }
 
 // ============================================================================
-// Benchmark Initialization Kernels
+// Benchmark Initialization & Portable Cast Kernels
 // ============================================================================
 
 static __global__ void quartet_bench_fill_f32_kernel(float * __restrict__ x, int64_t n, uint32_t seed) {
@@ -731,6 +1193,31 @@ static __global__ void quartet_bench_f32_to_f16_kernel(const float * __restrict_
     }
 }
 
+static __global__ void quartet_f32_to_bf16_u16_kernel(const float * __restrict__ src, uint16_t * __restrict__ dst, int64_t n) {
+    const int64_t tid    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    if (((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u)) {
+        const float4 * __restrict__ s4 = reinterpret_cast<const float4 *>(src);
+        uint2 * __restrict__        d4 = reinterpret_cast<uint2 *>(dst);
+        const int64_t n4 = n >> 2;
+        for (int64_t i = tid; i < n4; i += stride) {
+            const float4 v = s4[i];
+            const uint32_t w0 = (uint32_t) quartet2_f32_to_bf16_bits(v.x) |
+                                ((uint32_t) quartet2_f32_to_bf16_bits(v.y) << 16);
+            const uint32_t w1 = (uint32_t) quartet2_f32_to_bf16_bits(v.z) |
+                                ((uint32_t) quartet2_f32_to_bf16_bits(v.w) << 16);
+            d4[i] = make_uint2(w0, w1);
+        }
+        for (int64_t i = (n4 << 2) + tid; i < n; i += stride) {
+            dst[i] = quartet2_f32_to_bf16_bits(src[i]);
+        }
+    } else {
+        for (int64_t i = tid; i < n; i += stride) {
+            dst[i] = quartet2_f32_to_bf16_bits(src[i]);
+        }
+    }
+}
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11000
 static __global__ void quartet_bench_f32_to_bf16_kernel(const float * __restrict__ src, nv_bfloat16 * __restrict__ dst, int64_t n) {
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -739,6 +1226,300 @@ static __global__ void quartet_bench_f32_to_bf16_kernel(const float * __restrict
     }
 }
 #endif
+
+// ============================================================================
+// 32-Entry Thread-Safe LRU cuBLASLt Plan Cache for NVFP4 Blackwell MMA
+// Eliminates per-call MatmulDesc/MatrixLayout create/destroy & heuristic overhead (<3 us).
+// ============================================================================
+
+#if defined(GGML_USE_CUBLASLT) && CUDART_VERSION >= 12080
+
+struct quartet_lt_dev_ctx {
+    cublasLtHandle_t handle    = nullptr;
+    void *           workspace = nullptr;
+    float *          d_zero    = nullptr;
+};
+
+struct quartet_lt_plan_key {
+    int32_t dev;
+    int32_t M;
+    int32_t N;
+    int32_t K_pad;
+    int32_t format;
+    int32_t out_dtype;     // Q2_F32 or Q2_BF16
+    int32_t use_dev_alpha; // 0 = host alpha, 1 = device d_alpha
+
+    bool operator==(const quartet_lt_plan_key & o) const {
+        return dev == o.dev && M == o.M && N == o.N && K_pad == o.K_pad &&
+               format == o.format && out_dtype == o.out_dtype &&
+               use_dev_alpha == o.use_dev_alpha;
+    }
+};
+
+struct quartet_lt_plan_entry {
+    bool                   in_use         = false;
+    bool                   valid          = false;
+    uint64_t               lru_tick       = 0;
+    quartet_lt_plan_key    key            = {};
+    cublasLtMatmulDesc_t   desc           = nullptr;
+    cublasLtMatrixLayout_t layout_a       = nullptr;
+    cublasLtMatrixLayout_t layout_b       = nullptr;
+    cublasLtMatrixLayout_t layout_c       = nullptr;
+    cublasLtMatrixLayout_t layout_d       = nullptr;
+    cublasLtMatmulAlgo_t   algo           = {};
+    size_t                 workspace_size = 0;
+    const void *           last_scale_a   = nullptr;
+    const void *           last_scale_b   = nullptr;
+
+    void destroy() {
+        if (desc)     { (void) cublasLtMatmulDescDestroy(desc);       desc     = nullptr; }
+        if (layout_a) { (void) cublasLtMatrixLayoutDestroy(layout_a); layout_a = nullptr; }
+        if (layout_b) { (void) cublasLtMatrixLayoutDestroy(layout_b); layout_b = nullptr; }
+        if (layout_c) { (void) cublasLtMatrixLayoutDestroy(layout_c); layout_c = nullptr; }
+        if (layout_d) { (void) cublasLtMatrixLayoutDestroy(layout_d); layout_d = nullptr; }
+        in_use         = false;
+        valid          = false;
+        lru_tick       = 0;
+        workspace_size = 0;
+        last_scale_a   = nullptr;
+        last_scale_b   = nullptr;
+    }
+};
+
+static constexpr size_t QUARTET_LT_CACHE_CAP = 32;
+static constexpr size_t QUARTET_LT_WS_BYTES  = 32u << 20;
+
+static std::mutex g_q_lt_mutex;
+static uint64_t   g_q_lt_tick = 0;
+static std::array<quartet_lt_dev_ctx,    GGML_CUDA_MAX_DEVICES> g_q_lt_devs{};
+static std::array<quartet_lt_plan_entry, QUARTET_LT_CACHE_CAP>  g_q_lt_cache{};
+
+static bool quartet_lt_ensure_dev_ctx_locked(int dev) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    quartet_lt_dev_ctx & sd = g_q_lt_devs[(size_t) dev];
+    if (sd.handle == nullptr) {
+        ggml_cuda_set_device(dev);
+        if (cublasLtCreate(&sd.handle) != CUBLAS_STATUS_SUCCESS) {
+            sd.handle = nullptr;
+            return false;
+        }
+    }
+    if (sd.workspace == nullptr) {
+        ggml_cuda_set_device(dev);
+        if (cudaMalloc(&sd.workspace, QUARTET_LT_WS_BYTES) != cudaSuccess) {
+            sd.workspace = nullptr;
+            return false;
+        }
+    }
+    if (sd.d_zero == nullptr) {
+        ggml_cuda_set_device(dev);
+        if (cudaMalloc(&sd.d_zero, sizeof(float)) != cudaSuccess) {
+            sd.d_zero = nullptr;
+            return false;
+        }
+        (void) cudaMemset(sd.d_zero, 0, sizeof(float));
+    }
+    return true;
+}
+
+// Invokes Blackwell NVFP4 cuBLASLt GEMM for row-major C[M, N] = A[M, K_pad] @ B[N, K_pad]^T
+// (col-major D[N, M] = B^T @ A) using the 32-entry LRU descriptor & heuristic cache.
+static bool quartet_fp4_gemm_cublaslt(
+        int           dev,
+        int           M,
+        int           N,
+        int           K_pad,
+        int           format,
+        int           out_dtype,
+        const void *  A_q,
+        const void *  A_sc_swz,
+        const void *  B_q,
+        const void *  B_sc_swz,
+        void *        C_out,
+        float         alpha_host,
+        const float * d_alpha,
+        cudaStream_t  stream) {
+    if (format != GGML_QUARTET_FP4_NVFP4 || (K_pad % 32) != 0) {
+        return false;
+    }
+    const cudaDataType_t dt_out = (out_dtype == Q2_BF16) ? CUDA_R_16BF
+                                : (out_dtype == Q2_F16)  ? CUDA_R_16F
+                                :                          CUDA_R_32F;
+
+    const quartet_lt_plan_key key {
+        dev, M, N, K_pad, format, out_dtype, (d_alpha != nullptr) ? 1 : 0
+    };
+
+    std::lock_guard<std::mutex> lock(g_q_lt_mutex);
+    if (!quartet_lt_ensure_dev_ctx_locked(dev)) {
+        return false;
+    }
+    quartet_lt_dev_ctx & sd = g_q_lt_devs[(size_t) dev];
+
+    quartet_lt_plan_entry * slot = nullptr;
+    for (auto & e : g_q_lt_cache) {
+        if (e.in_use && e.key == key) {
+            slot = &e;
+            break;
+        }
+    }
+
+    if (slot == nullptr) {
+        // Select an empty slot or evict the least-recently-used slot.
+        quartet_lt_plan_entry * victim = &g_q_lt_cache[0];
+        for (auto & e : g_q_lt_cache) {
+            if (!e.in_use) {
+                victim = &e;
+                break;
+            }
+            if (e.lru_tick < victim->lru_tick) {
+                victim = &e;
+            }
+        }
+        victim->destroy();
+        slot         = victim;
+        slot->in_use = true;
+        slot->key    = key;
+        slot->valid  = false;
+
+        const cublasOperation_t op_a       = CUBLAS_OP_T;
+        const cublasOperation_t op_b       = CUBLAS_OP_N;
+        const int32_t           scale_mode = (int32_t) CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+
+        bool ok =
+            cublasLtMatmulDescCreate(&slot->desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(slot->desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(slot->desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(slot->desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode, sizeof(scale_mode)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(slot->desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode, sizeof(scale_mode)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(slot->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &B_sc_swz, sizeof(B_sc_swz)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(slot->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &A_sc_swz, sizeof(A_sc_swz)) == CUBLAS_STATUS_SUCCESS;
+
+        if (ok && d_alpha != nullptr) {
+            const cublasLtPointerMode_t pm = CUBLASLT_POINTER_MODE_DEVICE;
+            ok = (cublasLtMatmulDescSetAttribute(slot->desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pm, sizeof(pm)) == CUBLAS_STATUS_SUCCESS);
+        }
+
+        if (ok) {
+            ok =
+                cublasLtMatrixLayoutCreate(&slot->layout_a, CUDA_R_4F_E2M1, (uint64_t) K_pad, (uint64_t) N, K_pad) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&slot->layout_b, CUDA_R_4F_E2M1, (uint64_t) K_pad, (uint64_t) M, K_pad) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&slot->layout_c, dt_out,         (uint64_t) N,     (uint64_t) M, N)     == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&slot->layout_d, dt_out,         (uint64_t) N,     (uint64_t) M, N)     == CUBLAS_STATUS_SUCCESS;
+        }
+
+        if (ok) {
+            cublasLtMatmulPreference_t pref = nullptr;
+            if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+                const size_t max_ws = QUARTET_LT_WS_BYTES;
+                (void) cublasLtMatmulPreferenceSetAttribute(
+                    pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
+                cublasLtMatmulHeuristicResult_t heuristics[8]{};
+                int returned = 0;
+                const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+                    sd.handle, slot->desc, slot->layout_a, slot->layout_b, slot->layout_c, slot->layout_d,
+                    pref, 8, heuristics, &returned);
+                (void) cublasLtMatmulPreferenceDestroy(pref);
+                if (hst == CUBLAS_STATUS_SUCCESS) {
+                    for (int i = 0; i < returned; ++i) {
+                        if (heuristics[i].state == CUBLAS_STATUS_SUCCESS &&
+                            heuristics[i].workspaceSize <= max_ws) {
+                            slot->valid          = true;
+                            slot->algo           = heuristics[i].algo;
+                            slot->workspace_size = heuristics[i].workspaceSize;
+                            slot->last_scale_a   = B_sc_swz;
+                            slot->last_scale_b   = A_sc_swz;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!slot->valid) {
+            // Keep negative cache entry (in_use=true, valid=false) so unsupported shapes don't re-query heuristic.
+            if (slot->desc)     { (void) cublasLtMatmulDescDestroy(slot->desc);       slot->desc     = nullptr; }
+            if (slot->layout_a) { (void) cublasLtMatrixLayoutDestroy(slot->layout_a); slot->layout_a = nullptr; }
+            if (slot->layout_b) { (void) cublasLtMatrixLayoutDestroy(slot->layout_b); slot->layout_b = nullptr; }
+            if (slot->layout_c) { (void) cublasLtMatrixLayoutDestroy(slot->layout_c); slot->layout_c = nullptr; }
+            if (slot->layout_d) { (void) cublasLtMatrixLayoutDestroy(slot->layout_d); slot->layout_d = nullptr; }
+        }
+    }
+
+    slot->lru_tick = ++g_q_lt_tick;
+    if (!slot->valid) {
+        return false;
+    }
+
+    // Only update scale pointers when workspace addresses actually changed (usually 0 calls on steady-state hit!).
+    if (slot->last_scale_a != B_sc_swz) {
+        if (cublasLtMatmulDescSetAttribute(
+                slot->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &B_sc_swz, sizeof(B_sc_swz)) != CUBLAS_STATUS_SUCCESS) {
+            return false;
+        }
+        slot->last_scale_a = B_sc_swz;
+    }
+    if (slot->last_scale_b != A_sc_swz) {
+        if (cublasLtMatmulDescSetAttribute(
+                slot->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &A_sc_swz, sizeof(A_sc_swz)) != CUBLAS_STATUS_SUCCESS) {
+            return false;
+        }
+        slot->last_scale_b = A_sc_swz;
+    }
+
+    const float beta_host  = 0.0f;
+    const void * alpha_ptr = (d_alpha != nullptr) ? static_cast<const void *>(d_alpha)
+                                                  : static_cast<const void *>(&alpha_host);
+    const void * beta_ptr  = (d_alpha != nullptr) ? static_cast<const void *>(sd.d_zero)
+                                                  : static_cast<const void *>(&beta_host);
+
+    const cublasStatus_t st = cublasLtMatmul(
+        sd.handle,
+        slot->desc,
+        alpha_ptr,
+        B_q,   slot->layout_a,
+        A_q,   slot->layout_b,
+        beta_ptr,
+        C_out, slot->layout_c,
+        C_out, slot->layout_d,
+        &slot->algo,
+        sd.workspace,
+        QUARTET_LT_WS_BYTES,
+        stream);
+    return st == CUBLAS_STATUS_SUCCESS;
+}
+
+static void quartet_lt_cache_free() {
+    std::lock_guard<std::mutex> lock(g_q_lt_mutex);
+    for (auto & e : g_q_lt_cache) {
+        e.destroy();
+    }
+    g_q_lt_tick = 0;
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        auto & sd = g_q_lt_devs[(size_t) d];
+        if (sd.handle != nullptr || sd.workspace != nullptr || sd.d_zero != nullptr) {
+            ggml_cuda_set_device(d);
+            (void) cudaDeviceSynchronize();
+            if (sd.handle != nullptr)    { (void) cublasLtDestroy(sd.handle); sd.handle    = nullptr; }
+            if (sd.workspace != nullptr) { (void) cudaFree(sd.workspace);     sd.workspace = nullptr; }
+            if (sd.d_zero != nullptr)    { (void) cudaFree(sd.d_zero);        sd.d_zero    = nullptr; }
+        }
+    }
+}
+
+#else
+
+static bool quartet_fp4_gemm_cublaslt(
+        int, int, int, int, int, int,
+        const void *, const void *, const void *, const void *,
+        void *, float, const float *, cudaStream_t) {
+    return false;
+}
+
+static void quartet_lt_cache_free() {}
+
+#endif // defined(GGML_USE_CUBLASLT) && CUDART_VERSION >= 12080
 
 // ============================================================================
 // Per-Device Cached Workspace & Core GEMM Driver
@@ -776,6 +1557,18 @@ static void * quartet_get_workspace(int dev, cudaStream_t stream, size_t needed)
     return ws.ptr;
 }
 
+static void quartet_release_workspace(int dev, cudaStream_t stream) {
+    std::lock_guard<std::mutex> lock(g_ws_mutex);
+    auto it = g_ws_map.find({dev, (uintptr_t) stream});
+    if (it != g_ws_map.end()) {
+        if (it->second.ptr != nullptr) {
+            (void) cudaStreamSynchronize(stream);
+            (void) cudaFree(it->second.ptr);
+        }
+        g_ws_map.erase(it);
+    }
+}
+
 static __global__ void quartet_nvfp4_compute_alpha_kernel(
         const float * __restrict__ d_amax_A,
         const float * __restrict__ d_amax_B,
@@ -790,27 +1583,28 @@ static __global__ void quartet_nvfp4_compute_alpha_kernel(
     }
 }
 
-template <bool TRANS_A, bool TRANS_B>
+template <int DTYPE_IN, int DTYPE_OUT, bool TRANS_A, bool TRANS_B>
 static int quartet_fp4_gemm_driver(
-        const float * A,
-        const float * B,
-        float *       C,
-        int           M,
-        int           N,
-        int           K,
-        uint32_t      seed,
-        uint32_t      sr_stream_a,
-        uint32_t      sr_stream_b,
-        int           use_hadamard,
-        int           format,
-        cudaStream_t  stream) {
+        const void * A,
+        const void * B,
+        void *       C,
+        int          M,
+        int          N,
+        int          K,
+        uint32_t     seed,
+        uint32_t     sr_stream_a,
+        uint32_t     sr_stream_b,
+        int          use_hadamard,
+        int          format,
+        cudaStream_t stream) {
     if (!A || !B || !C || M <= 0 || N <= 0 || K <= 0) {
         return -1;
     }
 
-    const int dev = ggml_cuda_get_device();
-    const int cc  = ggml_cuda_info().devices[dev].cc;
+    const int  dev      = ggml_cuda_get_device();
+    const int  cc       = ggml_cuda_info().devices[dev].cc;
     const bool is_nvfp4 = (format == GGML_QUARTET_FP4_NVFP4);
+    constexpr bool out_bf16 = (DTYPE_OUT == Q2_BF16);
 
     // Pad K up to a multiple of 128 so Blackwell 128-element K-tiles have zero partial-K tails.
     const int K_pad = (K + 127) & ~127;
@@ -820,6 +1614,11 @@ static int quartet_fp4_gemm_driver(
                                   ggml_cuda_blaslt_nvfp4_is_available(dev) &&
                                   M >= 32 && N >= 32 && K_pad >= 64;
 
+    // Single-pass forward fast path: non-transposed NVFP4 uses fixed power-of-2 scale g=4.0f
+    // (UE4M3 normal range covers block amax [0.0234, 672.0], zero global amax reduction pass!).
+    // Backward (TRANS_A || TRANS_B) keeps 2-level dynamic amax scaling so tiny gradients (e.g. 1e-4) stay exact.
+    const bool use_fast_single_pass = is_nvfp4 && (!TRANS_A && !TRANS_B);
+
     const size_t bytes_aq     = align256((size_t) M * (size_t) (K_pad >> 3) * sizeof(uint32_t));
     const size_t bytes_as     = align256((size_t) M * (size_t) (K_pad >> 6) * sizeof(uint32_t));
     const size_t bytes_bq     = align256((size_t) N * (size_t) (K_pad >> 3) * sizeof(uint32_t));
@@ -828,114 +1627,182 @@ static int quartet_fp4_gemm_driver(
     const size_t bytes_meta_b = is_nvfp4 ? align256(sizeof(float)) : align256((size_t) N * sizeof(float2));
     const size_t bytes_as_swz = try_blaslt_nvfp4 ? align256(ggml_cuda_blaslt_nvfp4_swizzled_scale_bytes(M, K_pad)) : 0;
     const size_t bytes_bs_swz = try_blaslt_nvfp4 ? align256(ggml_cuda_blaslt_nvfp4_swizzled_scale_bytes(N, K_pad)) : 0;
-    const size_t bytes_alpha  = try_blaslt_nvfp4 ? align256(sizeof(float)) : 0;
+    const size_t bytes_alpha  = (try_blaslt_nvfp4 && !use_fast_single_pass) ? align256(sizeof(float)) : 0;
+    const size_t bytes_c_tmp  = (try_blaslt_nvfp4 && out_bf16) ? align256((size_t) M * (size_t) N * sizeof(float)) : 0;
     const size_t total_ws     = bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a + bytes_meta_b +
-                                bytes_as_swz + bytes_bs_swz + bytes_alpha;
+                                bytes_as_swz + bytes_bs_swz + bytes_alpha + bytes_c_tmp;
 
     char * ws = reinterpret_cast<char *>(quartet_get_workspace(dev, stream, total_ws));
     if (!ws) {
         return -2;
     }
 
-    uint32_t * A_q      = reinterpret_cast<uint32_t *>(ws);
-    uint32_t * A_sc     = reinterpret_cast<uint32_t *>(ws + bytes_aq);
-    uint32_t * B_q      = reinterpret_cast<uint32_t *>(ws + bytes_aq + bytes_as);
-    uint32_t * B_sc     = reinterpret_cast<uint32_t *>(ws + bytes_aq + bytes_as + bytes_bq);
-    float *    d_meta_A = reinterpret_cast<float    *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs);
-    float *    d_meta_B = reinterpret_cast<float    *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a);
-    uint8_t *  A_sc_swz = try_blaslt_nvfp4 ? reinterpret_cast<uint8_t *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a + bytes_meta_b) : nullptr;
-    uint8_t *  B_sc_swz = try_blaslt_nvfp4 ? reinterpret_cast<uint8_t *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a + bytes_meta_b + bytes_as_swz) : nullptr;
-    float *    d_alpha  = try_blaslt_nvfp4 ? reinterpret_cast<float   *>(ws + bytes_aq + bytes_as + bytes_bq + bytes_bs + bytes_meta_a + bytes_meta_b + bytes_as_swz + bytes_bs_swz) : nullptr;
+    size_t off = 0;
+    uint32_t * A_q      = reinterpret_cast<uint32_t *>(ws + off); off += bytes_aq;
+    uint32_t * A_sc     = reinterpret_cast<uint32_t *>(ws + off); off += bytes_as;
+    uint32_t * B_q      = reinterpret_cast<uint32_t *>(ws + off); off += bytes_bq;
+    uint32_t * B_sc     = reinterpret_cast<uint32_t *>(ws + off); off += bytes_bs;
+    float *    d_meta_A = reinterpret_cast<float    *>(ws + off); off += bytes_meta_a;
+    float *    d_meta_B = reinterpret_cast<float    *>(ws + off); off += bytes_meta_b;
+    uint32_t * A_sc_swz = try_blaslt_nvfp4 ? reinterpret_cast<uint32_t *>(ws + off) : nullptr; off += bytes_as_swz;
+    uint32_t * B_sc_swz = try_blaslt_nvfp4 ? reinterpret_cast<uint32_t *>(ws + off) : nullptr; off += bytes_bs_swz;
+    float *    d_alpha  = (try_blaslt_nvfp4 && !use_fast_single_pass) ? reinterpret_cast<float *>(ws + off) : nullptr; off += bytes_alpha;
+    float *    C_tmp    = (try_blaslt_nvfp4 && out_bf16) ? reinterpret_cast<float *>(ws + off) : nullptr;
 
-    CUDA_CHECK(cudaMemsetAsync(d_meta_A, 0, bytes_meta_a + bytes_meta_b, stream));
-
-    if (is_nvfp4) {
-        const int64_t nA    = (int64_t) M * K;
-        const int64_t nB    = (int64_t) N * K;
-        const int     blk_a = (int) std::max<int64_t>(1, std::min<int64_t>((((nA + 3) >> 2) + 255) / 256, 1024));
-        const int     blk_b = (int) std::max<int64_t>(1, std::min<int64_t>((((nB + 3) >> 2) + 255) / 256, 1024));
-        quartet_reduce_amax_kernel<<<blk_a, 256, 0, stream>>>(A, nA, d_meta_A);
-        quartet_reduce_amax_kernel<<<blk_b, 256, 0, stream>>>(B, nB, d_meta_B);
-    }
-
-    // Online Quartet II MS-EDEN quantization (with optional fused transpose).
-    {
-        const dim3 block_q(32, 8);
-        const dim3 grid_qa(K_pad >> 6, (M + 7) >> 3);
-        const dim3 grid_qb(K_pad >> 6, (N + 7) >> 3);
-
+    if (!use_fast_single_pass) {
+        CUDA_CHECK(cudaMemsetAsync(d_meta_A, 0, bytes_meta_a + bytes_meta_b, stream));
         if (is_nvfp4) {
-            quartet_quantize_nvfp4_kernel<TRANS_A><<<grid_qa, block_q, 0, stream>>>(
-                A, A_q, A_sc, d_meta_A, M, K, K_pad, seed, sr_stream_a, use_hadamard);
-            quartet_quantize_nvfp4_kernel<TRANS_B><<<grid_qb, block_q, 0, stream>>>(
-                B, B_q, B_sc, d_meta_B, N, K, K_pad, seed, sr_stream_b, use_hadamard);
-        } else {
-            quartet_quantize_mxfp4_kernel<TRANS_A><<<grid_qa, block_q, 0, stream>>>(
-                A, A_q, A_sc, reinterpret_cast<float2 *>(d_meta_A), M, K, K_pad, seed, use_hadamard);
-            quartet_quantize_mxfp4_kernel<TRANS_B><<<grid_qb, block_q, 0, stream>>>(
-                B, B_q, B_sc, reinterpret_cast<float2 *>(d_meta_B), N, K, K_pad, seed, use_hadamard);
+            const int64_t nA    = (int64_t) M * K;
+            const int64_t nB    = (int64_t) N * K;
+            const int     blk_a = (int) std::max<int64_t>(1, std::min<int64_t>((((nA + 3) >> 2) + 255) / 256, 1024));
+            const int     blk_b = (int) std::max<int64_t>(1, std::min<int64_t>((((nB + 3) >> 2) + 255) / 256, 1024));
+            quartet_reduce_amax_kernel<<<blk_a, 256, 0, stream>>>(
+                reinterpret_cast<const float *>(A), nA, d_meta_A);
+            quartet_reduce_amax_kernel<<<blk_b, 256, 0, stream>>>(
+                reinterpret_cast<const float *>(B), nB, d_meta_B);
         }
     }
 
-    // Native Blackwell cuBLASLt NVFP4 Tensor-Core GEMM (CUDA 12.8+, sm_120+) when eligible,
-    // falling back to inline Blackwell PTX MMA or software E2M1 FMA otherwise.
-    bool blaslt_nvfp4_done = false;
-    if (try_blaslt_nvfp4) {
-        quartet_nvfp4_compute_alpha_kernel<<<1, 1, 0, stream>>>(d_meta_A, d_meta_B, d_alpha);
-        ggml_cuda_blaslt_nvfp4_swizzle_scales_128x4(
-            reinterpret_cast<const uint8_t *>(A_sc), A_sc_swz, M, K_pad, stream);
-        ggml_cuda_blaslt_nvfp4_swizzle_scales_128x4(
-            reinterpret_cast<const uint8_t *>(B_sc), B_sc_swz, N, K_pad, stream);
+    auto launch_quant_dual = [&](bool swizzle) {
+        const int n_k128 = K_pad >> 7;
+        if constexpr (DTYPE_IN == Q2_F32) {
+            const int rows_a = swizzle ? ((M + 127) & ~127) : ((M + 7) & ~7);
+            const int rows_b = swizzle ? ((N + 127) & ~127) : ((N + 7) & ~7);
+            const int total_by = (rows_a + rows_b) >> 3;
+            const dim3 grid(n_k128, std::min(total_by, 65535));
+            if (swizzle) {
+                quartet_nvfp4_quant_swizzle_f32_dual_kernel<true><<<grid, 256, 0, stream>>>(
+                    reinterpret_cast<const float *>(A), A_q, A_sc_swz, nullptr, M, sr_stream_a,
+                    reinterpret_cast<const float *>(B), B_q, B_sc_swz, nullptr, N, sr_stream_b,
+                    K, K_pad, seed, use_hadamard);
+            } else {
+                quartet_nvfp4_quant_swizzle_f32_dual_kernel<false><<<grid, 256, 0, stream>>>(
+                    reinterpret_cast<const float *>(A), A_q, A_sc, nullptr, M, sr_stream_a,
+                    reinterpret_cast<const float *>(B), B_q, B_sc, nullptr, N, sr_stream_b,
+                    K, K_pad, seed, use_hadamard);
+            }
+        } else {
+            const int rows_a = swizzle ? ((M + 127) & ~127) : ((M + 15) & ~15);
+            const int rows_b = swizzle ? ((N + 127) & ~127) : ((N + 15) & ~15);
+            const int total_by = (rows_a + rows_b) >> 4;
+            const dim3 grid(n_k128, std::min(total_by, 65535));
+            if (swizzle) {
+                quartet_nvfp4_quant_swizzle_16b_dual_kernel<DTYPE_IN, true><<<grid, 256, 0, stream>>>(
+                    A, A_q, A_sc_swz, nullptr, M, sr_stream_a,
+                    B, B_q, B_sc_swz, nullptr, N, sr_stream_b,
+                    K, K_pad, seed, use_hadamard);
+            } else {
+                quartet_nvfp4_quant_swizzle_16b_dual_kernel<DTYPE_IN, false><<<grid, 256, 0, stream>>>(
+                    A, A_q, A_sc, nullptr, M, sr_stream_a,
+                    B, B_q, B_sc, nullptr, N, sr_stream_b,
+                    K, K_pad, seed, use_hadamard);
+            }
+        }
+    };
 
-        // Row-major C[M, N] = A[M, K_pad] @ B[N, K_pad]^T  <=>  Col-major D[N, M] = B^T @ A.
-        ggml_blaslt_gemm_params lp{};
-        lp.trans_a = true;
-        lp.trans_b = false;
-        lp.m       = N;
-        lp.n       = M;
-        lp.k       = K_pad;
-        lp.lda     = K_pad;
-        lp.ldb     = K_pad;
-        lp.ldc     = N;
-        lp.ldd     = N;
-        lp.dtype_a = GGML_BLASLT_DTYPE_NVFP4_E2M1;
-        lp.dtype_b = GGML_BLASLT_DTYPE_NVFP4_E2M1;
-        lp.dtype_c = GGML_BLASLT_DTYPE_F32;
-        lp.dtype_d = GGML_BLASLT_DTYPE_F32;
-        lp.compute = GGML_BLASLT_COMPUTE_32F;
-        lp.alpha   = 1.0f;
-        lp.beta    = 0.0f;
-        lp.d_alpha = d_alpha;
-        lp.A       = B_q;
-        lp.B       = A_q;
-        lp.C       = C;
-        lp.D       = C;
-        lp.scale_a = B_sc_swz;
-        lp.scale_b = A_sc_swz;
-        blaslt_nvfp4_done = ggml_cuda_blaslt_gemm(dev, lp, stream);
+    // Online Quartet II MS-EDEN quantization with fused direct Blackwell 128x4 scale swizzle.
+    bool wrote_linear_scales = false;
+    if (use_fast_single_pass) {
+        launch_quant_dual(try_blaslt_nvfp4);
+        wrote_linear_scales = !try_blaslt_nvfp4;
+    } else if (is_nvfp4) {
+        const dim3 block_q(32, 8);
+        if (try_blaslt_nvfp4) {
+            const int M_pad = (M + 127) & ~127;
+            const int N_pad = (N + 127) & ~127;
+            const dim3 grid_qa(K_pad >> 6, M_pad >> 3);
+            const dim3 grid_qb(K_pad >> 6, N_pad >> 3);
+            quartet_quantize_nvfp4_kernel<TRANS_A, true><<<grid_qa, block_q, 0, stream>>>(
+                reinterpret_cast<const float *>(A), A_q, A_sc_swz, d_meta_A, M, K, K_pad, seed, sr_stream_a, use_hadamard);
+            quartet_quantize_nvfp4_kernel<TRANS_B, true><<<grid_qb, block_q, 0, stream>>>(
+                reinterpret_cast<const float *>(B), B_q, B_sc_swz, d_meta_B, N, K, K_pad, seed, sr_stream_b, use_hadamard);
+            wrote_linear_scales = false;
+        } else {
+            const dim3 grid_qa(K_pad >> 6, (M + 7) >> 3);
+            const dim3 grid_qb(K_pad >> 6, (N + 7) >> 3);
+            quartet_quantize_nvfp4_kernel<TRANS_A, false><<<grid_qa, block_q, 0, stream>>>(
+                reinterpret_cast<const float *>(A), A_q, A_sc, d_meta_A, M, K, K_pad, seed, sr_stream_a, use_hadamard);
+            quartet_quantize_nvfp4_kernel<TRANS_B, false><<<grid_qb, block_q, 0, stream>>>(
+                reinterpret_cast<const float *>(B), B_q, B_sc, d_meta_B, N, K, K_pad, seed, sr_stream_b, use_hadamard);
+            wrote_linear_scales = true;
+        }
+    } else {
+        const dim3 block_q(32, 8);
+        const dim3 grid_qa(K_pad >> 6, (M + 7) >> 3);
+        const dim3 grid_qb(K_pad >> 6, (N + 7) >> 3);
+        quartet_quantize_mxfp4_kernel<TRANS_A><<<grid_qa, block_q, 0, stream>>>(
+            reinterpret_cast<const float *>(A), A_q, A_sc, reinterpret_cast<float2 *>(d_meta_A), M, K, K_pad, seed, use_hadamard);
+        quartet_quantize_mxfp4_kernel<TRANS_B><<<grid_qb, block_q, 0, stream>>>(
+            reinterpret_cast<const float *>(B), B_q, B_sc, reinterpret_cast<float2 *>(d_meta_B), N, K, K_pad, seed, use_hadamard);
+        wrote_linear_scales = true;
     }
 
-    // Hardware FP4 GEMM on Blackwell sm_120+, software E2M1 FMA fallback otherwise.
+    // Native Blackwell cuBLASLt NVFP4 Tensor-Core GEMM using 32-entry cached descriptor/algo plans.
+    bool blaslt_nvfp4_done = false;
+    if (try_blaslt_nvfp4) {
+        if (!use_fast_single_pass) {
+            quartet_nvfp4_compute_alpha_kernel<<<1, 1, 0, stream>>>(d_meta_A, d_meta_B, d_alpha);
+        }
+        const float alpha_host = use_fast_single_pass ? QUARTET_NVFP4_FAST_INV_G2 : 1.0f;
+        blaslt_nvfp4_done = quartet_fp4_gemm_cublaslt(
+            dev, M, N, K_pad, format, DTYPE_OUT,
+            A_q, A_sc_swz, B_q, B_sc_swz, C,
+            alpha_host, use_fast_single_pass ? nullptr : d_alpha, stream);
+
+        // If a driver rejects direct BF16 output on NVFP4, retry FP32 cuBLASLt + vectorized F32->BF16 cast.
+        if (!blaslt_nvfp4_done && out_bf16 && C_tmp != nullptr) {
+            blaslt_nvfp4_done = quartet_fp4_gemm_cublaslt(
+                dev, M, N, K_pad, format, Q2_F32,
+                A_q, A_sc_swz, B_q, B_sc_swz, C_tmp,
+                alpha_host, use_fast_single_pass ? nullptr : d_alpha, stream);
+            if (blaslt_nvfp4_done) {
+                const int64_t nC = (int64_t) M * N;
+                const int blk_c  = (int) std::max<int64_t>(1, std::min<int64_t>((((nC + 3) >> 2) + 255) / 256, 65535));
+                quartet_f32_to_bf16_u16_kernel<<<blk_c, 256, 0, stream>>>(
+                    C_tmp, reinterpret_cast<uint16_t *>(C), nC);
+            }
+        }
+    }
+
+    // Hardware PTX FP4 MMA on Blackwell sm_120+, software E2M1 FMA fallback otherwise.
     if (!blaslt_nvfp4_done) {
+        if (!wrote_linear_scales) {
+            if (use_fast_single_pass) {
+                launch_quant_dual(false);
+            } else {
+                const dim3 block_q(32, 8);
+                const dim3 grid_qa(K_pad >> 6, (M + 7) >> 3);
+                const dim3 grid_qb(K_pad >> 6, (N + 7) >> 3);
+                quartet_quantize_nvfp4_kernel<TRANS_A, false><<<grid_qa, block_q, 0, stream>>>(
+                    reinterpret_cast<const float *>(A), A_q, A_sc, d_meta_A, M, K, K_pad, seed, sr_stream_a, use_hadamard);
+                quartet_quantize_nvfp4_kernel<TRANS_B, false><<<grid_qb, block_q, 0, stream>>>(
+                    reinterpret_cast<const float *>(B), B_q, B_sc, d_meta_B, N, K, K_pad, seed, sr_stream_b, use_hadamard);
+            }
+        }
+
+        const float * meta_a_arg = use_fast_single_pass ? nullptr : d_meta_A;
+        const float * meta_b_arg = use_fast_single_pass ? nullptr : d_meta_B;
+        const float   fixed_sc   = use_fast_single_pass ? QUARTET_NVFP4_FAST_INV_G2 : 1.0f;
+
         if (blackwell_mma_available(cc)) {
             const dim3 block_g(32, 8);
             const dim3 grid_g((N + Q_BN - 1) / Q_BN, (M + Q_BM - 1) / Q_BM);
             if (is_nvfp4) {
-                quartet_fp4_gemm_blackwell_kernel<true><<<grid_g, block_g, 0, stream>>>(
-                    A_q, A_sc, B_q, B_sc, C, d_meta_A, d_meta_B, M, N, K_pad);
+                quartet_fp4_gemm_blackwell_kernel<true, out_bf16><<<grid_g, block_g, 0, stream>>>(
+                    A_q, A_sc, B_q, B_sc, C, meta_a_arg, meta_b_arg, fixed_sc, M, N, K_pad);
             } else {
-                quartet_fp4_gemm_blackwell_kernel<false><<<grid_g, block_g, 0, stream>>>(
-                    A_q, A_sc, B_q, B_sc, C, d_meta_A, d_meta_B, M, N, K_pad);
+                quartet_fp4_gemm_blackwell_kernel<false, out_bf16><<<grid_g, block_g, 0, stream>>>(
+                    A_q, A_sc, B_q, B_sc, C, meta_a_arg, meta_b_arg, fixed_sc, M, N, K_pad);
             }
         } else {
             const dim3 block_g(16, 16);
             const dim3 grid_g((N + 15) / 16, (M + 15) / 16);
             if (is_nvfp4) {
-                quartet_fp4_gemm_fallback_kernel<true><<<grid_g, block_g, 0, stream>>>(
-                    A_q, A_sc, B_q, B_sc, C, d_meta_A, d_meta_B, M, N, K_pad);
+                quartet_fp4_gemm_fallback_kernel<true, out_bf16><<<grid_g, block_g, 0, stream>>>(
+                    A_q, A_sc, B_q, B_sc, C, meta_a_arg, meta_b_arg, fixed_sc, M, N, K_pad);
             } else {
-                quartet_fp4_gemm_fallback_kernel<false><<<grid_g, block_g, 0, stream>>>(
-                    A_q, A_sc, B_q, B_sc, C, d_meta_A, d_meta_B, M, N, K_pad);
+                quartet_fp4_gemm_fallback_kernel<false, out_bf16><<<grid_g, block_g, 0, stream>>>(
+                    A_q, A_sc, B_q, B_sc, C, meta_a_arg, meta_b_arg, fixed_sc, M, N, K_pad);
             }
         }
     }
@@ -955,6 +1822,7 @@ static void quartet2_persistent_caches_free();
 extern "C" {
 
 void ggml_cuda_quartet_fp4_workspace_free(void) {
+    quartet_lt_cache_free();
     {
         std::lock_guard<std::mutex> lock(g_ws_mutex);
         int synced_dev = -1;
@@ -998,7 +1866,7 @@ int ggml_cuda_quartet_fp4_linear_fwd(
         void *        stream) {
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     // Forward: Y[M, N] = X[M, K] @ W[N, K]^T
-    return quartet_fp4_gemm_driver<false, false>(
+    return quartet_fp4_gemm_driver<Q2_F32, Q2_F32, false, false>(
         X, W, Y, M, N, K, seed, /*sr_stream_a=*/1u, /*sr_stream_b=*/2u, use_hadamard, format, cu_stream);
 }
 
@@ -1014,6 +1882,28 @@ int ggml_cuda_quartet_nvfp4_linear_fwd(
         void *        stream) {
     return ggml_cuda_quartet_fp4_linear_fwd(
         X, W, Y, M, N, K, seed, use_hadamard, GGML_QUARTET_FP4_NVFP4, stream);
+}
+
+int ggml_cuda_quartet_nvfp4_linear_fwd_bf16(
+        const void * X_bf16,
+        const void * W_bf16,
+        void *       Y,
+        int          M,
+        int          N,
+        int          K,
+        uint32_t     seed,
+        int          use_hadamard,
+        int          out_is_f32,
+        void *       stream) {
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (out_is_f32 != 0) {
+        return quartet_fp4_gemm_driver<Q2_BF16, Q2_F32, false, false>(
+            X_bf16, W_bf16, Y, M, N, K, seed, /*sr_stream_a=*/1u, /*sr_stream_b=*/2u,
+            use_hadamard, GGML_QUARTET_FP4_NVFP4, cu_stream);
+    }
+    return quartet_fp4_gemm_driver<Q2_BF16, Q2_BF16, false, false>(
+        X_bf16, W_bf16, Y, M, N, K, seed, /*sr_stream_a=*/1u, /*sr_stream_b=*/2u,
+        use_hadamard, GGML_QUARTET_FP4_NVFP4, cu_stream);
 }
 
 int ggml_cuda_quartet_fp4_linear_bwd(
@@ -1034,7 +1924,7 @@ int ggml_cuda_quartet_fp4_linear_bwd(
 
     // dX[M, K] = dY[M, N] @ W[N, K] = dY[M, N] @ (W^T[K, N])^T
     if (dX != nullptr) {
-        rc = quartet_fp4_gemm_driver<false, true>(
+        rc = quartet_fp4_gemm_driver<Q2_F32, Q2_F32, false, true>(
             dY, W, dX, M, K, N,
             seed ^ 0xA5A5A5A5u, /*sr_stream_a=*/3u, /*sr_stream_b=*/4u,
             use_hadamard, format, cu_stream);
@@ -1045,7 +1935,7 @@ int ggml_cuda_quartet_fp4_linear_bwd(
 
     // dW[N, K] = dY[M, N]^T @ X[M, K] = (dY^T[N, M]) @ (X^T[K, M])^T
     if (dW != nullptr) {
-        rc = quartet_fp4_gemm_driver<true, true>(
+        rc = quartet_fp4_gemm_driver<Q2_F32, Q2_F32, true, true>(
             dY, X, dW, N, K, M,
             seed ^ 0x5A5A5A5Au, /*sr_stream_a=*/5u, /*sr_stream_b=*/6u,
             use_hadamard, format, cu_stream);
@@ -1073,7 +1963,7 @@ int ggml_cuda_quartet_nvfp4_linear_bwd(
         dY, X, W, dX, dW, M, N, K, seed, use_hadamard, GGML_QUARTET_FP4_NVFP4, stream);
 }
 
-int ggml_cuda_quartet_nvfp4_benchmark(
+int ggml_cuda_quartet_nvfp4_benchmark_ex(
         int     M,
         int     N,
         int     K,
@@ -1081,7 +1971,8 @@ int ggml_cuda_quartet_nvfp4_benchmark(
         int     iters,
         int     format,
         float * out_ms_fp4_gemm,
-        float * out_ms_fp4_e2e,
+        float * out_ms_fp4_e2e_f32,
+        float * out_ms_fp4_e2e_bf16,
         float * out_ms_fp16_cublas,
         float * out_ms_bf16_cublas) {
     if (M <= 0 || N <= 0 || K <= 0 || iters <= 0) {
@@ -1114,11 +2005,11 @@ int ggml_cuda_quartet_nvfp4_benchmark(
     CUDA_CHECK(cudaMalloc(&d_W, nW * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_Y, nY * sizeof(float)));
 
-    quartet_bench_fill_f32_kernel<<<(int) ((nX + 255) / 256), 256, 0, stream>>>(d_X, nX, 1337u);
-    quartet_bench_fill_f32_kernel<<<(int) ((nW + 255) / 256), 256, 0, stream>>>(d_W, nW, 7331u);
+    quartet_bench_fill_f32_kernel<<<(int) std::min<int64_t>((nX + 255) / 256, 65535), 256, 0, stream>>>(d_X, nX, 1337u);
+    quartet_bench_fill_f32_kernel<<<(int) std::min<int64_t>((nW + 255) / 256, 65535), 256, 0, stream>>>(d_W, nW, 7331u);
 
-    // 1. End-to-end Quartet FP4 linear forward (online FWHT + MS-EDEN quantize + FP4 GEMM).
-    if (out_ms_fp4_e2e != nullptr) {
+    // 1a. End-to-end fused Quartet FP4 linear forward (FP32 inputs -> FP32 output).
+    if (out_ms_fp4_e2e_f32 != nullptr) {
         for (int i = 0; i < warmup; ++i) {
             ggml_cuda_quartet_fp4_linear_fwd(d_X, d_W, d_Y, M, N, K, 42u + i, 1, format, stream);
         }
@@ -1130,7 +2021,34 @@ int ggml_cuda_quartet_nvfp4_benchmark(
         CUDA_CHECK(cudaEventSynchronize(ev_stop));
         float ms = 0.0f;
         CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
-        *out_ms_fp4_e2e = ms / (float) iters;
+        *out_ms_fp4_e2e_f32 = ms / (float) iters;
+    }
+
+    // 1b. End-to-end fused native BF16 Quartet NVFP4 linear forward (BF16 inputs -> BF16 output).
+    if (out_ms_fp4_e2e_bf16 != nullptr) {
+        uint16_t * d_Xb = nullptr, * d_Wb = nullptr, * d_Yb = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_Xb, nX * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMalloc(&d_Wb, nW * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMalloc(&d_Yb, nY * sizeof(uint16_t)));
+        quartet_f32_to_bf16_u16_kernel<<<(int) std::min<int64_t>((((nX + 3) >> 2) + 255) / 256, 65535), 256, 0, stream>>>(d_X, d_Xb, nX);
+        quartet_f32_to_bf16_u16_kernel<<<(int) std::min<int64_t>((((nW + 3) >> 2) + 255) / 256, 65535), 256, 0, stream>>>(d_W, d_Wb, nW);
+
+        for (int i = 0; i < warmup; ++i) {
+            ggml_cuda_quartet_nvfp4_linear_fwd_bf16(d_Xb, d_Wb, d_Yb, M, N, K, 42u + i, 1, /*out_is_f32=*/0, stream);
+        }
+        CUDA_CHECK(cudaEventRecord(ev_start, stream));
+        for (int i = 0; i < iters; ++i) {
+            ggml_cuda_quartet_nvfp4_linear_fwd_bf16(d_Xb, d_Wb, d_Yb, M, N, K, 100u + i, 1, /*out_is_f32=*/0, stream);
+        }
+        CUDA_CHECK(cudaEventRecord(ev_stop, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev_stop));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
+        *out_ms_fp4_e2e_bf16 = ms / (float) iters;
+
+        CUDA_CHECK(cudaFree(d_Xb));
+        CUDA_CHECK(cudaFree(d_Wb));
+        CUDA_CHECK(cudaFree(d_Yb));
     }
 
     // 2. Pure pre-quantized FP4 Tensor Core GEMM (isolates Blackwell sm_120 FP4 MMA throughput).
@@ -1141,28 +2059,12 @@ int ggml_cuda_quartet_nvfp4_benchmark(
         CUDA_CHECK(cudaMalloc(&B_q,  (size_t) N * (K_pad >> 3) * sizeof(uint32_t)));
         CUDA_CHECK(cudaMalloc(&B_sc, (size_t) N * (K_pad >> 6) * sizeof(uint32_t)));
 
-        const dim3 block_q(32, 8);
-        const dim3 grid_qa(K_pad >> 6, (M + 7) >> 3);
-        const dim3 grid_qb(K_pad >> 6, (N + 7) >> 3);
-        if (is_nvfp4) {
-            quartet_quantize_nvfp4_kernel<false><<<grid_qa, block_q, 0, stream>>>(
-                d_X, A_q, A_sc, nullptr, M, K, K_pad, 42u, 1u, 1);
-            quartet_quantize_nvfp4_kernel<false><<<grid_qb, block_q, 0, stream>>>(
-                d_W, B_q, B_sc, nullptr, N, K, K_pad, 42u, 2u, 1);
-        } else {
-            quartet_quantize_mxfp4_kernel<false><<<grid_qa, block_q, 0, stream>>>(
-                d_X, A_q, A_sc, nullptr, M, K, K_pad, 42u, 1);
-            quartet_quantize_mxfp4_kernel<false><<<grid_qb, block_q, 0, stream>>>(
-                d_W, B_q, B_sc, nullptr, N, K, K_pad, 42u, 1);
-        }
-
         const bool try_blaslt = is_nvfp4 &&
                                 ggml_cuda_blaslt_is_enabled() &&
                                 ggml_cuda_blaslt_nvfp4_is_available(dev) &&
                                 M >= 32 && N >= 32 && K_pad >= 64;
-        uint8_t * A_sc_swz = nullptr;
-        uint8_t * B_sc_swz = nullptr;
-        ggml_blaslt_gemm_params lp{};
+        uint32_t * A_sc_swz = nullptr;
+        uint32_t * B_sc_swz = nullptr;
         bool use_blaslt_gemm = false;
 
         if (try_blaslt) {
@@ -1170,36 +2072,36 @@ int ggml_cuda_quartet_nvfp4_benchmark(
             const size_t bytes_bs_swz = align256(ggml_cuda_blaslt_nvfp4_swizzled_scale_bytes(N, K_pad));
             CUDA_CHECK(cudaMalloc(&A_sc_swz, bytes_as_swz));
             CUDA_CHECK(cudaMalloc(&B_sc_swz, bytes_bs_swz));
-            ggml_cuda_blaslt_nvfp4_swizzle_scales_128x4(
-                reinterpret_cast<const uint8_t *>(A_sc), A_sc_swz, M, K_pad, stream);
-            ggml_cuda_blaslt_nvfp4_swizzle_scales_128x4(
-                reinterpret_cast<const uint8_t *>(B_sc), B_sc_swz, N, K_pad, stream);
 
-            lp.trans_a = true;
-            lp.trans_b = false;
-            lp.m       = N;
-            lp.n       = M;
-            lp.k       = K_pad;
-            lp.lda     = K_pad;
-            lp.ldb     = K_pad;
-            lp.ldc     = N;
-            lp.ldd     = N;
-            lp.dtype_a = GGML_BLASLT_DTYPE_NVFP4_E2M1;
-            lp.dtype_b = GGML_BLASLT_DTYPE_NVFP4_E2M1;
-            lp.dtype_c = GGML_BLASLT_DTYPE_F32;
-            lp.dtype_d = GGML_BLASLT_DTYPE_F32;
-            lp.compute = GGML_BLASLT_COMPUTE_32F;
-            lp.alpha   = 1.0f;
-            lp.beta    = 0.0f;
-            lp.d_alpha = nullptr;
-            lp.A       = B_q;
-            lp.B       = A_q;
-            lp.C       = d_Y;
-            lp.D       = d_Y;
-            lp.scale_a = B_sc_swz;
-            lp.scale_b = A_sc_swz;
+            const int rows_a = (M + 127) & ~127;
+            const int rows_b = (N + 127) & ~127;
+            const dim3 grid_q(K_pad >> 7, std::min((rows_a + rows_b) >> 3, 65535));
+            quartet_nvfp4_quant_swizzle_f32_dual_kernel<true><<<grid_q, 256, 0, stream>>>(
+                d_X, A_q, A_sc_swz, nullptr, M, 1u,
+                d_W, B_q, B_sc_swz, nullptr, N, 2u,
+                K, K_pad, 42u, 1);
 
-            use_blaslt_gemm = ggml_cuda_blaslt_gemm(dev, lp, stream);
+            use_blaslt_gemm = quartet_fp4_gemm_cublaslt(
+                dev, M, N, K_pad, format, Q2_F32,
+                A_q, A_sc_swz, B_q, B_sc_swz, d_Y,
+                QUARTET_NVFP4_FAST_INV_G2, nullptr, stream);
+        }
+
+        if (!use_blaslt_gemm) {
+            const dim3 block_q(32, 8);
+            const dim3 grid_qa(K_pad >> 6, (M + 7) >> 3);
+            const dim3 grid_qb(K_pad >> 6, (N + 7) >> 3);
+            if (is_nvfp4) {
+                quartet_quantize_nvfp4_kernel<false, false><<<grid_qa, block_q, 0, stream>>>(
+                    d_X, A_q, A_sc, nullptr, M, K, K_pad, 42u, 1u, 1);
+                quartet_quantize_nvfp4_kernel<false, false><<<grid_qb, block_q, 0, stream>>>(
+                    d_W, B_q, B_sc, nullptr, N, K, K_pad, 42u, 2u, 1);
+            } else {
+                quartet_quantize_mxfp4_kernel<false><<<grid_qa, block_q, 0, stream>>>(
+                    d_X, A_q, A_sc, nullptr, M, K, K_pad, 42u, 1);
+                quartet_quantize_mxfp4_kernel<false><<<grid_qb, block_q, 0, stream>>>(
+                    d_W, B_q, B_sc, nullptr, N, K, K_pad, 42u, 1);
+            }
         }
 
         const bool use_bw = blackwell_mma_available(cc);
@@ -1209,24 +2111,27 @@ int ggml_cuda_quartet_nvfp4_benchmark(
 
         auto launch_gemm = [&]() {
             if (use_blaslt_gemm) {
-                (void) ggml_cuda_blaslt_gemm(dev, lp, stream);
+                (void) quartet_fp4_gemm_cublaslt(
+                    dev, M, N, K_pad, format, Q2_F32,
+                    A_q, A_sc_swz, B_q, B_sc_swz, d_Y,
+                    QUARTET_NVFP4_FAST_INV_G2, nullptr, stream);
                 return;
             }
             if (use_bw) {
                 if (is_nvfp4) {
-                    quartet_fp4_gemm_blackwell_kernel<true><<<grid_g, block_g, 0, stream>>>(
-                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, M, N, K_pad);
+                    quartet_fp4_gemm_blackwell_kernel<true, false><<<grid_g, block_g, 0, stream>>>(
+                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, 1.0f, M, N, K_pad);
                 } else {
-                    quartet_fp4_gemm_blackwell_kernel<false><<<grid_g, block_g, 0, stream>>>(
-                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, M, N, K_pad);
+                    quartet_fp4_gemm_blackwell_kernel<false, false><<<grid_g, block_g, 0, stream>>>(
+                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, 1.0f, M, N, K_pad);
                 }
             } else {
                 if (is_nvfp4) {
-                    quartet_fp4_gemm_fallback_kernel<true><<<grid_g, block_g, 0, stream>>>(
-                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, M, N, K_pad);
+                    quartet_fp4_gemm_fallback_kernel<true, false><<<grid_g, block_g, 0, stream>>>(
+                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, 1.0f, M, N, K_pad);
                 } else {
-                    quartet_fp4_gemm_fallback_kernel<false><<<grid_g, block_g, 0, stream>>>(
-                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, M, N, K_pad);
+                    quartet_fp4_gemm_fallback_kernel<false, false><<<grid_g, block_g, 0, stream>>>(
+                        A_q, A_sc, B_q, B_sc, d_Y, nullptr, nullptr, 1.0f, M, N, K_pad);
                 }
             }
         };
@@ -1331,6 +2236,7 @@ int ggml_cuda_quartet_nvfp4_benchmark(
     if (handle != nullptr) {
         CUBLAS_CHECK(cublasDestroy(handle));
     }
+    quartet_release_workspace(dev, stream);
     CUDA_CHECK(cudaFree(d_X));
     CUDA_CHECK(cudaFree(d_W));
     CUDA_CHECK(cudaFree(d_Y));
@@ -1338,6 +2244,23 @@ int ggml_cuda_quartet_nvfp4_benchmark(
     CUDA_CHECK(cudaEventDestroy(ev_stop));
     CUDA_CHECK(cudaStreamDestroy(stream));
     return 0;
+}
+
+int ggml_cuda_quartet_nvfp4_benchmark(
+        int     M,
+        int     N,
+        int     K,
+        int     warmup,
+        int     iters,
+        int     format,
+        float * out_ms_fp4_gemm,
+        float * out_ms_fp4_e2e,
+        float * out_ms_fp16_cublas,
+        float * out_ms_bf16_cublas) {
+    return ggml_cuda_quartet_nvfp4_benchmark_ex(
+        M, N, K, warmup, iters, format,
+        out_ms_fp4_gemm, out_ms_fp4_e2e, nullptr,
+        out_ms_fp16_cublas, out_ms_bf16_cublas);
 }
 
 } // extern "C"
@@ -1444,51 +2367,6 @@ static __device__ __forceinline__ double quartet2_shfl_xor_f64(double val, int l
     lo = __shfl_xor_sync(0xFFFFFFFFu, lo, lane_mask, width);
     hi = __shfl_xor_sync(0xFFFFFFFFu, hi, lane_mask, width);
     return __hiloint2double(hi, lo);
-}
-
-enum quartet2_dtype_tag {
-    Q2_F32  = 0,
-    Q2_F16  = 1,
-    Q2_BF16 = 2,
-};
-
-static int quartet2_ggml_type_to_tag(int ggml_t) {
-    if (ggml_t == GGML_TYPE_F32)  return Q2_F32;
-    if (ggml_t == GGML_TYPE_F16)  return Q2_F16;
-    if (ggml_t == GGML_TYPE_BF16) return Q2_BF16;
-    return -1;
-}
-
-template <int DTYPE>
-static __device__ __forceinline__ float quartet2_load_elem(const void * ptr, uint64_t idx) {
-    if constexpr (DTYPE == Q2_F32) {
-        return reinterpret_cast<const float *>(ptr)[idx];
-    } else if constexpr (DTYPE == Q2_F16) {
-        return __half2float(reinterpret_cast<const half *>(ptr)[idx]);
-    } else {
-        const uint16_t bits = reinterpret_cast<const uint16_t *>(ptr)[idx];
-        return __uint_as_float(static_cast<uint32_t>(bits) << 16);
-    }
-}
-
-static __device__ __forceinline__ uint16_t quartet2_f32_to_bf16_bits(float val) {
-    uint32_t u = __float_as_uint(val);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return static_cast<uint16_t>((u >> 16) | 0x0040u);
-    }
-    u += 0x00007FFFu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>(u >> 16);
-}
-
-template <int DTYPE>
-static __device__ __forceinline__ void quartet2_store_elem(void * ptr, uint64_t idx, float val) {
-    if constexpr (DTYPE == Q2_F32) {
-        reinterpret_cast<float *>(ptr)[idx] = val;
-    } else if constexpr (DTYPE == Q2_F16) {
-        reinterpret_cast<half *>(ptr)[idx] = __float2half_rn(val);
-    } else {
-        reinterpret_cast<uint16_t *>(ptr)[idx] = quartet2_f32_to_bf16_bits(val);
-    }
 }
 
 // Double-single (48-bit mantissa) arithmetic on 100% full-rate FP32 ALU:

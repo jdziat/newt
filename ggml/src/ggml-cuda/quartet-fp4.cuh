@@ -60,6 +60,26 @@ GGML_BACKEND_API int ggml_cuda_quartet_nvfp4_linear_fwd(
         int           use_hadamard,
         void *        stream);
 
+// Native BF16 fused single-pass Quartet-II NVFP4 linear forward:
+//   Y[M, N] = X_bf16[M, K] @ W_bf16[N, K]^T
+// Uses 128-bit uint4 (8x BF16) loads, in-register 8-pt + 1-shuffle 16-pt randomized FWHT,
+// MS-EDEN UE4M3 stochastic rounding, direct Blackwell 128x4 scale swizzle (zero extra pass),
+// and 32-entry cached cuBLASLt FP4 MMA plans.
+//   X_bf16, W_bf16 : device pointers to row-major BF16 (uint16_t / ggml_bf16_t)
+//   Y              : device pointer to row-major BF16 (if out_is_f32 == 0) or FP32 (if out_is_f32 != 0)
+// Returns 0 on success, non-zero on error.
+GGML_BACKEND_API int ggml_cuda_quartet_nvfp4_linear_fwd_bf16(
+        const void * X_bf16,
+        const void * W_bf16,
+        void *       Y,
+        int          M,
+        int          N,
+        int          K,
+        uint32_t     seed,
+        int          use_hadamard,
+        int          out_is_f32,
+        void *       stream);
+
 // Real-FP4 Quartet II linear backward:
 //   dX[M, K] = dY[M, N]   @ W[N, K]     (computed if dX != NULL)
 //   dW[N, K] = dY[M, N]^T @ X[M, K]     (computed if dW != NULL)
@@ -105,6 +125,22 @@ GGML_BACKEND_API int ggml_cuda_quartet_nvfp4_benchmark(
         int     format,
         float * out_ms_fp4_gemm,
         float * out_ms_fp4_e2e,
+        float * out_ms_fp16_cublas,
+        float * out_ms_bf16_cublas);
+
+// Extended GPU benchmark helper reporting pure FP4 Tensor Core GEMM, fused F32-input E2E,
+// fused native BF16-input/output E2E, FP16 cuBLAS, and BF16 cuBLAS timings (ms/iter).
+// Any output pointer may be NULL. Returns 0 on success.
+GGML_BACKEND_API int ggml_cuda_quartet_nvfp4_benchmark_ex(
+        int     M,
+        int     N,
+        int     K,
+        int     warmup,
+        int     iters,
+        int     format,
+        float * out_ms_fp4_gemm,
+        float * out_ms_fp4_e2e_f32,
+        float * out_ms_fp4_e2e_bf16,
         float * out_ms_fp16_cublas,
         float * out_ms_bf16_cublas);
 
