@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -283,7 +284,7 @@ class ManagedServer:
     def log_tail(self, chars: int = 1500) -> str:
         if self.log_path is None:
             return ""
-        return self.log_path.read_text(errors="replace")[-chars:]
+        return self.log_path.read_text(encoding="utf-8", errors="replace")[-chars:]
 
     def __exit__(self, *_: object) -> None:
         self._cleanup()
@@ -556,7 +557,9 @@ def bench_track5_hybrid_cls(args: argparse.Namespace, server_bin: Path, qwen4: P
             for pid, prompt, expected in DEEPCONF_PROBLEMS:
                 r = chat_completion(srv.url, prompt, max_tokens=1024, extra=extra)
                 total_tok += int(r.get("predicted_n") or 0)
-                ok = expected in (r.get("content_tail") or "")
+                content = str(r.get("content_tail") or "")
+                matches = re.findall(r"\\boxed\{([^}]*)\}", content)
+                ok = bool(matches) and matches[-1].strip() == expected
                 correct += int(ok)
                 runs.append({"id": pid, "predicted_n": r.get("predicted_n"), "wall_s": r.get("wall_s"), "correct": ok})
             deepconf_res[label] = {"total_tokens": total_tok, "correct": correct, "total": len(DEEPCONF_PROBLEMS), "runs": runs}
@@ -641,6 +644,20 @@ def parse_tracks(raw: str) -> set[int]:
     return tracks
 
 
+def has_benchmark_failure(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        if "rc" in obj and obj["rc"] != 0:
+            return True
+        if obj.get("ok") is False:
+            return True
+        if "status" in obj and isinstance(obj["status"], int) and obj["status"] != 200:
+            return True
+        return any(has_benchmark_failure(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(has_benchmark_failure(v) for v in obj)
+    return False
+
+
 def main() -> int:
     args = parse_args()
     try:
@@ -691,9 +708,10 @@ def main() -> int:
         results["track7_posttrain_quant"] = bench_track7_posttrain_quant(args.bin_dir)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(results, indent=2) + "\n")
+    args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote benchmark results to {args.out}")
-    return 0
+    track_results = {k: v for k, v in results.items() if k != "metadata"}
+    return 1 if has_benchmark_failure(track_results) else 0
 
 
 if __name__ == "__main__":
