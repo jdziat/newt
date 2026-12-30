@@ -19389,8 +19389,9 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                     }();
                     const bool disable_wmma_glu = (std::getenv("GGML_KILN_DISABLE_WMMA") != nullptr);
                     const bool disable_dp4a_glu = (std::getenv("GGML_KILN_DISABLE_DP4A") != nullptr);
-                    const bool glu_may_have_neg_ids = (ids && (ids->op == GGML_OP_SUPER_EXPERT_ROUTE ||
-                                                       (ids->view_src && ids->view_src->op == GGML_OP_SUPER_EXPERT_ROUTE)));
+                    const struct ggml_tensor * glu_ids_root = (ids && ids->view_src) ? ids->view_src : ids;
+                    const bool glu_may_have_neg_ids = (glu_ids_root && (glu_ids_root->op == GGML_OP_SUPER_EXPERT_ROUTE ||
+                                                       glu_ids_root->op == GGML_OP_NONE));
                     const bool use_iu8 = (!state->is_gfx12 && !disable_wmma_glu && !disable_dp4a_glu &&
                                           state->kernels.moe_plan_t32 >= 0 &&
                                           (is_p1_glu || is_p2_glu) && glu_ntok >= pq4_iu8_moe_min &&
