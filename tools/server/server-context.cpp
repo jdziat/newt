@@ -633,10 +633,18 @@ struct server_slot {
 
         shares_cells = false;
         cls_context_id.clear();
+        cls_pending_materialize       = false;
+        cls_pending_tombstones        = false;
+        cls_materialize_prefix_tokens = 0;
+        cls_materialize_start_us      = 0;
 
     }
 
     std::string cls_context_id;
+    bool        cls_pending_materialize       = false;
+    bool        cls_pending_tombstones        = false;
+    size_t      cls_materialize_prefix_tokens = 0;
+    int64_t     cls_materialize_start_us      = 0;
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
@@ -789,6 +797,10 @@ struct server_slot {
         spec_skip_total   = 0;
         spec_escalate_active = false;
         deepconf_brake.reset();
+        cls_pending_materialize       = false;
+        cls_pending_tombstones        = false;
+        cls_materialize_prefix_tokens = 0;
+        cls_materialize_start_us      = 0;
 
         task_prev = std::move(task);
         task.reset();
@@ -4857,9 +4869,11 @@ private:
                             {"parent_segment_id", info.parent_segment_id},
                             {"mode",              info.mode},
                             {"kpool_size",        info.kpool_size},
-                            {"native_kpool",      info.native_kpool},
-                            {"prefilled_on_gpu",  info.prefilled_on_gpu},
-                            {"total_pools",       info.total_pools},
+                            {"native_kpool",       info.native_kpool},
+                            {"prefilled_on_gpu",   info.prefilled_on_gpu},
+                            {"gpu_materialized",   info.gpu_materialized},
+                            {"materialized_tokens",info.materialized_tokens},
+                            {"total_pools",        info.total_pools},
                             {"live_pools",        info.live_pools},
                             {"tombstoned_pools",  info.tombstoned_pools},
                             {"total_tokens",      info.total_tokens},
@@ -4901,8 +4915,12 @@ private:
                             j["chunks_stitched"]              = info.compose_telemetry.chunks_stitched;
                             j["recompute_ratio"]              = info.compose_telemetry.recompute_ratio;
                             j["recompute_tokens"]             = info.compose_telemetry.recompute_tokens;
+                            j["actual_recomputed_tokens"]     = info.compose_telemetry.actual_recomputed_tokens;
+                            j["actual_recompute_ratio"]       = info.compose_telemetry.actual_recompute_ratio;
                             j["deltanet_prefix_reuse_tokens"] = info.compose_telemetry.deltanet_prefix_reuse_tokens;
                             j["deltanet_tail_tokens"]         = info.compose_telemetry.deltanet_tail_tokens;
+                            j["deltanet_only_refresh_tokens"] = info.compose_telemetry.deltanet_only_refresh_tokens;
+                            j["primer_tokens_stripped"]       = info.compose_telemetry.primer_tokens_stripped;
                             j["deltanet_chunkwise_refresh"]   = info.compose_telemetry.deltanet_chunkwise_refresh;
                             j["epic_sinks_suppressed"]        = info.compose_telemetry.epic_sinks_suppressed;
                             j["estimated_ttft_speedup"]       = info.compose_telemetry.estimated_ttft_speedup;
@@ -5064,7 +5082,10 @@ private:
                         uint32_t cur_pool = 0;
 
                         bool all_found = true;
-                        for (const auto & cid : cids) {
+                        bool seen_primer_span = false;
+                        uint32_t stripped_primer_tokens = 0;
+                        for (size_t cidx = 0; cidx < cids.size(); ++cidx) {
+                            const auto & cid = cids[cidx];
                             llama_cls_context_info cinfo;
                             std::vector<int32_t> ctoks;
                             if (!mgr.get_context(cid, cinfo)) {
@@ -5073,23 +5094,61 @@ private:
                                 break;
                             }
                             mgr.get_context_tokens(cid, ctoks);
-                            llama_cacheblend_chunk_input ci;
-                            ci.context_id = cid;
-                            ci.label      = cinfo.files.empty() ? cid : cinfo.files.front().path;
-                            ci.segment_id = cinfo.segment_id;
-                            ci.old_start_pos = cinfo.files.empty() ? 0u : cinfo.files.front().token_start;
-                            ci.tokens     = ctoks;
-                            ci.n_tokens   = !ctoks.empty() ? static_cast<uint32_t>(ctoks.size()) : std::max<uint32_t>(1u, cinfo.total_tokens_est);
-                            cb_inputs.push_back(std::move(ci));
 
+                            // Deduplicate __deltanet_primer_64__ spans explicitly so chunks 1..N-1 strip
+                            // ONLY exact primer span tokens and never eat into real file headers/content.
+                            uint32_t strip_toks = 0;
+                            std::string chunk_label;
+                            uint32_t first_live_start = 0;
+                            bool found_first_live = false;
                             for (const auto & sp : cinfo.files) {
                                 if (sp.tombstoned) continue;
+                                if (llama_cacheblend_is_primer_span(sp.path)) {
+                                    if (cidx == 0 && !seen_primer_span) {
+                                        seen_primer_span = true;
+                                        if (!found_first_live) {
+                                            first_live_start = sp.token_start;
+                                            found_first_live = true;
+                                        }
+                                        if (chunk_label.empty()) chunk_label = sp.path;
+                                    } else {
+                                        const uint32_t sp_tok = !sp.tokens.empty()
+                                                ? static_cast<uint32_t>(sp.tokens.size())
+                                                : (sp.token_count > 0 ? sp.token_count : sp.token_est);
+                                        strip_toks += sp_tok;
+                                        continue;
+                                    }
+                                } else {
+                                    if (!found_first_live) {
+                                        first_live_start = sp.token_start;
+                                        found_first_live = true;
+                                    }
+                                    if (chunk_label.empty()) chunk_label = sp.path;
+                                }
                                 llama_cls_file_span nsp = sp;
                                 nsp.pool_start  = cur_pool;
                                 nsp.token_start = cur_pool * eff_kpool;
                                 cur_pool += std::max<uint32_t>(1u, nsp.pool_count);
                                 composed_spans.push_back(std::move(nsp));
                             }
+
+                            llama_cacheblend_chunk_input ci;
+                            ci.context_id    = cid;
+                            ci.label         = chunk_label.empty() ? cid : chunk_label;
+                            ci.segment_id    = cinfo.segment_id;
+                            ci.old_start_pos = first_live_start;
+                            if (!ctoks.empty()) {
+                                const size_t off = std::min<size_t>(strip_toks, ctoks.size() > 1u ? (ctoks.size() - 1u) : 0u);
+                                stripped_primer_tokens += static_cast<uint32_t>(off);
+                                ci.tokens.assign(ctoks.begin() + static_cast<std::ptrdiff_t>(off), ctoks.end());
+                                ci.n_tokens = static_cast<uint32_t>(ci.tokens.size());
+                            } else {
+                                const uint32_t raw_tok = std::max<uint32_t>(1u, cinfo.total_tokens_est);
+                                const uint32_t eff_strip = (strip_toks < raw_tok) ? strip_toks : 0u;
+                                stripped_primer_tokens += eff_strip;
+                                ci.n_tokens = std::max<uint32_t>(1u, raw_tok - eff_strip);
+                            }
+                            cb_inputs.push_back(std::move(ci));
                         }
                         if (!all_found) {
                             break;
@@ -5131,16 +5190,27 @@ private:
                                 if (mgr.get_context(cids[0], c0_info) &&
                                     mgr.get_context_tokens(cids[0], c0_tokens) &&
                                     !c0_tokens.empty() &&
+                                    c0_info.tombstoned_pools == 0 &&
                                     c0_tokens.size() <= cb_res.composed_tokens.size() &&
                                     std::equal(c0_tokens.begin(), c0_tokens.end(), cb_res.composed_tokens.begin())) {
 
+                                    uint32_t c0_mat = 0;
+                                    const bool c0_full = mgr.is_hot_state_materialized(cids[0], &c0_mat);
+                                    const size_t c0_cap = c0_mat > 0
+                                            ? std::min<size_t>(c0_tokens.size(), c0_mat)
+                                            : (c0_full ? c0_tokens.size() : 0u);
+                                    const llama_pos cur_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
+                                    const llama_pos cur_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id);
                                     const bool already_hot = (slot->cls_context_id == cids[0] &&
+                                            cur_min >= 0 && cur_max >= 0 && cur_min <= cur_max &&
+                                            cur_max + 1 == (llama_pos) c0_tokens.size() &&
                                             slot->prompt.tokens.size() == c0_tokens.size() &&
                                             slot->prompt.tokens.get_common_prefix(
                                                 server_tokens(llama_tokens(c0_tokens.begin(), c0_tokens.end()), false)) == c0_tokens.size());
                                     if (already_hot) {
-                                        reused_chunk0 = true;
-                                    } else {
+                                        reused_chunk0        = true;
+                                        actual_reused_tokens = static_cast<uint32_t>(c0_tokens.size());
+                                    } else if (c0_cap > 0) {
                                         llama_hkv_l4_hot_state hs0;
                                         std::string lerr;
                                         if (mgr.load_gpu_hot_state(c0_info.segment_id, hs0, lerr) && !hs0.deltanet_ssm.empty()) {
@@ -5150,13 +5220,17 @@ private:
                                                     ctx_tgt, hs0.deltanet_ssm.data(), hs0.deltanet_ssm.size(),
                                                     slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
                                             if (n_set == hs0.deltanet_ssm.size()) {
-                                                reused_chunk0 = true;
+                                                const llama_pos mmin = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
+                                                const llama_pos mmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id);
+                                                const size_t mem_n = (mmin >= 0 && mmax >= 0 && mmin <= mmax)
+                                                        ? static_cast<size_t>(mmax + 1) : 0u;
+                                                const size_t got_n = std::min<size_t>(mem_n, c0_cap);
+                                                if (got_n > 0) {
+                                                    reused_chunk0        = true;
+                                                    actual_reused_tokens = static_cast<uint32_t>(got_n);
+                                                }
                                             }
                                         }
-                                    }
-
-                                    if (reused_chunk0) {
-                                        actual_reused_tokens = static_cast<uint32_t>(c0_tokens.size());
                                     }
                                 }
                             }
@@ -5200,8 +5274,12 @@ private:
                             ct.chunks_stitched              = cb_res.plan.chunks_stitched;
                             ct.recompute_tokens             = actual_recomputed_tokens;
                             ct.recompute_ratio              = actual_recompute_ratio;
+                            ct.actual_recomputed_tokens     = actual_recomputed_tokens;
+                            ct.actual_recompute_ratio       = actual_recompute_ratio;
                             ct.deltanet_prefix_reuse_tokens = actual_reused_tokens;
                             ct.deltanet_tail_tokens         = is_hybrid ? actual_recomputed_tokens : 0u;
+                            ct.deltanet_only_refresh_tokens = 0u;
+                            ct.primer_tokens_stripped       = stripped_primer_tokens + cb_res.plan.primer_tokens_stripped;
                             ct.deltanet_chunkwise_refresh   = is_hybrid && (actual_recomputed_tokens > 0);
                             ct.epic_sinks_suppressed        = cb_res.plan.epic_sinks_suppressed;
                             ct.estimated_ttft_speedup       = actual_ttft_speedup;
@@ -5334,28 +5412,78 @@ private:
                         for (const auto & d : task.cls_action.deleted_paths) touched.insert(d);
                         for (const auto & u : task.cls_action.files) touched.insert(u.path);
 
+                        // Ensure parent GPU state is loaded into slot (materializing any unmaterialized
+                        // composed parent suffix before applying a diff).
                         auto restore_parent_into_slot = [&](bool emit_error) -> bool {
+                            const llama_pos cur_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
+                            const llama_pos cur_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id);
                             if (slot->cls_context_id == parent_id &&
+                                cur_min >= 0 && cur_max >= 0 && cur_min <= cur_max &&
+                                cur_max + 1 == (llama_pos) parent_tokens.size() &&
                                 slot->prompt.tokens.size() == parent_tokens.size() &&
                                 slot->prompt.tokens.get_common_prefix(server_tokens(llama_tokens(parent_tokens.begin(), parent_tokens.end()), false)) == parent_tokens.size()) {
                                 return true;
                             }
+                            uint32_t logical_mat = 0;
+                            const bool logical_full = mgr.is_hot_state_materialized(parent_id, &logical_mat);
+                            size_t actual_restored = 0;
                             llama_hkv_l4_hot_state hs;
                             std::string lerr;
-                            if (!mgr.load_gpu_hot_state(parent_info.segment_id, hs, lerr) || hs.deltanet_ssm.empty()) {
-                                if (emit_error) {
-                                    send_error(task, "failed to load parent L4 hot_state.bin: " + lerr, ERROR_TYPE_SERVER);
-                                }
-                                return false;
-                            }
-                            slot->prompt_clear();
-                            const size_t n_set = llama_state_seq_set_data_ext(ctx_tgt, hs.deltanet_ssm.data(), hs.deltanet_ssm.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
-                            if (n_set != hs.deltanet_ssm.size()) {
+                            if (mgr.load_gpu_hot_state(parent_info.segment_id, hs, lerr) && !hs.deltanet_ssm.empty()) {
                                 slot->prompt_clear();
-                                if (emit_error) {
-                                    send_error(task, "failed to restore parent GPU state into slot", ERROR_TYPE_SERVER);
+                                const size_t n_set = llama_state_seq_set_data_ext(ctx_tgt, hs.deltanet_ssm.data(), hs.deltanet_ssm.size(), slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                if (n_set == hs.deltanet_ssm.size()) {
+                                    const llama_pos mmin = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
+                                    const llama_pos mmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id);
+                                    const size_t mem_n = (mmin >= 0 && mmax >= 0 && mmin <= mmax) ? static_cast<size_t>(mmax + 1) : 0u;
+                                    const size_t cap = logical_mat > 0
+                                            ? std::min<size_t>(parent_tokens.size(), logical_mat)
+                                            : (logical_full ? parent_tokens.size() : 0u);
+                                    actual_restored = std::min<size_t>(mem_n, cap);
+                                    if (actual_restored == 0) {
+                                        slot->prompt_clear();
+                                    }
+                                } else {
+                                    slot->prompt_clear();
+                                    if (emit_error && logical_full) {
+                                        send_error(task, "failed to restore parent GPU state into slot", ERROR_TYPE_SERVER);
+                                        return false;
+                                    }
                                 }
-                                return false;
+                            } else {
+                                if (emit_error && logical_full) {
+                                    send_error(task, "failed to load parent L4 hot_state.bin: " + lerr, ERROR_TYPE_SERVER);
+                                    return false;
+                                }
+                                slot->prompt_clear();
+                            }
+
+                            if (actual_restored < parent_tokens.size()) {
+                                const int64_t t_mat0 = ggml_time_us();
+                                llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot->id);
+                                std::vector<int32_t> suffix(
+                                        parent_tokens.begin() + static_cast<std::ptrdiff_t>(actual_restored),
+                                        parent_tokens.end());
+                                std::string derr;
+                                if (!decode_tokens_on_slot(*slot, suffix, static_cast<int32_t>(actual_restored), derr)) {
+                                    slot->prompt_clear();
+                                    if (emit_error) {
+                                        send_error(task, derr, ERROR_TYPE_SERVER);
+                                    }
+                                    return false;
+                                }
+                                const size_t st_sz = llama_state_seq_get_size_ext(ctx_tgt, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                std::vector<uint8_t> mat_state(st_sz);
+                                if (st_sz > 0 &&
+                                    llama_state_seq_get_data_ext(ctx_tgt, mat_state.data(), st_sz, slot->id, LLAMA_STATE_SEQ_FLAGS_NONE) == st_sz) {
+                                    std::string merr;
+                                    mgr.cache_materialized_hot_state(
+                                            parent_id, mat_state,
+                                            static_cast<uint32_t>(parent_tokens.size()),
+                                            static_cast<uint32_t>(suffix.size()),
+                                            (ggml_time_us() - t_mat0) / 1000.0,
+                                            merr);
+                                }
                             }
                             slot->prompt.tokens  = server_tokens(llama_tokens(parent_tokens.begin(), parent_tokens.end()), false);
                             slot->cls_context_id = parent_id;
@@ -7277,44 +7405,104 @@ private:
                             }
 
                             // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
+                            slot.cls_pending_materialize       = false;
+                            slot.cls_pending_tombstones        = false;
+                            slot.cls_materialize_prefix_tokens = 0;
+                            slot.cls_materialize_start_us      = 0;
+
                             if (!slot.task->params.cls_context_id.empty()) {
                                 auto & cls_mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
                                 const auto & want_cid    = slot.task->params.cls_context_id;
                                 const auto & want_prefix = slot.task->params.cls_prefix_tokens;
                                 const server_tokens want_prefix_st(llama_tokens(want_prefix.begin(), want_prefix.end()), false);
 
+                                uint32_t logical_mat = 0;
+                                const bool logical_fully_mat = cls_mgr.is_hot_state_materialized(want_cid, &logical_mat);
+
+                                const llama_pos cur_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                const llama_pos cur_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                                const bool cur_mem_ok = (cur_pos_min >= 0 && cur_pos_max >= 0 && cur_pos_min <= cur_pos_max);
+                                const bool can_trim_tail = (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+
                                 const bool warm_hit = (slot.cls_context_id == want_cid) &&
+                                                      cur_mem_ok &&
+                                                      (cur_pos_max + 1 >= (llama_pos) want_prefix.size()) &&
+                                                      (can_trim_tail || slot.prompt.tokens.size() == want_prefix.size()) &&
                                                       (slot.prompt.tokens.size() >= want_prefix.size()) &&
                                                       (slot.prompt.tokens.get_common_prefix(want_prefix_st) == want_prefix.size());
+
                                 if (!warm_hit && slot.task->params.cls_segment_id != 0) {
-                                    llama_hkv_l4_hot_state hs;
-                                    std::string lerr;
-                                    const int64_t t_res_us = ggml_time_us();
-                                    if (cls_mgr.load_gpu_hot_state(slot.task->params.cls_segment_id, hs, lerr) && !hs.deltanet_ssm.empty()) {
-                                        slot.prompt_clear();
-                                        const size_t n_set = llama_state_seq_set_data_ext(
-                                                ctx_tgt, hs.deltanet_ssm.data(), hs.deltanet_ssm.size(),
-                                                slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
-                                        if (n_set == hs.deltanet_ssm.size()) {
-                                            slot.prompt.tokens  = server_tokens(llama_tokens(want_prefix.begin(), want_prefix.end()), false);
-                                            slot.cls_context_id = want_cid;
-                                            cls_mgr.mark_vram_resident(want_cid, hs.deltanet_ssm.size());
-                                            SLT_INF(slot, "CLS-v2 L4 restore: %s (%zu tokens, %.2f MiB in %.2f ms)\n",
-                                                    want_cid.c_str(), want_prefix.size(),
-                                                    (double) hs.deltanet_ssm.size() / (1024.0 * 1024.0),
-                                                    (ggml_time_us() - t_res_us) / 1000.0);
+                                    // Fast path: if chunk 0's materialized prefix is already hot on this slot, reuse directly
+                                    const bool prefix_already_hot = !logical_fully_mat &&
+                                                                    logical_mat > 0 &&
+                                                                    logical_mat <= want_prefix.size() &&
+                                                                    cur_mem_ok &&
+                                                                    (cur_pos_max + 1 == (llama_pos) logical_mat) &&
+                                                                    (slot.prompt.tokens.size() == logical_mat) &&
+                                                                    (slot.prompt.tokens.get_common_prefix(want_prefix_st) == logical_mat);
+                                    if (prefix_already_hot) {
+                                        slot.cls_context_id.clear();
+                                        SLT_INF(slot, "CLS-v2 CacheBlend hot prefix reuse: %s (%u/%zu tokens resident; materializing %zu suffix tokens)\n",
+                                                want_cid.c_str(), logical_mat, want_prefix.size(),
+                                                want_prefix.size() - logical_mat);
+                                    } else {
+                                        llama_hkv_l4_hot_state hs;
+                                        std::string lerr;
+                                        const int64_t t_res_us = ggml_time_us();
+                                        if (cls_mgr.load_gpu_hot_state(slot.task->params.cls_segment_id, hs, lerr) && !hs.deltanet_ssm.empty()) {
+                                            slot.prompt_clear();
+                                            const size_t n_set = llama_state_seq_set_data_ext(
+                                                    ctx_tgt, hs.deltanet_ssm.data(), hs.deltanet_ssm.size(),
+                                                    slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                                            if (n_set == hs.deltanet_ssm.size()) {
+                                                // Verify actual token coverage restored into live GPU KV + DeltaNet state.
+                                                // Composed contexts initially alias chunk 0's hot_state (prefix only); we MUST
+                                                // clamp slot.prompt.tokens to the genuinely restored prefix so update_slots()
+                                                // materializes [actual_restored .. want_prefix.size()) into live GPU state!
+                                                const llama_pos mem_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                                const llama_pos mem_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                                                const size_t mem_restored = (mem_pos_min >= 0 && mem_pos_max >= 0 && mem_pos_min <= mem_pos_max)
+                                                        ? static_cast<size_t>(mem_pos_max + 1)
+                                                        : 0u;
+                                                const size_t cap = logical_mat > 0
+                                                        ? std::min<size_t>(want_prefix.size(), logical_mat)
+                                                        : (logical_fully_mat ? want_prefix.size() : 0u);
+                                                const size_t actual_restored = std::min<size_t>(mem_restored, cap);
+
+                                                if (actual_restored > 0) {
+                                                    slot.prompt.tokens = server_tokens(
+                                                            llama_tokens(want_prefix.begin(), want_prefix.begin() + static_cast<std::ptrdiff_t>(actual_restored)),
+                                                            false);
+                                                    if (actual_restored == want_prefix.size()) {
+                                                        slot.cls_context_id = want_cid;
+                                                        cls_mgr.mark_vram_resident(want_cid, hs.deltanet_ssm.size());
+                                                        SLT_INF(slot, "CLS-v2 L4 restore: %s (%zu tokens, %.2f MiB in %.2f ms)\n",
+                                                                want_cid.c_str(), actual_restored,
+                                                                (double) hs.deltanet_ssm.size() / (1024.0 * 1024.0),
+                                                                (ggml_time_us() - t_res_us) / 1000.0);
+                                                    } else {
+                                                        slot.cls_context_id.clear();
+                                                        SLT_INF(slot, "CLS-v2 L4 prefix restore: %s (%zu/%zu tokens, %.2f MiB in %.2f ms; materializing %zu suffix tokens on GPU)\n",
+                                                                want_cid.c_str(), actual_restored, want_prefix.size(),
+                                                                (double) hs.deltanet_ssm.size() / (1024.0 * 1024.0),
+                                                                (ggml_time_us() - t_res_us) / 1000.0,
+                                                                want_prefix.size() - actual_restored);
+                                                    }
+                                                } else {
+                                                    slot.prompt_clear();
+                                                    SLT_WRN(slot, "CLS-v2 L4 restore for %s covered 0 prefix tokens (mem_max=%d, logical=%u); falling back to full prefill\n",
+                                                            want_cid.c_str(), (int) mem_pos_max, logical_mat);
+                                                }
+                                            } else {
+                                                slot.prompt_clear();
+                                                SLT_WRN(slot, "CLS-v2 L4 restore failed for %s; falling back to re-prefill\n", want_cid.c_str());
+                                            }
                                         } else {
                                             slot.prompt_clear();
-                                            SLT_WRN(slot, "CLS-v2 L4 restore failed for %s; falling back to re-prefill\n", want_cid.c_str());
                                         }
                                     }
                                 }
                                 llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot.id);
-                                if (!slot.task->params.cls_tombstoned_pools.empty()) {
-                                    llama_memory_tombstone_pools(llama_get_memory(ctx_tgt), slot.id,
-                                                                 slot.task->params.cls_tombstoned_pools.data(),
-                                                                 slot.task->params.cls_tombstoned_pools.size());
-                                }
                                 cls_mgr.trigger_lookahead_prefetch(slot.task->params.cls_segment_id);
                             } else {
                                 llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot.id);
@@ -7598,6 +7786,32 @@ private:
 
                         slot.prompt.tokens.keep_first(n_past);
 
+                        // Finalize CLS-v2 materialization & pool tombstone scheduling based on actual n_past:
+                        // If fewer than cls_prefix_tokens are resident in live GPU memory, decode the remaining
+                        // suffix cleanly without tombstones, snapshot & cache the materialized hot_state at the
+                        // exact cls_prefix_tokens boundary, and apply tombstones before decoding query tokens.
+                        if (!slot.task->params.cls_context_id.empty()) {
+                            const size_t want_n = slot.task->params.cls_prefix_tokens.size();
+                            if ((size_t) n_past < want_n) {
+                                llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot.id);
+                                slot.cls_context_id.clear();
+                                slot.cls_materialize_prefix_tokens = (size_t) n_past;
+                                slot.cls_materialize_start_us      = ggml_time_us();
+                                auto & cls_mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+                                slot.cls_pending_materialize       = !cls_mgr.is_hot_state_materialized(slot.task->params.cls_context_id);
+                                slot.cls_pending_tombstones        = !slot.task->params.cls_tombstoned_pools.empty();
+                            } else {
+                                slot.cls_pending_materialize = false;
+                                slot.cls_pending_tombstones  = false;
+                                llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot.id);
+                                if (!slot.task->params.cls_tombstoned_pools.empty()) {
+                                    llama_memory_tombstone_pools(llama_get_memory(ctx_tgt), slot.id,
+                                                                 slot.task->params.cls_tombstoned_pools.data(),
+                                                                 slot.task->params.cls_tombstoned_pools.size());
+                                }
+                            }
+                        }
+
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
                             if (slot.task->params.return_progress) {
@@ -7788,6 +8002,14 @@ private:
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                        // Stop at the exact CLS context prefix boundary while materializing a composed
+                        // context (or deferring tombstones) so post_decode can snapshot the clean,
+                        // query-free GPU KV + DeltaNet state before decoding user query tokens.
+                        if ((slot.cls_pending_materialize || slot.cls_pending_tombstones) &&
+                            !slot.task->params.cls_prefix_tokens.empty() &&
+                            slot.prompt.n_tokens() == (int32_t) slot.task->params.cls_prefix_tokens.size()) {
+                            break;
+                        }
 
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
@@ -8352,6 +8574,70 @@ private:
         };
         std::vector<pending_sample_item> pending_samples;
         pending_samples.reserve(slots.size());
+
+        // Finalize any pending CLS-v2 CacheBlend suffix materialization once the full batch finishes
+        // at the exact `cls_prefix_tokens` boundary (BEFORE user query tokens are decoded!).
+        if (off + n_batch_tokens == batch.size()) {
+            iterate(slots, [&](server_slot & slot) {
+                if ((!slot.cls_pending_materialize && !slot.cls_pending_tombstones) ||
+                    !slot.task || slot.task->params.cls_context_id.empty()) {
+                    return;
+                }
+                const size_t want_n = slot.task->params.cls_prefix_tokens.size();
+                if (want_n == 0 || (size_t) slot.prompt.n_tokens() != want_n) {
+                    return;
+                }
+                const llama_pos mem_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                if (mem_pos_max + 1 < (llama_pos) want_n) {
+                    return;
+                }
+
+                const std::string & want_cid = slot.task->params.cls_context_id;
+                if (slot.cls_pending_materialize) {
+                    llama_synchronize(ctx_tgt);
+                    const size_t st_sz = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                    std::vector<uint8_t> gpu_state(st_sz);
+                    const size_t n_got = st_sz > 0
+                            ? llama_state_seq_get_data_ext(ctx_tgt, gpu_state.data(), st_sz, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE)
+                            : 0;
+                    if (st_sz > 0 && n_got == st_sz) {
+                        auto & cls_mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
+                        const double mat_ms = slot.cls_materialize_start_us > 0
+                                ? (ggml_time_us() - slot.cls_materialize_start_us) / 1000.0
+                                : 0.0;
+                        const uint32_t decoded_suffix = want_n > slot.cls_materialize_prefix_tokens
+                                ? static_cast<uint32_t>(want_n - slot.cls_materialize_prefix_tokens)
+                                : 0u;
+                        std::string merr;
+                        if (cls_mgr.cache_materialized_hot_state(
+                                want_cid, gpu_state, static_cast<uint32_t>(want_n), decoded_suffix, mat_ms, merr)) {
+                            SLT_INF(slot, "CLS-v2 CacheBlend materialized & cached: %s (reused=%zu tok, decoded=%u tok in %.1f ms, state=%.2f MiB)\n",
+                                    want_cid.c_str(), slot.cls_materialize_prefix_tokens, decoded_suffix, mat_ms,
+                                    (double) gpu_state.size() / (1024.0 * 1024.0));
+                        } else {
+                            SLT_WRN(slot, "CLS-v2 CacheBlend materialize cache save failed for %s: %s\n",
+                                    want_cid.c_str(), merr.c_str());
+                        }
+                    } else {
+                        SLT_WRN(slot, "CLS-v2 CacheBlend failed to capture GPU state for %s (got=%zu, want=%zu)\n",
+                                want_cid.c_str(), n_got, st_sz);
+                    }
+                    slot.cls_pending_materialize = false;
+                }
+
+                slot.cls_context_id = want_cid;
+
+                if (slot.cls_pending_tombstones) {
+                    llama_memory_clear_pool_tombstones(llama_get_memory(ctx_tgt), slot.id);
+                    if (!slot.task->params.cls_tombstoned_pools.empty()) {
+                        llama_memory_tombstone_pools(llama_get_memory(ctx_tgt), slot.id,
+                                                     slot.task->params.cls_tombstoned_pools.data(),
+                                                     slot.task->params.cls_tombstoned_pools.size());
+                    }
+                    slot.cls_pending_tombstones = false;
+                }
+            });
+        }
 
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
@@ -11617,9 +11903,11 @@ void server_routes::init_routes() {
             {"parent_segment_id", info.parent_segment_id},
             {"mode",              info.mode},
             {"kpool_size",        info.kpool_size},
-            {"native_kpool",      info.native_kpool},
-            {"prefilled_on_gpu",  info.prefilled_on_gpu},
-            {"total_pools",       info.total_pools},
+            {"native_kpool",       info.native_kpool},
+            {"prefilled_on_gpu",   info.prefilled_on_gpu},
+            {"gpu_materialized",   info.gpu_materialized},
+            {"materialized_tokens",info.materialized_tokens},
+            {"total_pools",        info.total_pools},
             {"live_pools",        info.live_pools},
             {"tombstoned_pools",  info.tombstoned_pools},
             {"total_tokens",      info.total_tokens},
@@ -11661,8 +11949,12 @@ void server_routes::init_routes() {
             ctx_j["chunks_stitched"]              = info.compose_telemetry.chunks_stitched;
             ctx_j["recompute_ratio"]              = info.compose_telemetry.recompute_ratio;
             ctx_j["recompute_tokens"]             = info.compose_telemetry.recompute_tokens;
+            ctx_j["actual_recomputed_tokens"]     = info.compose_telemetry.actual_recomputed_tokens;
+            ctx_j["actual_recompute_ratio"]       = info.compose_telemetry.actual_recompute_ratio;
             ctx_j["deltanet_prefix_reuse_tokens"] = info.compose_telemetry.deltanet_prefix_reuse_tokens;
             ctx_j["deltanet_tail_tokens"]         = info.compose_telemetry.deltanet_tail_tokens;
+            ctx_j["deltanet_only_refresh_tokens"] = info.compose_telemetry.deltanet_only_refresh_tokens;
+            ctx_j["primer_tokens_stripped"]       = info.compose_telemetry.primer_tokens_stripped;
             ctx_j["deltanet_chunkwise_refresh"]   = info.compose_telemetry.deltanet_chunkwise_refresh;
             ctx_j["epic_sinks_suppressed"]        = info.compose_telemetry.epic_sinks_suppressed;
             ctx_j["estimated_ttft_speedup"]       = info.compose_telemetry.estimated_ttft_speedup;

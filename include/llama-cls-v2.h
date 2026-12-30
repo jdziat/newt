@@ -176,6 +176,8 @@ struct llama_cls_compose_telemetry {
     uint32_t chunks_stitched              = 0;
     uint32_t recompute_tokens             = 0;
     float    recompute_ratio              = 0.0f;
+    uint32_t actual_recomputed_tokens     = 0;
+    float    actual_recompute_ratio       = 0.0f;
     uint32_t deltanet_prefix_reuse_tokens = 0;
     uint32_t deltanet_tail_tokens         = 0;
     uint32_t deltanet_only_refresh_tokens = 0;
@@ -198,6 +200,8 @@ struct llama_cls_context_info {
     uint32_t                             kpool_size         = 64;
     bool                                 native_kpool       = false;
     bool                                 prefilled_on_gpu   = false;
+    bool                                 gpu_materialized   = false;
+    uint32_t                             materialized_tokens = 0;
     bool                                 compacted_noise    = false;
     bool                                 deltanet_primed    = true;
     size_t                               active_vram_bytes  = 0;
@@ -330,6 +334,14 @@ public:
 
     bool get_context(const std::string & context_id, llama_cls_context_info & out_info) const;
     bool get_context_tokens(const std::string & context_id, std::vector<int32_t> & out_tokens) const;
+    bool is_hot_state_materialized(const std::string & context_id, uint32_t * out_materialized_tokens = nullptr) const;
+    bool cache_materialized_hot_state(
+            const std::string &          context_id,
+            const std::vector<uint8_t> & gpu_state_bytes,
+            uint32_t                     materialized_tokens,
+            uint32_t                     decoded_suffix_tokens,
+            double                       materialize_ms,
+            std::string &                err);
     bool load_gpu_hot_state(uint64_t segment_id, llama_hkv_l4_hot_state & out_state, std::string & err) const;
     bool evict_vram(const std::string & context_id, std::string & err);
     void mark_vram_resident(const std::string & context_id, size_t vram_bytes);

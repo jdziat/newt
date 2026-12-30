@@ -1221,10 +1221,12 @@ bool llama_cls_context_manager::register_gpu_context(
     rec.info.tombstoned_pools = 0;
     rec.info.total_tokens     = static_cast<uint32_t>(all_tokens.size());
     rec.info.total_tokens_est = static_cast<uint32_t>(all_tokens.size());
-    rec.info.kpool_size       = eff_kpool;
-    rec.info.native_kpool     = native_kpool;
-    rec.info.prefilled_on_gpu = true;
-    rec.info.compacted_noise  = compact_noise;
+    rec.info.kpool_size          = eff_kpool;
+    rec.info.native_kpool        = native_kpool;
+    rec.info.prefilled_on_gpu    = true;
+    rec.info.gpu_materialized    = !gpu_state_bytes.empty();
+    rec.info.materialized_tokens = gpu_state_bytes.empty() ? 0u : rec.info.total_tokens;
+    rec.info.compacted_noise     = compact_noise;
     rec.info.deltanet_primed  = prime_deltanet;
     rec.info.hot_state_bytes  = gpu_state_bytes.size();
     rec.info.gpu_prefill_ms   = gpu_prefill_ms;
@@ -1337,10 +1339,12 @@ bool llama_cls_context_manager::register_gpu_diff(
     child.info.parent_segment_id = parent.info.segment_id;
     child.info.compacted_noise   = compact_noise;
     child.info.deltanet_primed   = parent.info.deltanet_primed;
-    child.info.kpool_size        = eff_kpool;
-    child.info.native_kpool      = native_kpool;
-    child.info.prefilled_on_gpu  = true;
-    child.info.hot_state_bytes   = gpu_state_bytes.size();
+    child.info.kpool_size          = eff_kpool;
+    child.info.native_kpool        = native_kpool;
+    child.info.prefilled_on_gpu    = true;
+    child.info.gpu_materialized    = !gpu_state_bytes.empty();
+    child.info.materialized_tokens = gpu_state_bytes.empty() ? 0u : static_cast<uint32_t>(child_tokens.size());
+    child.info.hot_state_bytes     = gpu_state_bytes.size();
     child.info.gpu_prefill_ms    = gpu_diff_ms;
     child.info.mode              = native_kpool ? "native_qsa_kpool" : "universal_fallback";
     child.info.files             = child_spans;
@@ -1576,7 +1580,9 @@ bool llama_cls_context_manager::compose_contexts(
     rec.info.segment_id       = new_seg;
     rec.info.kpool_size       = eff_kpool;
     rec.info.native_kpool     = !src_recs.empty() && src_recs[0]->info.native_kpool;
-    rec.info.prefilled_on_gpu = !src_recs.empty() && src_recs[0]->info.prefilled_on_gpu;
+    rec.info.prefilled_on_gpu = false;
+    rec.info.gpu_materialized = false;
+    rec.info.materialized_tokens = 0;
     rec.info.deltanet_primed  = eff_hybrid;
     rec.info.is_composed      = true;
     rec.info.mode             = eff_hybrid ? "cacheblend_epic_deltanet" : "cacheblend_epic";
@@ -1714,13 +1720,42 @@ bool llama_cls_context_manager::compose_contexts(
     apply_kvzip_locked(rec);
     index_kept_pools_into_store(store_.get(), new_seg, 0u, rec.pool_signatures);
 
-    // Zero-copy hot_state alias to chunk 0's immutable GPU baseline segment
-    if (!src_recs.empty()) {
+    // Zero-copy hot_state alias to chunk 0's immutable GPU baseline segment (avoids synchronous
+    // 140 MiB read + 2x CRC32 + write + fsync on every in-memory /v1/contexts/compose call).
+    // Record the exact number of prefix tokens backed by chunk 0's hot_state so that
+    // llama-server never skips materializing suffix tokens [materialized_tokens .. total_tokens).
+    uint32_t chunk0_mat_tokens = 0;
+    if (!src_recs.empty() &&
+        src_recs[0]->info.hot_state_bytes > 0 &&
+        src_recs[0]->info.tombstoned_pools == 0 &&
+        src_recs[0]->info.materialized_tokens > 0 &&
+        !cb_res.plan.chunks.empty() &&
+        cb_res.plan.chunks[0].exact_prefix_match) {
+        const uint32_t prefix_n = std::min<uint32_t>({
+            src_recs[0]->info.materialized_tokens,
+            static_cast<uint32_t>(src_recs[0]->tokens.size()),
+            static_cast<uint32_t>(rec.tokens.size()),
+            cb_res.plan.deltanet_prefix_reuse_tokens
+        });
+        if (prefix_n > 0 &&
+            std::equal(src_recs[0]->tokens.begin(),
+                       src_recs[0]->tokens.begin() + static_cast<std::ptrdiff_t>(prefix_n),
+                       rec.tokens.begin())) {
+            chunk0_mat_tokens = prefix_n;
+        }
+    }
+    if (chunk0_mat_tokens > 0) {
         g_hot_state_aliases().set_alias(store_.get(), new_seg, src_recs[0]->info.segment_id);
-        rec.info.hot_state_bytes = src_recs[0]->info.hot_state_bytes;
+        rec.info.hot_state_bytes     = src_recs[0]->info.hot_state_bytes;
+        rec.info.materialized_tokens = chunk0_mat_tokens;
+        rec.info.gpu_materialized    = (chunk0_mat_tokens >= rec.info.total_tokens && rec.info.total_tokens > 0);
+        rec.info.prefilled_on_gpu    = rec.info.gpu_materialized;
     } else {
         g_hot_state_aliases().clear_segment(store_.get(), new_seg);
-        rec.info.hot_state_bytes = 0;
+        rec.info.hot_state_bytes     = 0;
+        rec.info.materialized_tokens = 0;
+        rec.info.gpu_materialized    = false;
+        rec.info.prefilled_on_gpu    = false;
     }
 
     rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
@@ -1771,6 +1806,11 @@ bool llama_cls_context_manager::register_gpu_composed_context(
     if (it != contexts_.end()) {
         it->second.info.is_composed       = true;
         it->second.info.compose_telemetry = compose_telemetry;
+        if (it->second.info.compose_telemetry.actual_recomputed_tokens == 0 &&
+            compose_telemetry.recompute_tokens > 0) {
+            it->second.info.compose_telemetry.actual_recomputed_tokens = compose_telemetry.recompute_tokens;
+            it->second.info.compose_telemetry.actual_recompute_ratio   = compose_telemetry.recompute_ratio;
+        }
         it->second.info.mode              = compose_telemetry.deltanet_chunkwise_refresh
                 ? "cacheblend_epic_deltanet_gpu"
                 : "cacheblend_epic_gpu";
@@ -1835,6 +1875,7 @@ bool llama_cls_context_manager::export_context_bundle(
     if (rec_copy.info.deltanet_primed)  flags |= (1u << 3);
     if (rec_copy.info.kvzip_applied)    flags |= (1u << 4);
     if (rec_copy.info.is_composed)      flags |= (1u << 5);
+    if (rec_copy.info.gpu_materialized) flags |= (1u << 6);
     bundle_append_pod(buf, flags);
 
     bundle_append_pod(buf, rec_copy.info.kvzip_kept_pools);
@@ -2213,6 +2254,16 @@ bool llama_cls_context_manager::import_context_bundle(
             err = "bundle: failed to persist imported hot_state.bin: " + save_err;
             return false;
         }
+        if (!hs.deltanet_ssm.empty()) {
+            const bool flag_mat = (flags & (1u << 6)) != 0;
+            if (flag_mat || !rec.info.is_composed) {
+                rec.info.gpu_materialized    = true;
+                rec.info.materialized_tokens = rec.info.total_tokens;
+            } else {
+                rec.info.gpu_materialized    = false;
+                rec.info.materialized_tokens = 0;
+            }
+        }
     }
 
     auto existing = contexts_.find(final_ctx_id);
@@ -2244,6 +2295,93 @@ bool llama_cls_context_manager::get_context_tokens(const std::string & context_i
         return false;
     }
     out_tokens = it->second.tokens;
+    return true;
+}
+
+bool llama_cls_context_manager::is_hot_state_materialized(
+        const std::string & context_id,
+        uint32_t *          out_materialized_tokens) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = contexts_.find(context_id);
+    if (it == contexts_.end()) {
+        if (out_materialized_tokens) {
+            *out_materialized_tokens = 0;
+        }
+        return false;
+    }
+    const auto & info = it->second.info;
+    if (out_materialized_tokens) {
+        *out_materialized_tokens = info.materialized_tokens;
+    }
+    const uint32_t req_tokens = !it->second.tokens.empty()
+            ? static_cast<uint32_t>(it->second.tokens.size())
+            : info.total_tokens;
+    return info.gpu_materialized &&
+           info.hot_state_bytes > 0 &&
+           info.materialized_tokens >= req_tokens &&
+           req_tokens > 0;
+}
+
+bool llama_cls_context_manager::cache_materialized_hot_state(
+        const std::string &          context_id,
+        const std::vector<uint8_t> & gpu_state_bytes,
+        uint32_t                     materialized_tokens,
+        uint32_t                     decoded_suffix_tokens,
+        double                       materialize_ms,
+        std::string &                err) {
+    if (gpu_state_bytes.empty()) {
+        err = "cache_materialized_hot_state requires non-empty gpu_state_bytes";
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = contexts_.find(context_id);
+    if (it == contexts_.end()) {
+        err = "context not found for materialization cache: " + context_id;
+        return false;
+    }
+    ctx_record & rec = it->second;
+    const uint64_t seg_id = rec.info.segment_id;
+    const uint32_t req_tokens = !rec.tokens.empty()
+            ? static_cast<uint32_t>(rec.tokens.size())
+            : rec.info.total_tokens;
+
+    llama_hkv_l4_hot_state hs;
+    hs.segment_id        = seg_id;
+    hs.parent_segment_id = rec.info.parent_segment_id;
+    hs.n_tokens          = req_tokens;
+    hs.n_pools           = rec.info.total_pools;
+    hs.page_dtype        = store_->get_config().page_dtype;
+    hs.deltanet_ssm      = gpu_state_bytes;
+    hs.tombstoned_pools  = rec.info.tombstone_list;
+
+    std::string save_err;
+    if (!store_->save_hot_state(hs, save_err)) {
+        err = "failed to persist materialized L4 hot_state.bin: " + save_err;
+        return false;
+    }
+
+    // Clear chunk-0 alias so all subsequent loads restore the full materialized GPU state!
+    g_hot_state_aliases().clear_segment(store_.get(), seg_id);
+
+    rec.info.hot_state_bytes     = gpu_state_bytes.size();
+    rec.info.materialized_tokens = std::min<uint32_t>(materialized_tokens, req_tokens);
+    rec.info.gpu_materialized    = (rec.info.materialized_tokens >= req_tokens && req_tokens > 0);
+    rec.info.prefilled_on_gpu    = rec.info.gpu_materialized;
+    if (materialize_ms > 0.0) {
+        rec.info.gpu_prefill_ms += materialize_ms;
+    }
+    if (rec.info.is_composed) {
+        rec.info.compose_telemetry.actual_recomputed_tokens = decoded_suffix_tokens;
+        rec.info.compose_telemetry.actual_recompute_ratio   = req_tokens > 0
+                ? static_cast<float>(decoded_suffix_tokens) / static_cast<float>(req_tokens)
+                : 0.0f;
+    }
+
+    const size_t effective_pinned = (rec.info.kvzip_applied && rec.info.kvzip_pruned_pools > 0 && rec.info.total_pools > 0)
+            ? static_cast<size_t>(std::llround(static_cast<double>(gpu_state_bytes.size()) * static_cast<double>(rec.info.kvzip_ratio)))
+            : gpu_state_bytes.size();
+    store_->set_pinned_vram_bytes(effective_pinned);
+    rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
     return true;
 }
 
