@@ -25,6 +25,8 @@
 
 #include "llama.h"
 
+#ifdef __cplusplus
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -232,3 +234,5 @@ LLAMA_API std::string llama_ttrl_extract_canonical_answer(const std::string & co
 LLAMA_API llama_ttrl_group_result llama_ttrl_score_group(
     const std::vector<std::string> & completions,
     const llama_ttrl_cfg      & cfg = llama_ttrl_cfg());
+
+#endif // __cplusplus

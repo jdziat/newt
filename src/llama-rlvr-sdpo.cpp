@@ -912,7 +912,7 @@ std::string llama_ttrl_extract_canonical_answer(const std::string & completion) 
         std::string rest = visible.substr(hash_pos + 4);
         const size_t nl = rest.find('\n');
         if (nl != std::string::npos) {
-            rest = rest.substr(0, nl);
+            rest.resize(nl);
         }
         ans = normalize_answer_text(rest);
         if (!ans.empty()) {
