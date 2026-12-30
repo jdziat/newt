@@ -56,15 +56,70 @@ static std::shared_ptr<ggml_threadpool> mtmd_threadpool_init(int n_threads) {
     return std::shared_ptr<ggml_threadpool>(threadpool, free_fn);
 }
 
+static bool mtmd_is_kiln_dev(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return false;
+    }
+    const char * dname = ggml_backend_dev_name(dev);
+    if (dname && std::strncmp(dname, "KILN", 6) == 0) {
+        return true;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const char * rname = reg ? ggml_backend_reg_name(reg) : nullptr;
+    return rname && std::strcmp(rname, "KILN") == 0;
+}
+
+static ggml_backend_dev_t mtmd_find_non_kiln_gpu(void) {
+    ggml_backend_dev_t fallback_igpu = nullptr;
+    const size_t n_dev = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_dev; ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (!d || mtmd_is_kiln_dev(d)) {
+            continue;
+        }
+        const enum ggml_backend_dev_type dtype = ggml_backend_dev_type(d);
+        if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return d;
+        }
+        if (dtype == GGML_BACKEND_DEVICE_TYPE_IGPU && !fallback_igpu) {
+            fallback_igpu = d;
+        }
+    }
+    return fallback_igpu;
+}
+
 ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
     if (!use_gpu) {
         return nullptr;
     }
-    if (device != nullptr) {
-        return device;
+    ggml_backend_dev_t chosen = device;
+    if (chosen == nullptr) {
+        chosen = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (!chosen) {
+            chosen = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+        }
     }
-    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-    return dev ? dev : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    // KILN0 is a single-queue bare-metal LLM backend (PQ4_2/DeltaNet/MoE) that
+    // lacks several vision/CLIP ops (e.g. UPSCALE) and can hang during mmproj
+    // warmup/load when paired with an KILN LLM (e.g. Qwen4 AllPQ4_2). Route
+    // mmproj cleanly to an alternative GPU (Vulkan0 on Strix Halo) or CPU unless
+    // explicitly opted in via LLAMA_MTMD_ALLOW_KILN=1.
+    const char * allow_env = std::getenv("LLAMA_MTMD_ALLOW_KILN");
+    const bool allow_kiln = allow_env && allow_env[0] && allow_env[0] != '0';
+    if (chosen && mtmd_is_kiln_dev(chosen) && !allow_kiln) {
+        ggml_backend_dev_t alt = mtmd_find_non_kiln_gpu();
+        if (alt) {
+            LOG_INF("%s: routing mmproj off %s -> %s to avoid KILN vision graph contention "
+                    "(set LLAMA_MTMD_ALLOW_KILN=1 to override)\n",
+                    __func__, ggml_backend_dev_name(chosen), ggml_backend_dev_name(alt));
+            return alt;
+        }
+        LOG_WRN("%s: avoiding %s for mmproj with no alternative GPU available; falling back to CPU "
+                "(set LLAMA_MTMD_ALLOW_KILN=1 to override)\n",
+                __func__, ggml_backend_dev_name(chosen));
+        return nullptr;
+    }
+    return chosen;
 }
 
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,

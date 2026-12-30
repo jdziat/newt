@@ -416,6 +416,19 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
     const struct ltx2_rope * rope_q,
     const struct ltx2_rope * rope_k);
 
+// GPU-native block-sparse top-K KV compaction + flash attention graph builder.
+// Input q, k, v have shape [head_dim, seq, n_heads, batch] (F32/F16/BF16).
+// Returns [head_dim * n_heads, seq_q, batch] F32 using strictly native GPU ggml ops
+// (TOP_K + GET_ROWS + CONCAT + FLASH_ATTN_EXT) with zero CPU MAP_CUSTOM3 nodes.
+struct ggml_tensor * ltx2_build_gpu_sparse_attention_graph(
+    struct ggml_context * ctx,
+    struct ggml_tensor  * q,
+    struct ggml_tensor  * k,
+    struct ggml_tensor  * v,
+    float scale,
+    float topk_ratio,
+    bool  use_flash_attn);
+
 // ---------------------------------------------------------------------------
 // Embeddings connector
 //

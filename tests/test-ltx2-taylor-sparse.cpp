@@ -536,11 +536,446 @@ static int test_convrot_and_taylor_step() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// 5. P0-3: 8-Step Distilled LinearQuadratic TaylorSeer Numerical Stability
+//    (Zero blowup on balanced/turbo, RMS within 15% of exact, real DiT skip
+//    speedup on both 8-step distilled and 24-step full schedules + trust region)
+// ---------------------------------------------------------------------------
+static int test_taylor_8step_linear_quadratic_stability() {
+    auto vec_rms = [](const std::vector<float> & x) -> double {
+        double ss = 0.0;
+        for (float v : x) { ss += (double) v * (double) v; }
+        return std::sqrt(ss / (double) x.size());
+    };
+
+    // Simulate a realistic Rectified Flow LTX-2.5 denoising trajectory on the EXACT
+    // 8-step LinearQuadratic sigma schedule (first 4 tiny steps dt=0.00625 followed
+    // by 10x-48x quadratic jumps dt=0.0656..0.3031).
+    // Include realistic small step-to-step velocity jitter (~0.025) that previously
+    // got amplified 500x by raw Lagrange weights, blowing z-latent RMS from 0.93 -> 41.16!
+    auto run_schedule_sim = [&](enum ltx2_sigma_sampler sampler, int n_steps,
+                                enum ltx2_taylor_profile prof,
+                                double & out_vid_rms, double & out_aud_rms,
+                                struct ltx2_taylor_telemetry & out_tel) -> bool {
+        struct ltx2_scheduler_config sc = {};
+        sc.sampler = sampler;
+        std::vector<float> sigmas((size_t) n_steps + 1, 0.0f);
+        if (ltx2_sigma_schedule(&sc, n_steps, sigmas.data(), n_steps + 1) != n_steps + 1) {
+            return false;
+        }
+
+        const size_t nv = 256, na = 64;
+        std::mt19937 rng(42);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> z_v(nv), z_a(na), x0_v(nv), x0_a(na);
+        for (size_t i = 0; i < nv; ++i) { z_v[i] = nd(rng); x0_v[i] = 0.92f * nd(rng); }
+        for (size_t i = 0; i < na; ++i) { z_a[i] = nd(rng); x0_a[i] = 1.25f * nd(rng); }
+
+        const auto cfg = ltx2_taylor_config_for_profile(prof);
+        struct ltx2_taylor_state * st = (cfg.order > 0)
+            ? ltx2_taylor_state_create(cfg, n_steps, nv, na)
+            : nullptr;
+
+        std::vector<float> vel_v(nv), vel_a(na);
+        for (int s = 0; s < n_steps; ++s) {
+            const float sig = sigmas[(size_t) s];
+            const float dt  = sig - sigmas[(size_t) s + 1];
+
+            // Verify strict distilled anchor invariant on n_steps <= 12
+            if (st && n_steps <= 12) {
+                if (s <= 2 || s >= n_steps - 2) {
+                    if (!ltx2_taylor_state_should_compute(st, s)) {
+                        ltx2_taylor_state_free(st);
+                        return false;
+                    }
+                }
+            }
+
+            bool extrap = false;
+            if (st && !ltx2_taylor_state_should_compute(st, s)) {
+                extrap = ltx2_taylor_state_forecast(st, s, sig, vel_v.data(), nv, vel_a.data(), na);
+            }
+            if (!extrap) {
+                // Exact rectified-flow velocity v = (z - x0) / max(sig, 0.05) + realistic
+                // curvature + small DiT quantization/attention jitter (~0.025)
+                const float inv_s = 1.0f / std::max(sig, 0.05f);
+                for (size_t i = 0; i < nv; ++i) {
+                    const float base = (z_v[i] - x0_v[i]) * inv_s;
+                    const float curv = 0.08f * std::sin(3.0f * sig + 0.1f * (float) i);
+                    const float jit  = 0.025f * std::cos(19.0f * (float) (s + 1) + 0.37f * (float) i);
+                    vel_v[i] = base + curv + jit;
+                }
+                for (size_t i = 0; i < na; ++i) {
+                    const float base = (z_a[i] - x0_a[i]) * inv_s;
+                    const float curv = 0.08f * std::cos(2.5f * sig + 0.13f * (float) i);
+                    const float jit  = 0.025f * std::sin(17.0f * (float) (s + 1) + 0.41f * (float) i);
+                    vel_a[i] = base + curv + jit;
+                }
+                if (st) {
+                    ltx2_taylor_state_record(st, s, sig, vel_v.data(), nv, vel_a.data(), na);
+                }
+            }
+
+            for (size_t i = 0; i < nv; ++i) { z_v[i] -= dt * vel_v[i]; }
+            for (size_t i = 0; i < na; ++i) { z_a[i] -= dt * vel_a[i]; }
+        }
+
+        for (float x : z_v) { if (!std::isfinite(x)) { ltx2_taylor_state_free(st); return false; } }
+        for (float x : z_a) { if (!std::isfinite(x)) { ltx2_taylor_state_free(st); return false; } }
+
+        out_vid_rms = vec_rms(z_v);
+        out_aud_rms = vec_rms(z_a);
+        if (st) {
+            out_tel = ltx2_taylor_state_telemetry(st);
+            ltx2_taylor_state_free(st);
+        } else {
+            out_tel = { n_steps, n_steps, 0, 1.0f };
+        }
+        return true;
+    };
+
+    // Part A: 8-step distilled LinearQuadratic schedule
+    double ref_v8 = 0.0, ref_a8 = 0.0;
+    struct ltx2_taylor_telemetry tel_off8 = {};
+    CHECK(run_schedule_sim(LTX2_SIGMA_LINEAR_QUADRATIC, 8, LTX2_TAYLOR_OFF, ref_v8, ref_a8, tel_off8),
+          "8-step LQ off sim");
+
+    const enum ltx2_taylor_profile profs[] = {
+        LTX2_TAYLOR_QUALITY, LTX2_TAYLOR_BALANCED, LTX2_TAYLOR_TURBO
+    };
+    for (auto prof : profs) {
+        double v_rms = 0.0, a_rms = 0.0;
+        struct ltx2_taylor_telemetry tel = {};
+        CHECK(run_schedule_sim(LTX2_SIGMA_LINEAR_QUADRATIC, 8, prof, v_rms, a_rms, tel),
+              "8-step LQ taylor sim");
+        const double v_drift = std::fabs(v_rms - ref_v8) / std::max(ref_v8, 1e-6);
+        const double a_drift = std::fabs(a_rms - ref_a8) / std::max(ref_a8, 1e-6);
+        std::printf("  8-step LQ %-8s: computed=%d/8 extrap=%d speedup=%.2fx vid_rms=%.4f (ref=%.4f drift=%.2f%%) aud_rms=%.4f (drift=%.2f%%)\n",
+                    ltx2_taylor_profile_name(prof), tel.steps_computed, tel.steps_extrapolated,
+                    (double) tel.effective_speedup_est, v_rms, ref_v8, v_drift * 100.0, a_rms, a_drift * 100.0);
+        CHECK(v_drift < 0.15, "8-step LQ video RMS must stay within 15% of exact (no blowup!)");
+        CHECK(a_drift < 0.15, "8-step LQ audio RMS must stay within 15% of exact (no blowup!)");
+        CHECK(tel.steps_extrapolated >= 2, "8-step distilled schedule must still achieve real DiT step skips");
+        CHECK(tel.effective_speedup_est >= 1.30f, "8-step distilled schedule expected >= 1.30x speedup");
+    }
+
+    // Part B: 24-step full LinearQuadratic schedule (full 2.0-2.7x speedup preserved, zero blowup!)
+    double ref_v24 = 0.0, ref_a24 = 0.0;
+    struct ltx2_taylor_telemetry tel_off24 = {};
+    CHECK(run_schedule_sim(LTX2_SIGMA_LINEAR_QUADRATIC, 24, LTX2_TAYLOR_OFF, ref_v24, ref_a24, tel_off24),
+          "24-step LQ off sim");
+    for (auto prof : { LTX2_TAYLOR_BALANCED, LTX2_TAYLOR_TURBO }) {
+        double v_rms = 0.0, a_rms = 0.0;
+        struct ltx2_taylor_telemetry tel = {};
+        CHECK(run_schedule_sim(LTX2_SIGMA_LINEAR_QUADRATIC, 24, prof, v_rms, a_rms, tel),
+              "24-step LQ taylor sim");
+        const double v_drift = std::fabs(v_rms - ref_v24) / std::max(ref_v24, 1e-6);
+        std::printf("  24-step LQ %-8s: computed=%2d/24 extrap=%2d speedup=%.2fx vid_rms=%.4f (ref=%.4f drift=%.2f%%)\n",
+                    ltx2_taylor_profile_name(prof), tel.steps_computed, tel.steps_extrapolated,
+                    (double) tel.effective_speedup_est, v_rms, ref_v24, v_drift * 100.0);
+        CHECK(v_drift < 0.15, "24-step LQ video RMS must stay within 15% of exact");
+        CHECK(tel.effective_speedup_est >= 2.0f, "24-step balanced/turbo must retain >= 2.0x speedup");
+    }
+
+    // Part C: Non-self-correcting nonlinear DiT velocity field on 8-step LinearQuadratic
+    // (velocity depends only on sigma + jitter, so step 3/4/5 errors accumulate directly
+    // into final z-latent RMS -- proving zero blowup even without ODE self-correction!)
+    {
+        struct ltx2_scheduler_config sc = {};
+        sc.sampler = LTX2_SIGMA_LINEAR_QUADRATIC;
+        float sigmas[9] = {};
+        CHECK(ltx2_sigma_schedule(&sc, 8, sigmas, 9) == 9, "8-step LQ sigmas for non-self-correcting");
+        const size_t nv = 256, na = 64;
+        auto run_openloop = [&](enum ltx2_taylor_profile prof) -> double {
+            std::mt19937 rng(777);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            std::vector<float> zv(nv), za(na), vv(nv), va(na), base_v(nv), base_a(na);
+            for (size_t i = 0; i < nv; ++i) { zv[i] = nd(rng); base_v[i] = nd(rng); }
+            for (size_t i = 0; i < na; ++i) { za[i] = nd(rng); base_a[i] = nd(rng); }
+            const auto cfg = ltx2_taylor_config_for_profile(prof);
+            struct ltx2_taylor_state * st = (cfg.order > 0) ? ltx2_taylor_state_create(cfg, 8, nv, na) : nullptr;
+            for (int s = 0; s < 8; ++s) {
+                const float sig = sigmas[s];
+                const float dt  = sig - sigmas[s + 1];
+                bool ex = false;
+                if (st && !ltx2_taylor_state_should_compute(st, s)) {
+                    ex = ltx2_taylor_state_forecast(st, s, sig, vv.data(), nv, va.data(), na);
+                }
+                if (!ex) {
+                    for (size_t i = 0; i < nv; ++i) {
+                        vv[i] = base_v[i] * (0.7f + 0.35f * sig)
+                              + 0.20f * std::sin(4.0f * sig + 0.17f * (float) i)
+                              + 0.04f * std::cos(23.0f * (float) (s + 1) + 0.53f * (float) i);
+                    }
+                    for (size_t i = 0; i < na; ++i) {
+                        va[i] = base_a[i] * (0.7f + 0.35f * sig)
+                              + 0.20f * std::cos(3.5f * sig + 0.19f * (float) i)
+                              + 0.04f * std::sin(19.0f * (float) (s + 1) + 0.47f * (float) i);
+                    }
+                    if (st) { ltx2_taylor_state_record(st, s, sig, vv.data(), nv, va.data(), na); }
+                }
+                for (size_t i = 0; i < nv; ++i) { zv[i] -= dt * vv[i]; }
+                for (size_t i = 0; i < na; ++i) { za[i] -= dt * va[i]; }
+            }
+            ltx2_taylor_state_free(st);
+            return vec_rms(zv);
+        };
+        const double rms_off = run_openloop(LTX2_TAYLOR_OFF);
+        for (auto prof : profs) {
+            const double rms_p = run_openloop(prof);
+            const double drift = std::fabs(rms_p - rms_off) / std::max(rms_off, 1e-6);
+            std::printf("  8-step LQ open-loop %-8s: vid_rms=%.4f (ref=%.4f drift=%.2f%%)\n",
+                        ltx2_taylor_profile_name(prof), rms_p, rms_off, drift * 100.0);
+            CHECK(drift < 0.15, "open-loop 8-step LQ video RMS must stay within 15% of exact");
+        }
+    }
+
+    // Part D: Trust-region clamping (1.25x cap) & divergence fallback (>1.60x -> exact step)
+    {
+        const auto cfg = ltx2_taylor_config_for_profile(LTX2_TAYLOR_BALANCED);
+        struct ltx2_taylor_state * st = ltx2_taylor_state_create(cfg, 20, 16, 0);
+        CHECK(st != nullptr, "trust-region state");
+        // Seed two anchors with huge artificial jump so raw linear extrapolation would hit 3.0x RMS
+        std::vector<float> v0(16, 1.0f), v1(16, 2.0f), v_pred(16, 0.0f);
+        CHECK(ltx2_taylor_state_record(st, 0, 1.0f, v0.data(), 16, nullptr, 0), "tr rec 0");
+        CHECK(ltx2_taylor_state_record(st, 1, 0.9f, v1.data(), 16, nullptr, 0), "tr rec 1");
+        // At t=0.8 (dt=-0.1, linear extrap = 3.0 vs anchor 2.0 -> 1.50x -> must be clamped to 1.25 * 2.0 = 2.50!)
+        CHECK(ltx2_taylor_state_forecast(st, 2, 0.8f, v_pred.data(), 16, nullptr, 0), "tr clamp forecast");
+        const double pred_rms = vec_rms(v_pred);
+        CHECK(pred_rms <= 1.25 * 2.0 + 1e-4, "trust-region clamp must enforce rms_extrap <= 1.25 * rms_anchor");
+        // At t=0.7 (linear extrap = 4.0 vs anchor 2.0 -> 2.0x > 1.60x -> must return false & fall back to exact!)
+        CHECK(!ltx2_taylor_state_forecast(st, 3, 0.7f, v_pred.data(), 16, nullptr, 0),
+              "trust-region divergence > 1.60x must reject and fall back cleanly to exact step");
+        ltx2_taylor_state_free(st);
+    }
+
+    std::printf("[PASS] test_taylor_8step_linear_quadratic_stability\n");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 6. P0-4: GPU-Native Sparse Attention Graph (ZERO MAP_CUSTOM3 nodes,
+//    Vulkan0 full op support check, and high-cosine attention parity >= 0.985)
+// ---------------------------------------------------------------------------
+static int test_gpu_sparse_attention_graph_no_custom3_and_parity() {
+    std::mt19937 rng(20261231);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    const int B = 1, H = 4, D = 64;
+    const int S = 128; // 8 blocks of 16 tokens (or 16 blocks of 8 tokens)
+    const float scale = 1.0f / std::sqrt((float) D);
+
+    // Construct structured video-DiT-like Q, K, V:
+    //   - Leading guard tokens [0..15] carry conditioning anchor keys.
+    //   - Salient foreground blocks (e.g. blocks 3, 5, 6) align strongly with Q chunks,
+    //     while background blocks carry low-magnitude keys (realistic video self-attention).
+    std::vector<float> Q((size_t) B * H * S * D);
+    std::vector<float> K((size_t) B * H * S * D);
+    std::vector<float> V((size_t) B * H * S * D);
+    for (int h = 0; h < H; ++h) {
+        std::vector<float> head_dir(D);
+        for (int d = 0; d < D; ++d) {
+            head_dir[d] = std::sin((float) (h + 1) * 1.3f + (float) d * 0.27f);
+        }
+        for (int s = 0; s < S; ++s) {
+            const int blk = s / 8;
+            const bool salient = (blk == 0 || blk == 1 || blk == 4 || blk == 7 || blk == 11 || blk == 14);
+            const size_t off = ((size_t) h * S + (size_t) s) * D;
+            for (int d = 0; d < D; ++d) {
+                Q[off + d] = 1.2f * head_dir[d] + nd(rng);
+                K[off + d] = (salient ? 1.8f : -1.2f) * head_dir[d] + nd(rng);
+                V[off + d] = (salient ? 1.0f : 0.3f) * std::cos((float) s * 0.11f + (float) d * 0.19f) + nd(rng);
+            }
+        }
+    }
+
+    // Exact FP32 dense reference
+    std::vector<float> out_ref((size_t) B * H * S * D, 0.0f);
+    CHECK(ltx2_dense_attention_ref(Q.data(), K.data(), V.data(), nullptr,
+                                   out_ref.data(), B, H, S, S, D, scale),
+          "dense ref for gpu sparse graph");
+
+    // Build real ggml cgraph via ltx2_build_gpu_sparse_attention_graph
+    const size_t mem = 64 * 1024 * 1024;
+    struct ggml_init_params gp = { mem, nullptr, false };
+    struct ggml_context * gctx = ggml_init(gp);
+    CHECK(gctx != nullptr, "ggml_init for sparse graph test");
+
+    struct ggml_tensor * t_q = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, D, S, H, B);
+    struct ggml_tensor * t_k = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, D, S, H, B);
+    struct ggml_tensor * t_v = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, D, S, H, B);
+    std::memcpy(t_q->data, Q.data(), Q.size() * sizeof(float));
+    std::memcpy(t_k->data, K.data(), K.size() * sizeof(float));
+    std::memcpy(t_v->data, V.data(), V.size() * sizeof(float));
+
+    struct ggml_tensor * t_out = ltx2_build_gpu_sparse_attention_graph(
+        gctx, t_q, t_k, t_v, scale, /*topk_ratio=*/ 0.50f, /*use_flash_attn=*/ true);
+    CHECK(t_out != nullptr, "build gpu sparse attn graph");
+    CHECK(t_out->ne[0] == H * D && t_out->ne[1] == S && t_out->ne[2] == B, "sparse attn output shape");
+
+    struct ggml_cgraph * gf = ggml_new_graph_custom(gctx, 4096, false);
+    ggml_build_forward_expand(gf, t_out);
+
+    // 1. Strictly verify ZERO GGML_OP_MAP_CUSTOM* nodes AND genuine sparse compaction ops!
+    int n_custom3 = 0;
+    int n_topk    = 0;
+    int n_getrows = 0;
+    int n_concat  = 0;
+    int n_fattn   = 0;
+    int64_t compacted_kv_len = S;
+
+    ggml_backend_dev_t vk_dev = nullptr;
+    for (size_t di = 0; di < ggml_backend_dev_count(); ++di) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(di);
+        if (d && std::strncmp(ggml_backend_dev_name(d), "Vulkan", 6) == 0) {
+            vk_dev = d;
+            break;
+        }
+    }
+    int vk_refused = 0;
+
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const struct ggml_tensor * node = ggml_graph_node(gf, i);
+        if (node->op == GGML_OP_MAP_CUSTOM1 || node->op == GGML_OP_MAP_CUSTOM2 ||
+            node->op == GGML_OP_MAP_CUSTOM3) {
+            n_custom3++;
+        }
+        if (node->op == GGML_OP_TOP_K)          { n_topk++; }
+        if (node->op == GGML_OP_GET_ROWS)       { n_getrows++; }
+        if (node->op == GGML_OP_CONCAT)         { n_concat++; }
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            n_fattn++;
+            compacted_kv_len = node->src[1]->ne[1];
+        }
+        if (vk_dev && !ggml_backend_dev_supports_op(vk_dev, node)) {
+            std::fprintf(stderr, "  Vulkan0 refused node %d: op=%s type=%s\n",
+                         i, ggml_op_name(node->op), ggml_type_name(node->type));
+            vk_refused++;
+        }
+    }
+    CHECK(n_custom3 == 0, "GPU sparse attention graph MUST emit ZERO GGML_OP_MAP_CUSTOM* nodes!");
+    CHECK(n_topk >= 1 && n_getrows >= 2 && n_concat >= 2 && n_fattn >= 1,
+          "GPU sparse attention graph must use native TOP_K + GET_ROWS + CONCAT + FLASH_ATTN_EXT");
+    CHECK(compacted_kv_len < S && compacted_kv_len == S / 2,
+          "KV sequence length must be genuinely compacted (50% reduction)");
+    CHECK(vk_refused == 0, "Vulkan0 must refuse 0 nodes of the GPU sparse attention graph!");
+
+    // 2. Execute graph and verify cosine similarity >= 0.985 vs dense FP32 reference!
+    ggml_graph_compute_with_ctx(gctx, gf, 1);
+
+    // t_out is [H*D, S, B] (i.e. [D, H, S, B] flat) -> convert to [B, H, S, D] to compare against out_ref
+    const float * raw_out = (const float *) t_out->data;
+    std::vector<float> out_sparse((size_t) B * H * S * D, 0.0f);
+    for (int s = 0; s < S; ++s) {
+        for (int h = 0; h < H; ++h) {
+            for (int d = 0; d < D; ++d) {
+                out_sparse[((size_t) h * S + (size_t) s) * D + d] = raw_out[(size_t) s * (H * D) + (size_t) h * D + d];
+            }
+        }
+    }
+    ggml_free(gctx);
+
+    const double cos_sp = cosine_sim(out_sparse, out_ref);
+    const double err_sp = rel_l2_error(out_sparse, out_ref);
+    CHECK(cos_sp >= 0.985, "GPU-native sparse attention must achieve cos >= 0.985 vs dense reference!");
+    for (float x : out_sparse) { CHECK(std::isfinite(x), "sparse graph output finite"); }
+
+    // 3. If a live Vulkan GPU is present on this host, ALSO execute the exact LTX-2.5
+    //    512x320x25f shape (S=640, blk=16, D=128) on Vulkan0 via ltx2_gpu_run and assert
+    //    0 refused nodes, 0 off-device nodes, and cos >= 0.985 on live silicon!
+    int gpu_refused = -1, gpu_off_dev = -1;
+    double gpu_cos = 1.0;
+    if (vk_dev != nullptr) {
+        const int gH = 4, gS = 640, gD = 128;
+        const float gscale = 1.0f / std::sqrt((float) gD);
+        std::vector<float> gQ((size_t) gH * gS * gD), gK((size_t) gH * gS * gD), gV((size_t) gH * gS * gD);
+        for (int h = 0; h < gH; ++h) {
+            std::vector<float> hdir(gD);
+            for (int d = 0; d < gD; ++d) { hdir[d] = std::sin((float) (h + 1) * 1.1f + (float) d * 0.21f); }
+            for (int s = 0; s < gS; ++s) {
+                const int blk = s / 16;
+                const bool salient = (blk < 5) || ((blk % 3) == 0);
+                const size_t off = ((size_t) h * gS + (size_t) s) * gD;
+                for (int d = 0; d < gD; ++d) {
+                    gQ[off + d] = 1.1f * hdir[d] + 0.15f * nd(rng);
+                    gK[off + d] = (salient ? 1.7f : -1.1f) * hdir[d] + 0.15f * nd(rng);
+                    gV[off + d] = (salient ? 1.0f : 0.25f) * std::sin((float) s * 0.05f + (float) d * 0.13f);
+                }
+            }
+        }
+        std::vector<float> g_ref((size_t) gH * gS * gD, 0.0f);
+        CHECK(ltx2_dense_attention_ref(gQ.data(), gK.data(), gV.data(), nullptr,
+                                       g_ref.data(), 1, gH, gS, gS, gD, gscale),
+              "live gpu dense ref");
+
+        struct ltx2_gpu_state gs;
+        if (ltx2_gpu_prepare(gs, nullptr, 1, "dit", "sparse-attn-test")) {
+            // Allocate iq, ik, iv in a Vulkan0 device buffer (matching real DiT where
+            // Q/K/V are produced on Vulkan0 from device-resident projection weights).
+            struct ggml_init_params dgp = { 16 * ggml_tensor_overhead(), nullptr, /*no_alloc=*/ true };
+            struct ggml_context * dctx = ggml_init(dgp);
+            CHECK(dctx != nullptr, "live gpu input ctx");
+            struct ggml_tensor * iq = ggml_new_tensor_4d(dctx, GGML_TYPE_F32, gD, gS, gH, 1);
+            struct ggml_tensor * ik = ggml_new_tensor_4d(dctx, GGML_TYPE_F32, gD, gS, gH, 1);
+            struct ggml_tensor * iv = ggml_new_tensor_4d(dctx, GGML_TYPE_F32, gD, gS, gH, 1);
+            ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(dctx, gs.gpu);
+            CHECK(in_buf != nullptr, "alloc Vulkan0 input buffer");
+            ggml_backend_tensor_set(iq, gQ.data(), 0, gQ.size() * sizeof(float));
+            ggml_backend_tensor_set(ik, gK.data(), 0, gK.size() * sizeof(float));
+            ggml_backend_tensor_set(iv, gV.data(), 0, gV.size() * sizeof(float));
+
+            const size_t gmem = 4096 * (ggml_tensor_overhead() + 128) + ggml_graph_overhead_custom(4096, false);
+            struct ggml_init_params ggp = { gmem, nullptr, /*no_alloc=*/ true };
+            struct ggml_context * ggctx = ggml_init(ggp);
+            CHECK(ggctx != nullptr, "live gpu ggml_init");
+            struct ggml_tensor * io = ltx2_build_gpu_sparse_attention_graph(
+                ggctx, iq, ik, iv, gscale, 0.50f, /*use_flash_attn=*/ true);
+            ggml_set_output(io);
+            struct ggml_cgraph * ggf = ggml_new_graph_custom(ggctx, 4096, false);
+            ggml_build_forward_expand(ggf, io);
+
+            std::vector<float> gpu_raw((size_t) gH * gS * gD, 0.0f);
+            CHECK(ltx2_gpu_run(gs, ggf,
+                               {},
+                               { { io, gpu_raw.data() } },
+                               "sparse_attn_test"),
+                  "live Vulkan0 sparse attention run");
+            gpu_refused = ltx2_gpu_last_run_refused();
+            gpu_off_dev = ltx2_gpu_last_run_off_device();
+            CHECK(gpu_refused == 0, "live Vulkan0 refused nodes MUST be 0!");
+            CHECK(gpu_off_dev == 0, "live Vulkan0 off-device nodes MUST be 0!");
+
+            std::vector<float> g_out((size_t) gH * gS * gD, 0.0f);
+            for (int s = 0; s < gS; ++s) {
+                for (int h = 0; h < gH; ++h) {
+                    for (int d = 0; d < gD; ++d) {
+                        g_out[((size_t) h * gS + (size_t) s) * gD + d] = gpu_raw[(size_t) s * (gH * gD) + (size_t) h * gD + d];
+                    }
+                }
+            }
+            gpu_cos = cosine_sim(g_out, g_ref);
+            CHECK(gpu_cos >= 0.985, "live Vulkan0 sparse attention S=640 parity must be >= 0.985!");
+            ggml_free(ggctx);
+            ggml_backend_buffer_free(in_buf);
+            ggml_free(dctx);
+            ltx2_gpu_free(gs);
+        }
+    }
+
+    std::printf("[PASS] test_gpu_sparse_attention_graph_no_custom3_and_parity "
+                "(custom3=%d, kv=%lld/%d, vk_refused=%d, cos=%.6f, rel_l2=%.4e, live_gpu_refused=%d, live_gpu_off_dev=%d, live_gpu_s640_cos=%.6f)\n",
+                n_custom3, (long long) compacted_kv_len, S, vk_refused, cos_sp, err_sp,
+                gpu_refused, gpu_off_dev, gpu_cos);
+    return 0;
+}
+
 int main() {
-    if (test_taylor_profiles_and_anchors() != 0)        { return 1; }
-    if (test_taylor_polynomial_exactness() != 0)        { return 1; }
-    if (test_sparse_and_sage3_attention_parity() != 0)  { return 1; }
-    if (test_convrot_and_taylor_step() != 0)            { return 1; }
+    if (test_taylor_profiles_and_anchors() != 0)                      { return 1; }
+    if (test_taylor_polynomial_exactness() != 0)                      { return 1; }
+    if (test_sparse_and_sage3_attention_parity() != 0)                { return 1; }
+    if (test_convrot_and_taylor_step() != 0)                          { return 1; }
+    if (test_taylor_8step_linear_quadratic_stability() != 0)          { return 1; }
+    if (test_gpu_sparse_attention_graph_no_custom3_and_parity() != 0) { return 1; }
     std::printf("ALL test-ltx2-taylor-sparse TESTS PASSED\n");
     return 0;
 }

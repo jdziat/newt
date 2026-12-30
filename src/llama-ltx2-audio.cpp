@@ -1907,7 +1907,11 @@ bool ltx2_audio_taylor_extrapolate(const float * const * history_ptrs,
         for (int k = 0; k < n_knots; ++k) {
             acc += (double) weights[k] * (double) history_ptrs[k][i];
         }
-        audio_out[i] = (float) acc;
+        const float val = (float) acc;
+        if (!std::isfinite(val)) {
+            return false;
+        }
+        audio_out[i] = val;
     }
     return true;
 }
