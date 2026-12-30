@@ -663,14 +663,25 @@ static void test_quartet2_mseden() {
         llama_quartet2_telemetry tel_gpu;
         CHECK(llama_quartet2_mseden_quantize_host(x.data(), n_elems, cfg, deq_gpu.data(), sc_gpu.data(), nullptr, &tel_gpu),
               "GPU/auto parity call failed");
-        double max_diff = 0.0;
-        for (uint64_t i = 0; i < n_elems; ++i) {
-            max_diff = std::max(max_diff, std::fabs(static_cast<double>(deq_cpu[i] - deq_gpu[i])));
+        ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
+        const bool has_cuda_quartet =
+            cuda_reg != nullptr &&
+            ggml_backend_reg_dev_count(cuda_reg) > 0 &&
+            ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_quartet2_mseden_quantize_host") != nullptr;
+        if (has_cuda_quartet) {
+            CHECK(tel_gpu.used_gpu, "CUDA Quartet-II backend is loaded but prefer_gpu=true fell back to CPU");
+            double max_diff = 0.0;
+            for (uint64_t i = 0; i < n_elems; ++i) {
+                max_diff = std::max(max_diff, std::fabs(static_cast<double>(deq_cpu[i] - deq_gpu[i])));
+            }
+            std::printf("  Quartet-II CPU/GPU parity: used_gpu=1 max_abs_diff=%.3e\n", max_diff);
+            CHECK(max_diff < 1e-5, "CPU/GPU parity diff %.3e >= 1e-5", max_diff);
+            CHECK(sc_cpu == sc_gpu, "CPU/GPU UE4M3 scale codes must match bit-for-bit");
+        } else {
+            CHECK(!tel_gpu.used_gpu, "used_gpu must be false when no CUDA Quartet-II backend is loaded");
+            CHECK(deq_cpu == deq_gpu && sc_cpu == sc_gpu, "CPU fallback must match prefer_gpu=false deterministically");
+            std::printf("  Quartet-II CPU fallback check (no CUDA backend loaded; GPU parity skipped)\n");
         }
-        std::printf("  Quartet-II CPU/GPU parity: used_gpu=%d max_abs_diff=%.3e\n",
-                    tel_gpu.used_gpu ? 1 : 0, max_diff);
-        CHECK(max_diff < 1e-5, "CPU/GPU parity diff %.3e >= 1e-5", max_diff);
-        CHECK(sc_cpu == sc_gpu, "CPU/GPU UE4M3 scale codes must match bit-for-bit");
     }
 }
 
