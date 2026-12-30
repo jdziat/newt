@@ -1397,15 +1397,49 @@ static int test_stacked_taylor_sparse_anchor_schedule() {
 
     // 2. Stacked turbo + sparse (n_steps = 8):
     //    - steps 0..1 (sigma >= 0.95): dense (1.0)
-    //    - step 5 (mid anchor): raised to >= 0.72 so Taylor tangent isn't corrupted
+    //    - steps 5, 6 (late anchors, 48.7% of trajectory): raised to >= 0.80 (+15% over base 0.65)
     //    - step 7 (final refinement step, dt = 0.4219): 100% dense (1.0, fast F16 KV!)
     for (auto prof : { LTX2_TAYLOR_BALANCED, LTX2_TAYLOR_TURBO }) {
         const float b5 = ltx2_sparse_attn_topk_for_sigma(sig8[5], LTX2_SIGMA_LINEAR_QUADRATIC, 0.65f);
+        const float b6 = ltx2_sparse_attn_topk_for_sigma(sig8[6], LTX2_SIGMA_LINEAR_QUADRATIC, 0.65f);
         const float b7 = ltx2_sparse_attn_topk_for_sigma(sig8[7], LTX2_SIGMA_LINEAR_QUADRATIC, 0.65f);
         const float r5 = ltx2_stacked_taylor_sparse_topk(b5, (int) prof, 5, 8, sig8[5]);
+        const float r6 = ltx2_stacked_taylor_sparse_topk(b6, (int) prof, 6, 8, sig8[6]);
         const float r7 = ltx2_stacked_taylor_sparse_topk(b7, (int) prof, 7, 8, sig8[7]);
-        CHECK(r5 >= 0.72f - 1e-6f && r5 < 0.999f, "stacked mid-anchor step 5 must raise topk >= 0.72 while staying sparse");
+        CHECK(r5 >= 0.80f - 1e-6f && r5 < 0.999f, "stacked mid-anchor step 5 must raise topk >= 0.80 while staying sparse");
+        CHECK(r6 >= 0.80f - 1e-6f && r6 < 0.999f, "stacked late-anchor step 6 must raise topk >= 0.80 while staying sparse");
         CHECK(r7 >= 0.999f, "stacked final refinement step 7 must stay 100% dense (fast F16 KV)");
+    }
+
+    // 2b. Stacked 8-step turbo + LLAMA_LTX2_SPARSE_ATTN=1 computes 5/8 full anchor steps
+    //     {0, 1, 5, 6, 7} (1.60x TaylorSeer speedup + sparse KV on {5, 6}), while standalone
+    //     8-step turbo (without sparse) preserves 4/8 {0, 1, 5, 7} (2.00x).
+    {
+        const auto cfg = ltx2_taylor_config_for_profile(LTX2_TAYLOR_TURBO);
+        auto collect_computed = [&](bool enable_sparse) {
+            if (enable_sparse) { setenv("LLAMA_LTX2_SPARSE_ATTN", "1", 1); }
+            else               { unsetenv("LLAMA_LTX2_SPARSE_ATTN"); }
+            struct ltx2_taylor_state * st = ltx2_taylor_state_create(cfg, 8, 8, 0);
+            std::vector<int> computed;
+            std::vector<float> dummy(8, 1.0f);
+            for (int s = 0; s < 8; ++s) {
+                if (ltx2_taylor_state_should_compute(st, s)) {
+                    computed.push_back(s);
+                    ltx2_taylor_state_record(st, s, sig8[s], dummy.data(), 8, nullptr, 0);
+                } else {
+                    ltx2_taylor_state_forecast(st, s, sig8[s], dummy.data(), 8, nullptr, 0);
+                }
+            }
+            ltx2_taylor_state_free(st);
+            unsetenv("LLAMA_LTX2_SPARSE_ATTN");
+            return computed;
+        };
+        const std::vector<int> standalone = collect_computed(false);
+        const std::vector<int> stacked    = collect_computed(true);
+        const std::vector<int> exp_standalone = { 0, 1, 5, 7 };
+        const std::vector<int> exp_stacked    = { 0, 1, 5, 6, 7 };
+        CHECK(standalone == exp_standalone, "standalone 8-step turbo must compute {0, 1, 5, 7}");
+        CHECK(stacked    == exp_stacked,    "stacked 8-step turbo+sparse must compute 5/8 anchors {0, 1, 5, 6, 7}");
     }
 
     // 3. Full schedule (n_steps = 24): base top-K preserved unchanged.
@@ -1415,7 +1449,7 @@ static int test_stacked_taylor_sparse_anchor_schedule() {
     }
 
     // 4. Quantitative stacked PSNR simulation on 8-step LinearQuadratic turbo:
-    //    compare raw 0.65 on {5, 7} vs protected (0.72 on step 5, dense on step 7).
+    //    compare raw 4/8 (0.65 on {5, 7}) vs protected 5/8 ({0, 1, 5, 6, 7} with 0.80 on {5, 6}, dense on 7).
     {
         const size_t N = 512;
         std::mt19937 rng(20261231);
@@ -1427,6 +1461,8 @@ static int test_stacked_taylor_sparse_anchor_schedule() {
             sp_noise[i] = nd(rng);
         }
         auto sim = [&](bool use_taylor, bool use_sparse, bool protect_anchors, std::vector<float> & z_out) {
+            if (use_sparse && protect_anchors) { setenv("LLAMA_LTX2_SPARSE_ATTN", "1", 1); }
+            else                               { unsetenv("LLAMA_LTX2_SPARSE_ATTN"); }
             z_out = z0;
             struct ltx2_taylor_state * st = use_taylor
                 ? ltx2_taylor_state_create(ltx2_taylor_config_for_profile(LTX2_TAYLOR_TURBO), 8, N, 0)
@@ -1458,6 +1494,7 @@ static int test_stacked_taylor_sparse_anchor_schedule() {
                 for (size_t i = 0; i < N; ++i) { z_out[i] -= dt * vel[i]; }
             }
             ltx2_taylor_state_free(st);
+            unsetenv("LLAMA_LTX2_SPARSE_ATTN");
         };
         auto psnr_db = [](const std::vector<float> & a, const std::vector<float> & b) {
             double mse = 0.0, peak = 1e-6;
@@ -1475,9 +1512,9 @@ static int test_stacked_taylor_sparse_anchor_schedule() {
         sim(true,  true,  true,  z_prot);
         const double psnr_raw  = psnr_db(z_raw,  z_ref);
         const double psnr_prot = psnr_db(z_prot, z_ref);
-        std::printf("  Stacked 8-step turbo+sparse PSNR: raw(0.65 on {5,7})=%.2f dB -> protected(0.72 on 5, dense on 7)=%.2f dB (+%.2f dB)\n",
+        std::printf("  Stacked 8-step turbo+sparse PSNR: raw 4/8(0.65 on {5,7})=%.2f dB -> protected 5/8(0.80 on {5,6}, dense on 7)=%.2f dB (+%.2f dB)\n",
                     psnr_raw, psnr_prot, psnr_prot - psnr_raw);
-        CHECK(psnr_prot > psnr_raw + 3.0, "protected stacked anchor schedule must lift PSNR by > 3 dB");
+        CHECK(psnr_prot > psnr_raw + 5.0, "protected 5/8 stacked anchor schedule must lift PSNR by > 5 dB");
     }
 
     std::printf("[PASS] test_stacked_taylor_sparse_anchor_schedule\n");
