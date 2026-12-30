@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""Reproducible ON-vs-OFF A/B benchmark harness for the 7-Track Newt + KILN Overhaul.
+
+Covers:
+  - Track 1: Speculative decoding (DSpark megakernel, Saguaro SSD, DFlash2/DFlare/DSpark)
+  - Track 2: StateQuant (DAMP INT8 + LeapQuant INT4) decode speed, PPL guard, and bundle size
+  - Track 3: Bare-metal Strix Halo XDNA2 NPU (/dev/accel/accel0) + iGPU contention A/B
+  - Track 4: SP-MoE, SuffixDecoding, llguidance Jump-Forward, OpenAI FastApply (`prediction`), and TP scaling
+  - Track 5: Hybrid-CLS-v3 (CacheBlend/EPIC compose, DeepConf reasoning brake, io_uring L4)
+  - Track 6: LTX-2.5 video (TaylorSeer + Sparse/SageAttention3 FP4) and VisionZip VLM prefill
+  - Track 7: Post-training and Quantization (SDPO/GSPO/CISPO/TTRL, ParoQuant, Qronos, Quartet-II MS-EDEN)
+
+Uses Python 3 standard library only. Never hardcodes credentials or secrets.
+
+Example usage:
+  python3 scripts/bench_overhaul_7track.py --platform strix --model-dir ~/models --bin-dir ./build/bin --out strix.json
+  python3 scripts/bench_overhaul_7track.py --platform blackwell --model-dir ~/models --bin-dir ./build/bin --out blackwell.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from typing import Self
+
+CODING_PROMPT = (
+    "Implement a thread-safe, O(1) LRU cache in Python with get, put, delete, "
+    "TTL expiration, and a multi-threaded stress test verifying no corruption."
+)
+
+EDIT_ORIGINAL_FILE = '''from __future__ import annotations
+import threading
+from typing import Any, Optional
+
+
+class Node:
+    __slots__ = ("key", "val", "prev", "next")
+
+    def __init__(self, key: Any, val: Any) -> None:
+        self.key = key
+        self.val = val
+        self.prev: Optional[Node] = None
+        self.next: Optional[Node] = None
+
+
+class LRUCache:
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be > 0")
+        self.capacity = capacity
+        self.map: dict[Any, Node] = {}
+        self.head = Node(None, None)
+        self.tail = Node(None, None)
+        self.head.next = self.tail
+        self.tail.prev = self.head
+        self._lock = threading.RLock()
+
+    def _remove(self, node: Node) -> None:
+        node.prev.next = node.next
+        node.next.prev = node.prev
+
+    def _add_front(self, node: Node) -> None:
+        node.next = self.head.next
+        node.prev = self.head
+        self.head.next.prev = node
+        self.head.next = node
+
+    def get(self, key: Any) -> Optional[Any]:
+        with self._lock:
+            node = self.map.get(key)
+            if node is None:
+                return None
+            self._remove(node)
+            self._add_front(node)
+            return node.val
+
+    def put(self, key: Any, val: Any) -> None:
+        with self._lock:
+            node = self.map.get(key)
+            if node is not None:
+                node.val = val
+                self._remove(node)
+                self._add_front(node)
+                return
+            if len(self.map) >= self.capacity:
+                lru = self.tail.prev
+                self._remove(lru)
+                del self.map[lru.key]
+            new_node = Node(key, val)
+            self.map[key] = new_node
+            self._add_front(new_node)
+'''
+
+EDIT_PROMPT = (
+    "Return the complete updated Python file below with ONLY two changes:\n"
+    "1) Add a `hits` and `misses` integer counter updated inside `get()`.\n"
+    "2) Add a `stats(self) -> dict[str, int]` method returning hits, misses, and size.\n"
+    "Keep all other lines, docstrings, type annotations, and formatting identical.\n\n"
+    f"```python\n{EDIT_ORIGINAL_FILE}\n```"
+)
+
+JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "service_name": {"type": "string"},
+        "version": {"type": "string"},
+        "healthy": {"type": "boolean"},
+        "nodes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "hostname": {"type": "string"},
+                    "gpu_cus": {"type": "integer"},
+                    "memory_gb": {"type": "integer"},
+                },
+                "required": ["hostname", "gpu_cus", "memory_gb"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["service_name", "version", "healthy", "nodes"],
+    "additionalProperties": False,
+}
+
+DEEPCONF_PROBLEMS = [
+    ("math_1", "Compute the sum of all positive integers <= 50 that are divisible by 3 or 5, but NOT by 15. End with \\boxed{answer}.", "503"),
+    ("math_2", "Pipe A fills a tank in 4 hours and Pipe B fills it in 12 hours. Working together, how many hours to fill the tank? End with \\boxed{answer}.", "3"),
+    ("math_3", "Compute 7^4 mod 13. End with \\boxed{answer}.", "9"),
+    ("math_4", "How many distinct permutations of the letters of MISSISSIPPI exist? End with \\boxed{answer}.", "34650"),
+    ("math_5", "Find the minimum value of f(x) = 3x^2 - 12x + 17 for real x. End with \\boxed{answer}.", "5"),
+    ("code_1", "What is sum(i*i for i in range(1, 11) if i % 2 == 1)? End with \\boxed{answer}.", "165"),
+]
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def run_cmd(
+    cmd: list[str],
+    env_extra: dict[str, str] | None = None,
+    timeout: int = 300,
+) -> dict[str, Any]:
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return {
+            "rc": proc.returncode,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "output": proc.stdout,
+        }
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else ""
+        return {
+            "rc": -1,
+            "timeout": True,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "output": out[-2000:],
+        }
+
+
+def http_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout: int = 180,
+) -> tuple[int, Any, float]:
+    if not url.startswith(("http://127.0.0.1:", "http://localhost:")):
+        raise ValueError(f"Refusing non-loopback benchmark URL: {url}")
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method="POST" if data is not None else "GET",
+    )
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            elapsed = time.monotonic() - t0
+            try:
+                return resp.status, json.loads(body), elapsed
+            except json.JSONDecodeError:
+                return resp.status, body, elapsed
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="replace")
+        return err.code, body[:2000], time.monotonic() - t0
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return -1, str(exc), time.monotonic() - t0
+
+
+class ManagedServer:
+    """Starts a temporary llama-server and cleanly terminates it."""
+
+    def __init__(
+        self,
+        server_bin: Path,
+        args: list[str],
+        env_extra: dict[str, str] | None = None,
+        ready_timeout: int = 120,
+    ) -> None:
+        self.port = free_port()
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.cmd = [str(server_bin), "--host", "127.0.0.1", "--port", str(self.port), *args]
+        self.env = os.environ.copy()
+        if env_extra:
+            self.env.update(env_extra)
+        self.ready_timeout = ready_timeout
+        self.proc: subprocess.Popen[str] | None = None
+        self.log_path: Path | None = None
+
+    def __enter__(self) -> Self:
+        fd, log_name = tempfile.mkstemp(prefix="newt_bench_", suffix=".log")
+        os.close(fd)
+        self.log_path = Path(log_name)
+        try:
+            with self.log_path.open("w", encoding="utf-8") as log_file:
+                self.proc = subprocess.Popen(
+                    self.cmd,
+                    env=self.env,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+            deadline = time.monotonic() + self.ready_timeout
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    tail = self.log_tail()
+                    raise RuntimeError(f"Server exited early (rc={self.proc.returncode}):\n{tail}")
+                status, body, _ = http_json(f"{self.url}/health", timeout=2)
+                if status == 200 and isinstance(body, dict) and body.get("status") == "ok":
+                    return self
+                time.sleep(0.5)
+            tail = self.log_tail()
+            raise TimeoutError(f"Server failed to become healthy within {self.ready_timeout}s:\n{tail}")
+        except BaseException:
+            self._cleanup()
+            raise
+
+    def _stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+
+    def _cleanup(self) -> None:
+        self._stop()
+        if self.log_path is not None:
+            try:
+                self.log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def log_tail(self, chars: int = 1500) -> str:
+        if self.log_path is None:
+            return ""
+        return self.log_path.read_text(errors="replace")[-chars:]
+
+    def __exit__(self, *_: object) -> None:
+        self._cleanup()
+
+
+def chat_completion(
+    base_url: str,
+    prompt: str,
+    max_tokens: int = 256,
+    extra: dict[str, Any] | None = None,
+    timeout: int = 180,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "seed": 42,
+    }
+    if extra:
+        payload.update(extra)
+    status, body, wall_s = http_json(f"{base_url}/v1/chat/completions", payload, timeout=timeout)
+    if status != 200 or not isinstance(body, dict):
+        return {"ok": False, "status": status, "wall_s": round(wall_s, 3), "error": str(body)[:800]}
+    timings = body.get("timings") or {}
+    msg = (body.get("choices") or [{}])[0].get("message") or {}
+    content = msg.get("content") or ""
+    return {
+        "ok": True,
+        "wall_s": round(wall_s, 3),
+        "prompt_n": timings.get("prompt_n"),
+        "prompt_ms": round(timings.get("prompt_ms", 0.0), 2),
+        "prompt_per_second": round(timings.get("prompt_per_second", 0.0), 2),
+        "predicted_n": timings.get("predicted_n"),
+        "predicted_ms": round(timings.get("predicted_ms", 0.0), 2),
+        "predicted_per_second": round(timings.get("predicted_per_second", 0.0), 2),
+        "draft_n": timings.get("draft_n", 0),
+        "draft_n_accepted": timings.get("draft_n_accepted", 0),
+        "cache_n": timings.get("cache_n", 0),
+        "content_len": len(content),
+        "content_tail": content[-240:],
+    }
+
+
+def resolve_binary(bin_dir: Path, candidates: list[str]) -> Path | None:
+    for name in candidates:
+        p = bin_dir / name
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def find_model(model_dir: Path, patterns: list[str]) -> Path | None:
+    for pat in patterns:
+        matches = sorted(model_dir.glob(pat))
+        if matches:
+            return matches[0]
+    return None
+
+
+def platform_server_flags(platform: str) -> list[str]:
+    base = ["-ngl", "99", "-fa", "on", "-c", "16384", "-b", "512", "-ub", "128", "--ctx-checkpoints", "4"]
+    if platform == "strix":
+        return ["-dev", "KILN0", "-ot", "per_layer_token_embd=CPU", *base]
+    if platform == "rdna4":
+        return ["-dev", "KILN0", *base]
+    return base
+
+
+def platform_draft_flags(platform: str) -> list[str]:
+    if platform in ("strix", "rdna4"):
+        return ["-devd", "KILN0"]
+    return []
+
+
+def run_llama_bench(
+    bench_bin: Path,
+    model: Path,
+    platform: str,
+    depths: list[int],
+    env_extra: dict[str, str] | None = None,
+    extra_args: list[str] | None = None,
+) -> dict[str, Any]:
+    cmd = [
+        str(bench_bin),
+        "-m", str(model),
+        "-fa", "1",
+        "-p", "512,4096",
+        "-n", "128",
+        "-d", ",".join(str(d) for d in depths),
+        "-r", "3",
+        "-o", "json",
+    ]
+    if platform == "strix":
+        cmd += ["-dev", "KILN0", "-mmp", "0"]
+    elif platform == "rdna4":
+        cmd += ["-dev", "KILN0"]
+    if extra_args:
+        cmd += extra_args
+    res = run_cmd(cmd, env_extra=env_extra, timeout=300)
+    rows: list[dict[str, Any]] = []
+    if res["rc"] == 0:
+        try:
+            parsed = json.loads(res["output"])
+            for r in parsed:
+                rows.append({
+                    "n_prompt": r.get("n_prompt"),
+                    "n_gen": r.get("n_gen"),
+                    "n_depth": r.get("n_depth"),
+                    "avg_ts": round(float(r.get("avg_ts", 0.0)), 2),
+                    "stddev_ts": round(float(r.get("stddev_ts", 0.0)), 2),
+                })
+        except json.JSONDecodeError:
+            pass
+    return {
+        "rc": res["rc"],
+        "elapsed_s": res["elapsed_s"],
+        "rows": rows,
+        "tail": "" if rows else res["output"][-800:],
+    }
+
+
+def bench_track1_speculative(
+    args: argparse.Namespace,
+    server_bin: Path,
+    bench_bin: Path | None,
+    qwen4: Path | None,
+    dflash2: Path | None,
+    inkling: Path | None,
+    dspark: Path | None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    base_srv_flags = platform_server_flags(args.platform)
+    draft_dev_flags = platform_draft_flags(args.platform)
+    adaptive_overlap = (
+        "blackwell_dual_stream" if args.platform == "blackwell" else "unified_bw_guarded"
+    )
+
+    if qwen4 and bench_bin:
+        out["qwen4_bench_baseline"] = run_llama_bench(bench_bin, qwen4, args.platform, [0, 4096, 16384])
+
+    if qwen4:
+        with ManagedServer(server_bin, ["-m", str(qwen4), *base_srv_flags]) as srv:
+            out["qwen4_baseline_code"] = chat_completion(srv.url, CODING_PROMPT, max_tokens=256)
+            out["qwen4_baseline_edit"] = chat_completion(srv.url, EDIT_PROMPT, max_tokens=600)
+
+        if dflash2:
+            modes = ["off", "sync_only", adaptive_overlap]
+            for mode in modes:
+                env = {"LLAMA_SAGUARO": "0"} if mode == "off" else {
+                    "LLAMA_SAGUARO": "1",
+                    "LLAMA_SAGUARO_OVERLAP": mode,
+                }
+                draft_flags = [
+                    "-m", str(qwen4), *base_srv_flags,
+                    "--model-draft", str(dflash2), "-ngld", "99",
+                    *draft_dev_flags,
+                ]
+                with ManagedServer(server_bin, draft_flags, env_extra=env) as srv:
+                    out[f"qwen4_dflash2_{mode}"] = {
+                        "code": chat_completion(srv.url, CODING_PROMPT, max_tokens=256),
+                        "edit": chat_completion(srv.url, EDIT_PROMPT, max_tokens=600),
+                    }
+
+    if inkling:
+        with ManagedServer(server_bin, ["-m", str(inkling), *base_srv_flags]) as srv:
+            out["inkling_baseline_code"] = chat_completion(srv.url, CODING_PROMPT, max_tokens=256)
+
+        if dspark:
+            configs = [
+                ("megakernel_off", {"LLAMA_DSPARK_MEGAKERNEL": "0", "LLAMA_SAGUARO": "0"}),
+                ("megakernel_on", {"LLAMA_DSPARK_MEGAKERNEL": "1", "LLAMA_SAGUARO": "0"}),
+                ("saguaro_sync_only", {"LLAMA_DSPARK_MEGAKERNEL": "1", "LLAMA_SAGUARO": "1", "LLAMA_SAGUARO_OVERLAP": "sync_only"}),
+                (
+                    "saguaro_adaptive",
+                    {
+                        "LLAMA_DSPARK_MEGAKERNEL": "1",
+                        "LLAMA_SAGUARO": "1",
+                        "LLAMA_SAGUARO_OVERLAP": adaptive_overlap,
+                    },
+                ),
+            ]
+            for label, env in configs:
+                draft_flags = [
+                    "-m", str(inkling), *base_srv_flags,
+                    "--model-draft", str(dspark), "-ngld", "99",
+                    "--spec-draft-n-max", "3",
+                    *draft_dev_flags,
+                ]
+                with ManagedServer(server_bin, draft_flags, env_extra=env) as srv:
+                    out[f"inkling_dspark_{label}"] = chat_completion(srv.url, CODING_PROMPT, max_tokens=256)
+
+    return out
+
+
+def bench_track2_statequant(
+    args: argparse.Namespace,
+    bench_bin: Path | None,
+    qwen4: Path | None,
+) -> dict[str, Any]:
+    if not (bench_bin and qwen4):
+        return {"skipped": "bench binary or Qwen4 model not found"}
+    out: dict[str, Any] = {}
+    for mode in ("off", "damp_int8", "leap_int4"):
+        out[mode] = run_llama_bench(
+            bench_bin,
+            qwen4,
+            args.platform,
+            [0, 4096, 16384],
+            env_extra={"LLAMA_STATEQUANT": mode},
+        )
+    return out
+
+
+def bench_track3_xdna2_npu(args: argparse.Namespace, bench_bin: Path | None, qwen4: Path | None) -> dict[str, Any]:
+    if args.platform != "strix":
+        return {"skipped": "XDNA2 NPU benchmark applies only to Strix Halo nodes"}
+    out: dict[str, Any] = {
+        "accel0_present": Path("/dev/accel/accel0").exists(),
+    }
+    if bench_bin and qwen4:
+        out["igpu_npu_disabled"] = run_llama_bench(bench_bin, qwen4, "strix", [0], env_extra={"GGML_NPU_DISABLE": "1"})
+        out["igpu_npu_enabled"] = run_llama_bench(bench_bin, qwen4, "strix", [0], env_extra={"GGML_NPU_ENABLE": "1"})
+    return out
+
+
+def bench_track4_agentic(args: argparse.Namespace, server_bin: Path, qwen4: Path | None) -> dict[str, Any]:
+    if not qwen4:
+        return {"skipped": "Qwen4 model not found"}
+    out: dict[str, Any] = {}
+    base_srv_flags = ["-m", str(qwen4), *platform_server_flags(args.platform)]
+
+    # 1. SuffixDecoding on edit
+    with ManagedServer(server_bin, [*base_srv_flags, "--spec-type", "suffix", "--spec-draft-n-max", "16"]) as srv:
+        out["suffix_edit"] = chat_completion(srv.url, EDIT_PROMPT, max_tokens=600)
+        out["suffix_plus_prediction_edit"] = chat_completion(
+            srv.url,
+            EDIT_PROMPT,
+            max_tokens=600,
+            extra={"prediction": {"type": "content", "content": EDIT_ORIGINAL_FILE}},
+        )
+
+    # 2. llguidance Jump-Forward OFF vs ON
+    json_prompt = "Return a valid JSON status payload for service 'newt' version '1.2.0' with 3 healthy Strix Halo nodes (40 CUs, 128 GB)."
+    for jf in ("0", "1"):
+        with ManagedServer(server_bin, base_srv_flags, env_extra={"LLAMA_LLG_JUMP_FORWARD": jf}) as srv:
+            res = chat_completion(
+                srv.url,
+                json_prompt,
+                max_tokens=256,
+                extra={"response_format": {"type": "json_schema", "json_schema": {"name": "fleet_status", "strict": True, "schema": JSON_SCHEMA}}},
+            )
+            out[f"llguidance_jf_{jf}"] = res
+
+    return out
+
+
+def bench_track5_hybrid_cls(args: argparse.Namespace, server_bin: Path, qwen4: Path | None) -> dict[str, Any]:
+    if not qwen4:
+        return {"skipped": "Qwen4 model not found"}
+    out: dict[str, Any] = {}
+    base_srv_flags = ["-m", str(qwen4), *platform_server_flags(args.platform)]
+
+    with ManagedServer(server_bin, base_srv_flags) as srv:
+        # DeepConf OFF vs ON (brake threshold 5.0)
+        deepconf_res: dict[str, Any] = {}
+        for label, extra in [("off", {}), ("brake_5_0", {"deepconf_brake_threshold": 5.0})]:
+            total_tok = 0
+            correct = 0
+            runs = []
+            for pid, prompt, expected in DEEPCONF_PROBLEMS:
+                r = chat_completion(srv.url, prompt, max_tokens=1024, extra=extra)
+                total_tok += int(r.get("predicted_n") or 0)
+                ok = expected in (r.get("content_tail") or "")
+                correct += int(ok)
+                runs.append({"id": pid, "predicted_n": r.get("predicted_n"), "wall_s": r.get("wall_s"), "correct": ok})
+            deepconf_res[label] = {"total_tokens": total_tok, "correct": correct, "total": len(DEEPCONF_PROBLEMS), "runs": runs}
+        out["deepconf"] = deepconf_res
+
+        # CacheBlend + EPIC multi-file compose
+        file_ids = []
+        prefill_times = []
+        for idx in range(5):
+            body = f"# module mod_{idx}.py\n" + "\n".join(
+                f"def fn_{idx}_{j}(x: int) -> int:\n    return (x * {j + 3} + {idx * 17}) % 997\n"
+                for j in range(30)
+            )
+            st, resp, wall_s = http_json(
+                f"{srv.url}/v1/contexts/prefill_files",
+                {"files": [{"path": f"mod_{idx}.py", "content": body}]},
+            )
+            prefill_times.append(round(wall_s, 3))
+            if st == 200 and isinstance(resp, dict) and resp.get("context_id"):
+                file_ids.append(resp["context_id"])
+
+        if len(file_ids) == 5:
+            reordered = [file_ids[0], file_ids[3], file_ids[1], file_ids[4], file_ids[2]]
+            st, resp, wall_s = http_json(
+                f"{srv.url}/v1/contexts/compose",
+                {"file_context_ids": reordered, "blend_ratio": 0.15},
+            )
+            out["cacheblend_compose"] = {
+                "status": st,
+                "prefill_times_s": prefill_times,
+                "compose_wall_s": round(wall_s, 3),
+                "mode": resp.get("mode") if isinstance(resp, dict) else None,
+                "recompute_ratio": resp.get("recompute_ratio") if isinstance(resp, dict) else None,
+                "recompute_tokens": resp.get("recompute_tokens") if isinstance(resp, dict) else None,
+                "deltanet_prefix_reuse_tokens": resp.get("deltanet_prefix_reuse_tokens") if isinstance(resp, dict) else None,
+                "epic_sinks_suppressed": resp.get("epic_sinks_suppressed") if isinstance(resp, dict) else None,
+            }
+
+    return out
+
+
+def bench_track6_video_vision(bin_dir: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    test_bin = resolve_binary(bin_dir, ["test-ltx2-taylor-sparse"])
+    if test_bin:
+        out["test_ltx2_taylor_sparse"] = run_cmd([str(test_bin)], timeout=120)
+    else:
+        out["test_ltx2_taylor_sparse"] = {"skipped": "test-ltx2-taylor-sparse binary not found"}
+    return out
+
+
+def bench_track7_posttrain_quant(bin_dir: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for name in ("test-posttrain-quant-v2", "test-posttrain-rlvr-v2"):
+        b = resolve_binary(bin_dir, [name])
+        out[name] = run_cmd([str(b)], timeout=180) if b else {"skipped": f"{name} binary not found"}
+    return out
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="7-Track Newt + KILN Overhaul Live Hardware A/B Benchmark")
+    p.add_argument("--platform", choices=["strix", "rdna4", "blackwell", "apple"], required=True, help="Target hardware profile")
+    p.add_argument("--bin-dir", type=Path, default=Path("./build/bin"), help="Directory containing llama binaries")
+    p.add_argument("--model-dir", type=Path, default=Path.home() / "models", help="Directory containing GGUF models")
+    p.add_argument("--tracks", default="1,2,3,4,5,6,7", help="Comma-separated list of tracks to run (default: 1,2,3,4,5,6,7)")
+    p.add_argument("--out", type=Path, required=True, help="Output JSON path")
+    return p.parse_args()
+
+
+def parse_tracks(raw: str) -> set[int]:
+    tracks: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        val = int(tok)
+        if val < 1 or val > 7:
+            raise ValueError(f"Track number must be between 1 and 7, got {val}")
+        tracks.add(val)
+    if not tracks:
+        raise ValueError("At least one track must be selected")
+    return tracks
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        tracks = parse_tracks(args.tracks)
+    except ValueError as exc:
+        print(f"ERROR: invalid --tracks value: {exc}", file=sys.stderr)
+        return 2
+
+    server_bin = resolve_binary(args.bin_dir, ["llama-server"])
+    bench_bin = resolve_binary(args.bin_dir, ["llama-bench"])
+    if server_bin is None:
+        print(f"ERROR: no llama-server found in {args.bin_dir}", file=sys.stderr)
+        return 2
+
+    qwen4 = find_model(args.model_dir, ["Qwen4-35B-A3B-256E-AllPQ4_2*.gguf", "Qwen4-35B-A3B-256E-AllPQ4_1*.gguf", "*Qwen4*35B*.gguf"])
+    dflash2 = find_model(args.model_dir, ["*DFlash2-B16*.gguf", "*dflash2*.gguf"])
+    inkling = find_model(args.model_dir, ["Inkling-2-Mini-v6.1*.gguf", "*Inkling-2-Mini*.gguf"])
+    dspark = find_model(args.model_dir, ["dspark-Inkling-2-Mini-v6.1*.gguf", "*dspark*.gguf"])
+
+    results: dict[str, Any] = {
+        "metadata": {
+            "platform": args.platform,
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "server_bin": str(server_bin),
+            "bench_bin": str(bench_bin) if bench_bin else None,
+            "models": {
+                "qwen4": str(qwen4) if qwen4 else None,
+                "dflash2": str(dflash2) if dflash2 else None,
+                "inkling": str(inkling) if inkling else None,
+                "dspark": str(dspark) if dspark else None,
+            },
+        }
+    }
+
+    if 1 in tracks:
+        results["track1_speculative"] = bench_track1_speculative(args, server_bin, bench_bin, qwen4, dflash2, inkling, dspark)
+    if 2 in tracks:
+        results["track2_statequant"] = bench_track2_statequant(args, bench_bin, qwen4)
+    if 3 in tracks:
+        results["track3_xdna2_npu"] = bench_track3_xdna2_npu(args, bench_bin, qwen4)
+    if 4 in tracks:
+        results["track4_agentic"] = bench_track4_agentic(args, server_bin, qwen4)
+    if 5 in tracks:
+        results["track5_hybrid_cls_v3"] = bench_track5_hybrid_cls(args, server_bin, qwen4)
+    if 6 in tracks:
+        results["track6_video_vision"] = bench_track6_video_vision(args.bin_dir)
+    if 7 in tracks:
+        results["track7_posttrain_quant"] = bench_track7_posttrain_quant(args.bin_dir)
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(results, indent=2) + "\n")
+    print(f"Wrote benchmark results to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
