@@ -324,6 +324,7 @@ def chat_completion(
         "draft_n_accepted": timings.get("draft_n_accepted", 0),
         "cache_n": timings.get("cache_n", 0),
         "content_len": len(content),
+        "content": content,
         "content_tail": content[-240:],
     }
 
@@ -629,6 +630,7 @@ def bench_kvzip_long_ctx(
         "-ub", "128",
         "-ctk", "oscar2",
         "-ctv", "oscar2",
+        "--jinja",
         "--ctx-checkpoints", "4",
     ]
     if args.platform == "strix":
@@ -685,7 +687,7 @@ def bench_kvzip_long_ctx(
                     extra={"chat_template_kwargs": {"enable_thinking": False}},
                     timeout=300,
                 )
-            answer_text = chat_res.get("content_tail") or ""
+            answer_text = chat_res.get("content") or chat_res.get("content_tail") or ""
             per_needle = {
                 name: (val in answer_text)
                 for name, val, _ in KVZIP_NEEDLES
