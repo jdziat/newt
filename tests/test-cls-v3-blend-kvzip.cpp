@@ -160,6 +160,86 @@ int main() {
         V3_CHECK(composed.files.size() == kChunks);
         std::printf("[PASS] 1b. ContextManager::compose_contexts() immutable stitched context '%s' (speedup=%.2fx)\n",
                     composed.context_id.c_str(), composed.compose_telemetry.estimated_ttft_speedup);
+
+        // 1c. P1-5 Regression: Primer deduplication + selective recompute_ratio <= 0.25 + DeltaNet-only refresh
+        {
+            llama_hkv_l4_config p_cfg;
+            p_cfg.l4_dir = (root / "primer_dedup_l4").string();
+            llama_cls_context_manager pmgr(p_cfg);
+
+            constexpr uint32_t kPrimerFiles = 5;
+            constexpr uint32_t kPrimerToks  = 88;
+            constexpr uint32_t kBodyToks    = 800;
+            std::vector<int32_t> primer_tokens(kPrimerToks);
+            for (uint32_t t = 0; t < kPrimerToks; ++t) {
+                primer_tokens[t] = 50000 + static_cast<int32_t>(t);
+            }
+
+            std::vector<std::string> primed_cids;
+            for (uint32_t fi = 0; fi < kPrimerFiles; ++fi) {
+                std::vector<llama_cls_file_span> spans(2);
+                spans[0].path        = "__deltanet_primer_64__";
+                spans[0].pool_start  = 0;
+                spans[0].pool_count  = 2;
+                spans[0].token_start = 0;
+                spans[0].token_count = kPrimerToks;
+                spans[0].token_est   = kPrimerToks;
+                spans[0].tokens      = primer_tokens;
+
+                spans[1].path        = "src/mod_" + std::to_string(fi) + ".py";
+                spans[1].pool_start  = 2;
+                spans[1].pool_count  = 13;
+                spans[1].token_start = kPrimerToks;
+                spans[1].token_count = kBodyToks;
+                spans[1].token_est   = kBodyToks;
+                spans[1].tokens.resize(kBodyToks);
+                for (uint32_t t = 0; t < kBodyToks; ++t) {
+                    spans[1].tokens[t] = static_cast<int32_t>(1000 * (fi + 1) + t);
+                }
+
+                std::vector<int32_t> all_toks = primer_tokens;
+                all_toks.insert(all_toks.end(), spans[1].tokens.begin(), spans[1].tokens.end());
+                std::vector<uint8_t> dummy_state(1024, static_cast<uint8_t>(fi + 1));
+
+                llama_cls_context_info ci;
+                V3_CHECK(pmgr.register_gpu_context(spans, all_toks, dummy_state, 64, true, false, true, 12.0, ci, err));
+                primed_cids.push_back(ci.context_id);
+            }
+
+            // Reorder files [0, 3, 1, 4, 2] and compose with blend_ratio=0.15
+            const std::vector<std::string> reordered = {
+                primed_cids[0], primed_cids[3], primed_cids[1], primed_cids[4], primed_cids[2]
+            };
+            llama_cls_context_info pcomp;
+            V3_CHECK(pmgr.compose_contexts_auto(reordered, 0.15f, /*is_hybrid_deltanet=*/false, pcomp, err));
+            V3_CHECK(pcomp.is_composed);
+
+            // (a) __deltanet_primer_64__ must appear AT MOST ONCE (at index 0!)
+            uint32_t primer_span_count = 0;
+            for (size_t si = 0; si < pcomp.files.size(); ++si) {
+                if (llama_cacheblend_is_primer_span(pcomp.files[si].path)) {
+                    V3_CHECK(si == 0u);
+                    ++primer_span_count;
+                }
+            }
+            V3_CHECK(primer_span_count == 1u);
+            V3_CHECK(pcomp.files.size() == kPrimerFiles + 1u);
+            V3_CHECK(pcomp.compose_telemetry.primer_tokens_stripped == (kPrimerFiles - 1u) * kPrimerToks);
+            V3_CHECK(pcomp.total_tokens == kPrimerToks + kPrimerFiles * kBodyToks);
+
+            // (b) recompute_ratio <= 0.25 when blend_ratio = 0.15, with DeltaNet-only refresh accounted
+            V3_CHECK(pcomp.compose_telemetry.recompute_ratio <= 0.25f);
+            V3_CHECK(pcomp.compose_telemetry.recompute_ratio >= 0.14f);
+            V3_CHECK(pcomp.compose_telemetry.deltanet_chunkwise_refresh);
+            V3_CHECK(pcomp.compose_telemetry.deltanet_only_refresh_tokens > 0u);
+            V3_CHECK(pcomp.compose_telemetry.estimated_ttft_speedup >= 4.0);
+
+            std::printf("[PASS] 1c. Primer dedup (primers=%u, stripped=%u tok) + selective compose (recompute=%.2f%%, dn_only=%u, speedup=%.2fx)\n",
+                        primer_span_count, pcomp.compose_telemetry.primer_tokens_stripped,
+                        pcomp.compose_telemetry.recompute_ratio * 100.0f,
+                        pcomp.compose_telemetry.deltanet_only_refresh_tokens,
+                        pcomp.compose_telemetry.estimated_ttft_speedup);
+        }
     }
 
     //
@@ -364,8 +444,17 @@ int main() {
         std::memcpy(forged.data() + forged.size() - 4u, &forged_crc, 4);
         V3_CHECK(!mgr_dst.import_context_bundle(forged.data(), forged.size(), "oom_ctx", bad_info, err));
 
-        // Negative Test 4: Oversized (> 256 MiB) nbytes cap MUST be rejected immediately!
-        V3_CHECK(!mgr_dst.import_context_bundle(bundle.data(), llama_cls_context_manager::kMaxContextBundleBytes + 1u, "big_ctx", bad_info, err));
+        // (c) Verify >128 MiB bundle cap: default cap is 1024 MiB (>= 140 MiB uncompressed StateQuant=off)
+        // and configurable via LLAMA_MAX_BUNDLE_MB.
+        unsetenv("LLAMA_MAX_BUNDLE_MB");
+        V3_CHECK(llama_cls_context_manager::max_bundle_bytes() == (1024ULL << 20));
+        V3_CHECK(llama_cls_context_manager::max_bundle_bytes() > (140ULL << 20));
+        setenv("LLAMA_MAX_BUNDLE_MB", "512", 1);
+        V3_CHECK(llama_cls_context_manager::max_bundle_bytes() == (512ULL << 20));
+        unsetenv("LLAMA_MAX_BUNDLE_MB");
+
+        // Negative Test 4: Oversized (> 1024 MiB) nbytes cap MUST be rejected immediately!
+        V3_CHECK(!mgr_dst.import_context_bundle(bundle.data(), llama_cls_context_manager::max_bundle_bytes() + 1u, "big_ctx", bad_info, err));
 
         // Negative Test 5: Valid-CRC32 SLCB bundles with malicious embedded context_id
         // ("../evil", ".hidden", "a/b", "bad id", embedded NUL) MUST be rejected!

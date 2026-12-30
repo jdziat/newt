@@ -541,6 +541,181 @@ def bench_track4_agentic(args: argparse.Namespace, server_bin: Path, qwen4: Path
     return out
 
 
+KVZIP_NEEDLES = [
+    ("alpha_code", "SLM-7492-QUARTZ", 0.15),
+    ("beta_port", "48913", 0.50),
+    ("gamma_owner", "ORION-KESTREL-9", 0.85),
+]
+
+
+def build_kvzip_needle_haystack(target_tokens: int = 24576) -> tuple[list[dict[str, str]], str]:
+    """Build a deterministic 24K-32K synthetic needle-in-a-haystack multi-file context."""
+    clamped_tokens = max(20480, min(32768, int(target_tokens)))
+    target_chars = clamped_tokens * 4  # ~4 bytes/token for Qwen4 tokenizer
+    n_files = 8
+    chars_per_file = target_chars // n_files
+
+    needle_file_map: dict[int, list[tuple[str, str]]] = {}
+    for name, value, depth in KVZIP_NEEDLES:
+        fidx = min(n_files - 1, max(0, int(depth * n_files)))
+        needle_file_map.setdefault(fidx, []).append((name, value))
+
+    files: list[dict[str, str]] = []
+    full_chunks: list[str] = []
+    for fidx in range(n_files):
+        lines = [f"# synthetic telemetry module shard_{fidx}.py\n"]
+        cur_len = len(lines[0])
+        block_idx = 0
+        needles_here = needle_file_map.get(fidx, [])
+        inserted = False
+        while cur_len < chars_per_file:
+            if not inserted and needles_here and cur_len >= chars_per_file // 2:
+                for nname, nval in needles_here:
+                    nline = (
+                        f"# IMPORTANT_RECORD {nname.upper()} = \"{nval}\" "
+                        f"(authoritative deployment parameter in shard_{fidx}.py)\n"
+                    )
+                    lines.append(nline)
+                    cur_len += len(nline)
+                inserted = True
+            # Structured repetitive telemetry/boilerplate so KVzip query-agnostic compression engages cleanly
+            bline = (
+                f"def metric_agg_{fidx}_{block_idx % 8}(samples: list[int], weight: int = {(block_idx % 5) + 1}) -> int:\n"
+                f"    return sum((x * weight + {fidx * 13 + (block_idx % 7)}) & 0xFFFF for x in samples)\n"
+            )
+            lines.append(bline)
+            cur_len += len(bline)
+            block_idx += 1
+        if not inserted and needles_here:
+            for nname, nval in needles_here:
+                lines.append(f"# IMPORTANT_RECORD {nname.upper()} = \"{nval}\"\n")
+        body = "".join(lines)
+        files.append({"path": f"shard_{fidx}.py", "content": body})
+        full_chunks.append(f"\n--- FILE: shard_{fidx}.py ---\n{body}\n")
+
+    query = (
+        "From the repository shards above, report the exact values of "
+        "ALPHA_CODE, BETA_PORT, and GAMMA_OWNER in the format:\n"
+        "ALPHA_CODE=<val>\nBETA_PORT=<val>\nGAMMA_OWNER=<val>\n"
+        "Do not omit any characters."
+    )
+    return files, "".join(full_chunks) + "\n" + query
+
+
+def bench_kvzip_long_ctx(
+    args: argparse.Namespace,
+    server_bin: Path,
+    qwen4: Path | None,
+) -> dict[str, Any]:
+    """Live 24K-32K RULER/needle A/B: KVzip OFF vs KVzip ON (0.35) stacked with OSCAR2 + LeapQuant INT4."""
+    if not qwen4:
+        return {"skipped": "Qwen4 model not found"}
+
+    target_tokens = int(getattr(args, "kvzip_target_tokens", 24576))
+    ctx_size = max(32768, target_tokens + 2048)
+    files, full_needle_prompt = build_kvzip_needle_haystack(target_tokens)
+
+    srv_flags = [
+        "-m", str(qwen4),
+        "-ngl", "99",
+        "-fa", "on",
+        "-c", str(ctx_size),
+        "-b", "512",
+        "-ub", "128",
+        "-ctk", "oscar2",
+        "-ctv", "oscar2",
+        "--ctx-checkpoints", "4",
+    ]
+    if args.platform == "strix":
+        srv_flags = ["-dev", "KILN0", "-ot", "per_layer_token_embd=CPU", *srv_flags]
+    elif args.platform == "rdna4":
+        srv_flags = ["-dev", "KILN0", *srv_flags]
+
+    modes = [
+        (
+            "kvzip_off",
+            {
+                "LLAMA_STATEQUANT": "leap_int4",
+                "LLAMA_KVZIP_ENABLED": "0",
+            },
+        ),
+        (
+            "kvzip_on_0_35",
+            {
+                "LLAMA_STATEQUANT": "leap_int4",
+                "LLAMA_KVZIP_ENABLED": "1",
+                "LLAMA_KVZIP_MIN_TOKENS": "16384",
+                "LLAMA_KVZIP_KEEP_RATIO": "0.35",
+            },
+        ),
+    ]
+
+    runs: dict[str, Any] = {}
+    for label, env_extra in modes:
+        with ManagedServer(server_bin, srv_flags, env_extra=env_extra, ready_timeout=180) as srv:
+            st_pre, pre_resp, pre_wall_s = http_json(
+                f"{srv.url}/v1/contexts/prefill_files",
+                {"files": files, "compact_noise": False, "prime_deltanet": True},
+                timeout=300,
+            )
+            pre_dict = pre_resp if isinstance(pre_resp, dict) else {}
+
+            chat_res = chat_completion(
+                srv.url,
+                full_needle_prompt,
+                max_tokens=128,
+                timeout=300,
+            )
+            answer_text = chat_res.get("content_tail") or ""
+            per_needle = {
+                name: (val in answer_text)
+                for name, val, _ in KVZIP_NEEDLES
+            }
+            recalled = sum(int(hit) for hit in per_needle.values())
+
+            runs[label] = {
+                "prefill_status": st_pre,
+                "prefill_wall_s": round(pre_wall_s, 3),
+                "total_tokens": pre_dict.get("total_tokens"),
+                "total_pools": pre_dict.get("total_pools"),
+                "live_pools": pre_dict.get("live_pools"),
+                "kvzip_applied": pre_dict.get("kvzip_applied"),
+                "kvzip_kept_pools": pre_dict.get("kvzip_kept_pools"),
+                "kvzip_pruned_pools": pre_dict.get("kvzip_pruned_pools"),
+                "kvzip_ratio": pre_dict.get("kvzip_ratio"),
+                "kvzip_recon_cosine": pre_dict.get("kvzip_recon_cosine"),
+                "active_vram_bytes": pre_dict.get("active_vram_bytes"),
+                "hot_state_bytes": pre_dict.get("hot_state_bytes"),
+                "chat_ok": chat_res.get("ok"),
+                "ttft_ms": chat_res.get("prompt_ms"),
+                "decode_tps": chat_res.get("predicted_per_second"),
+                "chat_wall_s": chat_res.get("wall_s"),
+                "needle_recall": f"{recalled}/{len(KVZIP_NEEDLES)}",
+                "needle_recall_ratio": round(recalled / len(KVZIP_NEEDLES), 4),
+                "needles": per_needle,
+            }
+
+    off_r = runs.get("kvzip_off", {})
+    on_r = runs.get("kvzip_on_0_35", {})
+    off_pools = off_r.get("live_pools") or off_r.get("total_pools") or 0
+    on_pools = on_r.get("live_pools") or on_r.get("kvzip_kept_pools") or 0
+    off_ttft = off_r.get("ttft_ms") or 0.0
+    on_ttft = on_r.get("ttft_ms") or 0.0
+
+    return {
+        "target_tokens": target_tokens,
+        "ctx_size": ctx_size,
+        "stacked_config": "OSCAR2 + LeapQuant INT4",
+        "runs": runs,
+        "comparison": {
+            "pool_compression_ratio": round(off_pools / on_pools, 3) if (off_pools and on_pools) else None,
+            "ttft_speedup": round(off_ttft / on_ttft, 3) if (off_ttft and on_ttft) else None,
+            "recall_off": off_r.get("needle_recall"),
+            "recall_on": on_r.get("needle_recall"),
+        },
+    }
+
+
 def bench_track5_hybrid_cls(args: argparse.Namespace, server_bin: Path, qwen4: Path | None) -> dict[str, Any]:
     if not qwen4:
         return {"skipped": "Qwen4 model not found"}
@@ -595,8 +770,12 @@ def bench_track5_hybrid_cls(args: argparse.Namespace, server_bin: Path, qwen4: P
                 "recompute_ratio": resp.get("recompute_ratio") if isinstance(resp, dict) else None,
                 "recompute_tokens": resp.get("recompute_tokens") if isinstance(resp, dict) else None,
                 "deltanet_prefix_reuse_tokens": resp.get("deltanet_prefix_reuse_tokens") if isinstance(resp, dict) else None,
+                "deltanet_only_refresh_tokens": resp.get("deltanet_only_refresh_tokens") if isinstance(resp, dict) else None,
+                "primer_tokens_stripped": resp.get("primer_tokens_stripped") if isinstance(resp, dict) else None,
                 "epic_sinks_suppressed": resp.get("epic_sinks_suppressed") if isinstance(resp, dict) else None,
             }
+
+    out["kvzip_long_ctx"] = bench_kvzip_long_ctx(args, server_bin, qwen4)
 
     return out
 
@@ -625,6 +804,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--bin-dir", type=Path, default=Path("./build/bin"), help="Directory containing llama binaries")
     p.add_argument("--model-dir", type=Path, default=Path.home() / "models", help="Directory containing GGUF models")
     p.add_argument("--tracks", default="1,2,3,4,5,6,7", help="Comma-separated list of tracks to run (default: 1,2,3,4,5,6,7)")
+    p.add_argument("--kvzip-long-ctx", action="store_true", help="Run the 24K-32K KVzip + OSCAR2 + StateQuant RULER/needle A/B suite")
+    p.add_argument("--kvzip-target-tokens", type=int, default=24576, help="Target synthetic needle context length in tokens (24K-32K, default: 24576)")
     p.add_argument("--out", type=Path, required=True, help="Output JSON path")
     return p.parse_args()
 
@@ -702,6 +883,8 @@ def main() -> int:
         results["track4_agentic"] = bench_track4_agentic(args, server_bin, qwen4)
     if 5 in tracks:
         results["track5_hybrid_cls_v3"] = bench_track5_hybrid_cls(args, server_bin, qwen4)
+    elif args.kvzip_long_ctx:
+        results["kvzip_long_ctx"] = bench_kvzip_long_ctx(args, server_bin, qwen4)
     if 6 in tracks:
         results["track6_video_vision"] = bench_track6_video_vision(args.bin_dir)
     if 7 in tracks:

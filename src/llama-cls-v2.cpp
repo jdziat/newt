@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -1011,19 +1013,39 @@ void llama_cls_context_manager::set_gpu_compose_handler(gpu_compose_handler_t ha
     gpu_compose_handler_ = std::move(handler);
 }
 
+size_t llama_cls_context_manager::max_bundle_bytes() {
+    if (const char * raw = std::getenv("LLAMA_MAX_BUNDLE_MB")) {
+        if (raw[0] != '\0') {
+            char * end = nullptr;
+            const unsigned long long mb = std::strtoull(raw, &end, 10);
+            if (end && end != raw && *end == '\0' && mb >= 1ULL) {
+                const unsigned long long clamped = std::min<unsigned long long>(mb, 4096ULL);
+                return static_cast<size_t>(clamped) << 20;
+            }
+        }
+    }
+    return kMaxContextBundleBytes;
+}
+
 bool llama_cls_context_manager::compose_contexts_auto(
         const std::vector<std::string> & file_context_ids,
         float                            blend_ratio,
         bool                             is_hybrid_deltanet,
         llama_cls_context_info &    out_info,
         std::string &                    err) {
-    gpu_compose_handler_t handler;
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        handler = gpu_compose_handler_;
-    }
-    if (handler) {
-        return handler(file_context_ids, blend_ratio, is_hybrid_deltanet, out_info, err);
+    // True selective CacheBlend + EPIC + DeltaNet-only refresh runs directly when blend_ratio < 0.99,
+    // avoiding a full-tail brute-force GPU decode pass (which inflated recompute_ratio to 80-90%)
+    // and deduplicating __deltanet_primer_64__ spans across chunks 1..N-1.
+    // Only delegate to full-tail GPU decode when caller explicitly requests full recompute (blend_ratio >= 0.99).
+    if (blend_ratio >= 0.99f) {
+        gpu_compose_handler_t handler;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            handler = gpu_compose_handler_;
+        }
+        if (handler) {
+            return handler(file_context_ids, blend_ratio, is_hybrid_deltanet, out_info, err);
+        }
     }
     return compose_contexts(file_context_ids, blend_ratio, is_hybrid_deltanet, out_info, err);
 }
@@ -1043,6 +1065,7 @@ bool llama_cls_context_manager::compose_contexts(
         return false;
     }
 
+    const auto t0 = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mtx_);
 
     std::vector<llama_cacheblend_chunk_input> chunk_inputs;
@@ -1051,7 +1074,17 @@ bool llama_cls_context_manager::compose_contexts(
     std::vector<const ctx_record *> src_recs;
     src_recs.reserve(file_context_ids.size());
 
-    uint32_t eff_kpool = 64;
+    struct chunk_strip_info {
+        uint32_t stripped_tokens = 0;
+        uint32_t stripped_pools  = 0;
+    };
+    std::vector<chunk_strip_info> strip_infos(file_context_ids.size());
+
+    uint32_t eff_kpool              = 64;
+    bool     any_src_deltanet_prime = false;
+    uint32_t stripped_primer_tokens = 0;
+    bool     seen_primer_span       = false;
+
     for (size_t i = 0; i < file_context_ids.size(); ++i) {
         auto it = contexts_.find(file_context_ids[i]);
         if (it == contexts_.end()) {
@@ -1063,31 +1096,94 @@ bool llama_cls_context_manager::compose_contexts(
         if (i == 0 && src.info.kpool_size > 0) {
             eff_kpool = src.info.kpool_size;
         }
+        if (src.info.deltanet_primed) {
+            any_src_deltanet_prime = true;
+        }
+
+        // Deduplicate __deltanet_primer_64__: keep ONLY chunk 0's leading primer;
+        // strip redundant primer spans, tokens, and leading pools from chunks 1..N-1.
+        uint32_t strip_toks  = 0;
+        uint32_t strip_pools = 0;
+        std::string chunk_label;
+        uint32_t first_live_start = 0;
+        bool     found_first_live = false;
+
+        for (const auto & sp : src.info.files) {
+            if (sp.tombstoned) {
+                continue;
+            }
+            if (llama_cacheblend_is_primer_span(sp.path)) {
+                if (i == 0 && !seen_primer_span) {
+                    seen_primer_span = true;
+                    if (!found_first_live) {
+                        first_live_start = sp.token_start;
+                        found_first_live = true;
+                    }
+                    if (chunk_label.empty()) {
+                        chunk_label = sp.path;
+                    }
+                } else {
+                    const uint32_t sp_tok = !sp.tokens.empty()
+                            ? static_cast<uint32_t>(sp.tokens.size())
+                            : (sp.token_count > 0 ? sp.token_count : sp.token_est);
+                    strip_toks  += sp_tok;
+                    strip_pools += std::max<uint32_t>(1u, sp.pool_count);
+                }
+                continue;
+            }
+            if (!found_first_live) {
+                first_live_start = sp.token_start;
+                found_first_live = true;
+            }
+            if (chunk_label.empty()) {
+                chunk_label = sp.path;
+            }
+        }
+        // Handle prefill_files(prime_deltanet=true) where pool 0 was reserved for the primer
+        // without adding an explicit __deltanet_primer_64__ entry to src.info.files.
+        if (i == 0 && src.info.deltanet_primed) {
+            seen_primer_span = true;
+        } else if (i > 0 && strip_toks == 0 && strip_pools == 0 && src.info.deltanet_primed && seen_primer_span) {
+            // Check if pool 0 in src was a primer pool preceding the first file span
+            if (!src.info.files.empty() && src.info.files.front().pool_start > 0u) {
+                strip_pools = src.info.files.front().pool_start;
+                strip_toks  = src.info.files.front().token_start > 0u
+                        ? src.info.files.front().token_start
+                        : (strip_pools * std::max<uint32_t>(1u, src.info.kpool_size > 0 ? src.info.kpool_size : eff_kpool));
+            }
+        }
+
+        strip_infos[i].stripped_tokens = strip_toks;
+        strip_infos[i].stripped_pools  = strip_pools;
 
         llama_cacheblend_chunk_input ci;
         ci.context_id    = src.info.context_id;
-        ci.label         = src.info.files.empty() ? src.info.context_id : src.info.files.front().path;
+        ci.label         = chunk_label.empty() ? src.info.context_id : chunk_label;
         ci.segment_id    = src.info.segment_id;
-        // Original start position recorded during prefill (first live file span's token_start, or 0)
-        ci.old_start_pos = 0;
-        for (const auto & sp : src.info.files) {
-            if (!sp.tombstoned) {
-                ci.old_start_pos = sp.token_start;
-                break;
-            }
+        ci.old_start_pos = first_live_start;
+
+        if (!src.tokens.empty()) {
+            const size_t off = std::min<size_t>(strip_toks, src.tokens.size() > 1u ? (src.tokens.size() - 1u) : 0u);
+            stripped_primer_tokens += static_cast<uint32_t>(off);
+            ci.tokens.assign(src.tokens.begin() + static_cast<std::ptrdiff_t>(off), src.tokens.end());
+            ci.n_tokens = static_cast<uint32_t>(ci.tokens.size());
+        } else {
+            const uint32_t raw_tok = std::max<uint32_t>(1u, src.info.total_tokens > 0 ? src.info.total_tokens : src.info.total_tokens_est);
+            const uint32_t eff_strip = (strip_toks < raw_tok) ? strip_toks : 0u;
+            stripped_primer_tokens += eff_strip;
+            ci.n_tokens = std::max<uint32_t>(1u, raw_tok - eff_strip);
         }
-        ci.tokens     = src.tokens;
-        ci.n_tokens   = !src.tokens.empty()
-                ? static_cast<uint32_t>(src.tokens.size())
-                : std::max<uint32_t>(1u, src.info.total_tokens > 0 ? src.info.total_tokens : src.info.total_tokens_est);
+        const uint32_t raw_pools = std::max<uint32_t>(1u, src.info.live_pools > 0 ? src.info.live_pools : src.info.total_pools);
         ci.pool_start = 0;
-        ci.pool_count = std::max<uint32_t>(1u, src.info.live_pools > 0 ? src.info.live_pools : src.info.total_pools);
+        ci.pool_count = (strip_pools < raw_pools) ? (raw_pools - strip_pools) : 1u;
         chunk_inputs.push_back(std::move(ci));
     }
 
+    const bool eff_hybrid = is_hybrid_deltanet || any_src_deltanet_prime;
+
     llama_cacheblend_config cb_cfg;
     cb_cfg.blend_ratio        = blend_ratio;
-    cb_cfg.is_hybrid_deltanet = is_hybrid_deltanet;
+    cb_cfg.is_hybrid_deltanet = eff_hybrid;
     cb_cfg.kpool_size         = eff_kpool;
 
     llama_cacheblend_compose_result cb_res;
@@ -1099,27 +1195,33 @@ bool llama_cls_context_manager::compose_contexts(
     const std::string new_ctx_id = "ctx_" + std::to_string(next_ctx_num_++);
 
     ctx_record rec;
-    rec.info.context_id      = new_ctx_id;
-    rec.info.segment_id      = new_seg;
-    rec.info.kpool_size      = eff_kpool;
-    rec.info.deltanet_primed = is_hybrid_deltanet;
-    rec.info.is_composed     = true;
-    rec.info.mode            = is_hybrid_deltanet ? "cacheblend_epic_deltanet" : "cacheblend_epic";
-    rec.info.total_tokens    = cb_res.plan.total_tokens;
+    rec.info.context_id       = new_ctx_id;
+    rec.info.segment_id       = new_seg;
+    rec.info.kpool_size       = eff_kpool;
+    rec.info.native_kpool     = !src_recs.empty() && src_recs[0]->info.native_kpool;
+    rec.info.prefilled_on_gpu = !src_recs.empty() && src_recs[0]->info.prefilled_on_gpu;
+    rec.info.deltanet_primed  = eff_hybrid;
+    rec.info.is_composed      = true;
+    rec.info.mode             = eff_hybrid ? "cacheblend_epic_deltanet" : "cacheblend_epic";
+    rec.info.total_tokens     = cb_res.plan.total_tokens;
     rec.info.total_tokens_est = cb_res.plan.total_tokens;
-    rec.tokens               = std::move(cb_res.composed_tokens);
+    rec.tokens                = std::move(cb_res.composed_tokens);
 
     rec.info.compose_telemetry.chunks_stitched              = cb_res.plan.chunks_stitched;
     rec.info.compose_telemetry.recompute_tokens             = cb_res.plan.recompute_tokens;
     rec.info.compose_telemetry.recompute_ratio              = cb_res.plan.recompute_ratio;
     rec.info.compose_telemetry.deltanet_prefix_reuse_tokens = cb_res.plan.deltanet_prefix_reuse_tokens;
     rec.info.compose_telemetry.deltanet_tail_tokens         = cb_res.plan.deltanet_tail_tokens;
+    rec.info.compose_telemetry.deltanet_only_refresh_tokens = cb_res.plan.deltanet_only_refresh_tokens;
+    rec.info.compose_telemetry.primer_tokens_stripped       = stripped_primer_tokens + cb_res.plan.primer_tokens_stripped;
     rec.info.compose_telemetry.deltanet_chunkwise_refresh   = cb_res.plan.deltanet_chunkwise_refresh;
     rec.info.compose_telemetry.epic_sinks_suppressed        = cb_res.plan.epic_sinks_suppressed;
     rec.info.compose_telemetry.estimated_ttft_speedup       = cb_res.plan.estimated_ttft_speedup;
 
     // Stitch spans & RoPE-shifted / EPIC-suppressed pool signatures into the new immutable segment
     uint32_t cur_pool = 0;
+    uint32_t cur_tok  = 0;
+    bool     emitted_primer = false;
     std::vector<llama_hkv_l4_page_key> batch_keys;
     std::vector<std::vector<uint8_t>>       batch_pages;
 
@@ -1127,14 +1229,25 @@ bool llama_cls_context_manager::compose_contexts(
         const ctx_record & src = *src_recs[ci];
         const auto & cp        = cb_res.plan.chunks[ci];
 
-        const uint32_t src_pools = static_cast<uint32_t>(src.pool_signatures.size());
-        const uint32_t target_pools = std::max<uint32_t>(1u, src_pools > 0 ? src_pools : (cp.n_tokens + eff_kpool - 1u) / eff_kpool);
+        const uint32_t src_pools   = static_cast<uint32_t>(src.pool_signatures.size());
+        const uint32_t start_pool  = std::min<uint32_t>(strip_infos[ci].stripped_pools, src_pools);
+        const uint32_t avail_pools = src_pools > start_pool ? (src_pools - start_pool) : 0u;
+        const uint32_t target_pools = std::max<uint32_t>(1u, avail_pools > 0 ? avail_pools : (cp.n_tokens + eff_kpool - 1u) / eff_kpool);
 
         for (const auto & old_sp : src.info.files) {
             if (old_sp.tombstoned) continue;
+            if (llama_cacheblend_is_primer_span(old_sp.path)) {
+                if (ci > 0 || emitted_primer) {
+                    continue;
+                }
+                emitted_primer = true;
+            }
             llama_cls_file_span sp = old_sp;
             sp.pool_start  = cur_pool;
-            sp.token_start = cp.new_start_pos + (old_sp.token_start >= cp.old_start_pos ? (old_sp.token_start - cp.old_start_pos) : 0u);
+            sp.token_start = cur_tok;
+            const uint32_t sp_toks = sp.token_count > 0 ? sp.token_count
+                    : (!sp.tokens.empty() ? static_cast<uint32_t>(sp.tokens.size()) : sp.token_est);
+            cur_tok += sp_toks;
             uint32_t live_count = 0;
             const uint32_t old_cnt = std::max<uint32_t>(1u, old_sp.pool_count);
             for (uint32_t k = 0; k < old_cnt; ++k) {
@@ -1149,8 +1262,9 @@ bool llama_cls_context_manager::compose_contexts(
             rec.info.files.push_back(std::move(sp));
         }
 
-        // Copy & RoPE-shift each live pool signature from source context into the new segment
-        for (uint32_t p = 0; p < target_pools; ++p) {
+        // Copy & RoPE-shift each live non-stripped pool signature from source context into the new segment
+        for (uint32_t rel_p = 0; rel_p < target_pools; ++rel_p) {
+            const uint32_t p = start_pool + rel_p;
             if (p < src_pools && store_->is_tombstoned(src.info.segment_id, p)) {
                 continue;
             }
@@ -1165,7 +1279,7 @@ bool llama_cls_context_manager::compose_contexts(
             }
             // Apply EPIC LegoLink damping only to pools overlapping a suppressed boundary sink position.
             if (!cp.epic_suppressed_positions.empty()) {
-                const uint32_t pool_tok_lo = cp.new_start_pos + p * eff_kpool;
+                const uint32_t pool_tok_lo = cp.new_start_pos + rel_p * eff_kpool;
                 const uint32_t pool_tok_hi = pool_tok_lo + eff_kpool;
                 bool has_sink_in_pool = false;
                 for (uint32_t sink_pos : cp.epic_suppressed_positions) {
@@ -1200,9 +1314,15 @@ bool llama_cls_context_manager::compose_contexts(
     // Auto-engage KVzip if composed context >= min_tokens
     apply_kvzip_locked(rec);
 
-    // Persist single-read hot_state.bin v2 snapshot for the composed segment
+    // Persist single-read hot_state.bin v2 snapshot for the composed segment,
+    // preserving chunk 0's GPU hot_state baseline when available.
     llama_hkv_l4_hot_state hs;
+    if (!src_recs.empty()) {
+        std::string load_err;
+        store_->load_hot_state(src_recs[0]->info.segment_id, hs, load_err);
+    }
     hs.segment_id       = new_seg;
+    hs.parent_segment_id = 0;
     hs.n_tokens         = rec.info.total_tokens;
     hs.n_pools          = rec.info.total_pools;
     hs.page_dtype       = store_->get_config().page_dtype;
@@ -1213,7 +1333,9 @@ bool llama_cls_context_manager::compose_contexts(
                 (unsigned long long) new_seg, new_ctx_id.c_str(), save_err.c_str());
     }
 
+    rec.info.hot_state_bytes   = hs.deltanet_ssm.size();
     rec.info.active_vram_bytes = store_->get_stats().l2_active_vram_bytes;
+    rec.info.gpu_prefill_ms    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     out_info = rec.info;
     contexts_[new_ctx_id] = std::move(rec);
     return true;
@@ -1229,7 +1351,28 @@ bool llama_cls_context_manager::register_gpu_composed_context(
         const llama_cls_compose_telemetry &      compose_telemetry,
         llama_cls_context_info &                 out_info,
         std::string &                                 err) {
-    if (!register_gpu_context(spans, all_tokens, gpu_state_bytes, kpool_size, native_kpool,
+    // Deduplicate redundant __deltanet_primer_64__ spans so at most one leading primer is recorded.
+    std::vector<llama_cls_file_span> dedup_spans;
+    dedup_spans.reserve(spans.size());
+    bool seen_primer = false;
+    uint32_t cur_pool = 0;
+    uint32_t cur_tok  = 0;
+    for (const auto & sp : spans) {
+        if (llama_cacheblend_is_primer_span(sp.path)) {
+            if (seen_primer) {
+                continue;
+            }
+            seen_primer = true;
+        }
+        llama_cls_file_span copy = sp;
+        copy.pool_start  = cur_pool;
+        copy.token_start = cur_tok;
+        cur_pool += std::max<uint32_t>(1u, copy.pool_count);
+        cur_tok  += copy.token_count > 0 ? copy.token_count : copy.token_est;
+        dedup_spans.push_back(std::move(copy));
+    }
+
+    if (!register_gpu_context(dedup_spans, all_tokens, gpu_state_bytes, kpool_size, native_kpool,
                               /*compact_noise=*/false, /*prime_deltanet=*/compose_telemetry.deltanet_chunkwise_refresh,
                               gpu_compose_ms, out_info, err)) {
         return false;
@@ -1374,8 +1517,9 @@ bool llama_cls_context_manager::export_context_bundle(
         }
     }
 
-    if (buf.size() + sizeof(uint32_t) > kMaxContextBundleBytes) {
-        err = "exported context bundle exceeds 256 MiB hard cap";
+    const size_t max_bytes = max_bundle_bytes();
+    if (buf.size() + sizeof(uint32_t) > max_bytes) {
+        err = "exported context bundle exceeds " + std::to_string(max_bytes >> 20) + " MiB cap";
         return false;
     }
 
@@ -1396,8 +1540,9 @@ bool llama_cls_context_manager::import_context_bundle(
         err = "bundle: empty or truncated payload";
         return false;
     }
-    if (nbytes > kMaxContextBundleBytes) {
-        err = "bundle: payload exceeds 256 MiB hard cap";
+    const size_t max_bytes = max_bundle_bytes();
+    if (nbytes > max_bytes) {
+        err = "bundle: payload exceeds " + std::to_string(max_bytes >> 20) + " MiB cap";
         return false;
     }
 

@@ -7,8 +7,33 @@
 #include "ggml-cuda/convert.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 constexpr int gdn_cols_per_warp = 4;
+
+static inline int gdn_statequant_env_mode() {
+    const char * v = std::getenv("LLAMA_STATEQUANT");
+    if (!v || v[0] == '\0') return 0;
+    if (std::strcmp(v, "damp_int8") == 0 || std::strcmp(v, "damp") == 0 ||
+        std::strcmp(v, "int8") == 0 || std::strcmp(v, "1") == 0) {
+        return 1;
+    }
+    if (std::strcmp(v, "leap_int4") == 0 || std::strcmp(v, "leap") == 0 ||
+        std::strcmp(v, "int4") == 0 || std::strcmp(v, "2") == 0) {
+        return 2;
+    }
+    return 0;
+}
+
+template <int width>
+static __device__ __forceinline__ float gdn_warp_reduce_max(float x) {
+#pragma unroll
+    for (int offset = width / 2; offset > 0; offset >>= 1) {
+        x = fmaxf(x, ggml_cuda_shfl_xor(x, offset, width));
+    }
+    return x;
+}
 
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
 struct gdn_replay_args {
@@ -47,7 +72,8 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
 
 // T: type of q, k and v
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
+// sq_mode: 0 = FP32 (off), 1 = fused in-register DAMP INT8, 2 = fused in-register LeapQuant INT4
+template <typename T, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false, int sq_mode = 0>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const T *     q,
                                      const T *     k,
@@ -113,6 +139,45 @@ gated_delta_net_cuda(const T *     q,
     for (int r = 0; r < rows_per_lane; r++) {
         const int i = r * lanes_per_col + lane_in_col;
         s_shard[r]  = curr_state[i];
+    }
+
+    // Fused in-register StateQuant input quantization (0 extra kernel launches, 0 pool allocs, 0 extra HBM traffic)
+    if constexpr (sq_mode == 1) {
+        float amax_in = 0.0f;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            amax_in = fmaxf(amax_in, fabsf(s_shard[r]));
+        }
+        amax_in = gdn_warp_reduce_max<lanes_per_col>(amax_in);
+        const float sc_in  = __half2float(__float2half_rn(amax_in * (1.0f / 127.0f)));
+        const float inv_in = (sc_in > 0.0f) ? (1.0f / sc_in) : 0.0f;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int qi = __float2int_rn(fminf(fmaxf(s_shard[r] * inv_in, -127.0f), 127.0f));
+            s_shard[r]   = static_cast<float>(qi) * sc_in;
+        }
+    } else if constexpr (sq_mode == 2) {
+        constexpr int elems_per_group = 32;
+        constexpr int r_per_group     = elems_per_group / lanes_per_col;
+        static_assert(rows_per_lane % r_per_group == 0, "rows_per_lane must divide cleanly into group-32 blocks");
+        constexpr int n_groups        = rows_per_lane / r_per_group;
+#pragma unroll
+        for (int g = 0; g < n_groups; ++g) {
+            float amax_g = 0.0f;
+#pragma unroll
+            for (int rg = 0; rg < r_per_group; ++rg) {
+                amax_g = fmaxf(amax_g, fabsf(s_shard[g * r_per_group + rg]));
+            }
+            amax_g = gdn_warp_reduce_max<lanes_per_col>(amax_g);
+            const float sc_g  = __half2float(__float2half_rn(amax_g * (1.0f / 7.0f)));
+            const float inv_g = (sc_g > 0.0f) ? (1.0f / sc_g) : 0.0f;
+#pragma unroll
+            for (int rg = 0; rg < r_per_group; ++rg) {
+                const int idx = g * r_per_group + rg;
+                const int qi  = __float2int_rn(fminf(fmaxf(s_shard[idx] * inv_g, -7.0f), 7.0f));
+                s_shard[idx]  = static_cast<float>(qi) * sc_g;
+            }
+        }
     }
 
     if constexpr (replay) {
@@ -313,6 +378,21 @@ gated_delta_net_cuda(const T *     q,
         if (replay && rep.keep) {
             return;
         }
+        if constexpr (sq_mode == 1) {
+            float amax_out = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                amax_out = fmaxf(amax_out, fabsf(s_shard[r]));
+            }
+            amax_out = gdn_warp_reduce_max<lanes_per_col>(amax_out);
+            const float sc_out  = __half2float(__float2half_rn(amax_out * (1.0f / 127.0f)));
+            const float inv_out = (sc_out > 0.0f) ? (1.0f / sc_out) : 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int qo = __float2int_rn(fminf(fmaxf(s_shard[r] * inv_out, -127.0f), 127.0f));
+                s_shard[r]   = static_cast<float>(qo) * sc_out;
+            }
+        }
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
             const int i          = r * lanes_per_col + lane_in_col;
@@ -353,11 +433,59 @@ static void launch_gated_delta_net(
     if constexpr (!KDA && !keep_rs_t && std::is_same_v<T, float>) {
         if (prologue) {
             GGML_ASSERT(S_v == 128);
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
+            const int sq_mode = (!replay && n_tokens == 1 && n_seqs == 1) ? gdn_statequant_env_mode() : 0;
+            if (sq_mode == 1) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true, 1>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                return;
+            }
+            if (sq_mode == 2) {
+                ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true, 2>, launch_params,
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                return;
+            }
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true, 0>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
             return;
+        }
+        if constexpr (!replay) {
+            if (n_tokens == 1 && n_seqs == 1 && (S_v == 64 || S_v == 128)) {
+                const int sq_mode = gdn_statequant_env_mode();
+                if (sq_mode == 1) {
+                    if (S_v == 64) {
+                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, false, false, false, gdn_cols_per_warp, false, 1>, launch_params,
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                            n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                    } else {
+                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, false, gdn_cols_per_warp, false, 1>, launch_params,
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                            n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                    }
+                    return;
+                }
+                if (sq_mode == 2) {
+                    if (S_v == 64) {
+                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, false, false, false, gdn_cols_per_warp, false, 2>, launch_params,
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                            n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                    } else {
+                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, false, gdn_cols_per_warp, false, 2>, launch_params,
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                            n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                    }
+                    return;
+                }
+            }
         }
     }
     GGML_ASSERT(!prologue);
