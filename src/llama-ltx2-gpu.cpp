@@ -285,146 +285,46 @@ bool ltx2_gpu_stage_on_cpu(const char * key) {
 // ltx2_gpu_prepare_streamed and ltx2_audio_would_use_gpu cannot drift apart on
 // it.
 //
-// THIS COMMENT USED TO SAY "one place" AND BE WRONG. The audio chain had a
-// SECOND, older host-pin -- aud_cuda_concat_would_break in
-// llama-ltx2-audio.cpp -- evaluated at its own call site and invisible
-// here. The consequence was not a wrong render (both pins produced the correct
-// CPU path) but a BLIND TEST: ltx2_audio_would_use_gpu asked only this function,
-// so on the CUDA fleet host it answered "yes, the chain is accelerated" while
-// the chain in fact ran host-side. test_audio_decode_backend_parity then
-// compared the CPU against itself and reported a green pass having measured
-// nothing -- exactly the blindness the skip-with-reason was added to remove,
-// fixed on Vulkan and still live on CUDA. Both reasons now live here.
-//
-// ---- reason 1: the audio chain on the CUDA family, on a kernel limit --------
-//
-// ggml-cuda's CONCAT launches one grid row per output row and the grid's y/z
-// dimensions cap at 65535. A long clip's audio concat exceeds that, and the
-// launch fails:
-//
-//     ggml_cuda_compute_forward: CONCAT failed
-//     CUDA error: invalid argument
-//
-// A CUDA error is a GGML_ABORT, so ltx2_gpu_run's per-graph CPU fallback never
-// runs -- the process dies. That killed the first two 60-second renders on the
-// Blackwell box, both times immediately after the video decode. There is no way
-// to try-and-recover, so the decision has to be made before the launch. Every
-// backend built from ggml-cuda's sources shares concat.cu and so shares the cap:
-// GGML_CUDA_NAME is "CUDA", "ROCm" or "MUSA" depending on the build
-// (ggml/include/ggml-cuda.h), and "HIP" is accepted for older registrations.
-//
-// The real fix belongs in ggml-cuda's CONCAT (fold the overflowing axis into
-// grid.x, which is 2^31-1) and is not attempted here.
-// LLAMA_LTX2_AUDIO_CUDA=1 forces it back on for anyone fixing the kernel.
-//
-// ---- reason 2: the audio chain on Vulkan, on numerics ----------------------
-//
-// THE AUDIO CHAIN IS KEPT HOST-SIDE ON VULKAN, ON NUMERICS, AND HERE IS THE
-// MEASUREMENT.
-//
-// Adding the missing BF16->F32 copy kernel to ggml-vulkan (this branch) took the
-// audio graphs from 56-558 refused nodes each -- with the refusals dragging much
-// of the chain onto the CPU -- to zero. That is the right fix and it stays. But
-// it also meant the accelerated audio path RAN for the first time, and
-// test_audio_decode_backend_parity immediately failed:
-//
-//     CPU vs accelerated: mel 2.111e-03, pcm16 6.905e-04, pcm48 4.013e-03
-//                                                   (bar 1.0e-03)
-//
-// The bar is not a fitted number and is not being moved: that check's own
-// comment records that it exists because an earlier offload moved pcm16 by
-// 6.6e-05, and the response then was to pin the REFERENCE check to the CPU
-// rather than loosen anything. mel at 2.1e-03 is ten times the 2.0e-04 the mel's
-// own PyTorch golden is held to, so the accelerated mel would fail that golden.
-//
-// THE OP IS MUL_MAT, AND THE PREVIOUS ROUND'S REFUTATION OF IT WAS VACUOUS.
-//
-// That round concluded "it is NOT the coopmat fp16 accumulator -- with
-// GGML_VK_DISABLE_COOPMAT=1 the three numbers are BIT-IDENTICAL, so the
-// divergent op is not a matmul". The premise is true and the conclusion does not
-// follow: coopmat is not selected for this graph in EITHER configuration, so
-// turning it off was never capable of changing the answer. It ruled out nothing.
-//
-// Bisected per node (LLAMA_LTX2_BISECT=audio, see ltx2_gpu_census_graph's
-// neighbour ltx2_bisect_run) against the CPU, and then each divergent node
-// against a FLOAT64 recomputation of the same operands -- because CPU-vs-GPU
-// alone cannot distinguish a broken kernel from ordinary reassociation, and a
-// third, more accurate opinion can:
-//
-//   node 32 MUL_MAT  K=4608  max|gpu-ref| 1.153e-03   max|cpu-ref| 9.868e-06
-//   node 85 MUL_MAT  K=2304  max|gpu-ref| 2.168e-05   max|cpu-ref| 2.369e-08
-//   node 84 MUL_MAT  K=768   max|gpu-ref| 1.009e-05   max|cpu-ref| 1.057e-08
-//
-// The CPU sits at ~1 ULP of F32. The device sits 117x to 954x further out, at
-// ~600 ULP. Everything downstream -- the SILUs, the SIN in the bandwidth
-// extender, the CONTs -- merely inherits it; each was checked and none adds
-// error of its own.
-//
-// CAUSE: ggml-vulkan compiles the F32 x F32 matmul (mul_mm.comp, pipeline
-// `matmul_f32_f32`) with FLOAT_TYPE = float16_t on any device advertising fp16
-// (vulkan-shaders-gen.cpp, the FLOAT_TYPE lambda: `if (coopmat2 || fp16) return
-// "float16_t"`). Both operands are staged through fp16 before an fp32
-// accumulate, so an all-F32 graph silently gets ~1e-3 relative products. And
-// ggml_vk_get_mul_mat_mat_pipeline returns `pipeline_matmul_f32` for F32 x F32
-// BEFORE it looks at `prec`, so ggml_mul_mat_set_prec(GGML_PREC_F32) cannot ask
-// for the accurate result -- there is no full-precision F32 pipeline registered
-// on an fp16 device to ask for.
-//
-// PROOF, and the reason the bar was right all along: with GGML_VK_DISABLE_F16=1
-// -- which forces the `_fp32` shader variants that are already compiled and
-// otherwise only wired up on non-fp16 devices -- the same chain gives
-//
-//     mel 5.245e-06, pcm16 1.051e-06, pcm48 1.080e-06   (bar 1.0e-03)
-//
-// i.e. test_audio_decode_backend_parity PASSES at its ORIGINAL tolerance,
-// 400x-3700x better. The bar was never too tight; the matmul was wrong.
-//
-// WHY THE PIN STAYS ANYWAY. GGML_VK_DISABLE_F16=1 is a whole-device switch: it
-// would take fp16 off the LLM decode and the DiT on the same host to buy an
-// audio chain worth 1.3-1.9% of a render. The proportionate fix is upstream --
-// register the existing matmul_f32_f32_fp32 shader alongside the fp16 one and
-// honour GGML_PREC_F32 for F32 x F32 -- and until that exists the shipped path
-// is the validated one. LLAMA_LTX2_AUDIO_ON_GPU=1 takes it back for anyone
-// measuring the fix.
+// The audio chain runs on the GPU by default across Vulkan, CUDA, Metal, and
+// ROCm/HIP:
+//   - Vulkan exact F32 parity is guaranteed per-node via
+//     ggml_mul_mat_set_exact(t, true) (dispatching matmul_f32_f32_exact) and
+//     F32 im2col across all audio VAE / BigVGAN / STFT / BWE convs.
+//   - CUDA-family CONCAT grid safety is guaranteed by 4D [1,W,H,C] / [2W,1,H,C]
+//     aud_upsample_2x shapes (no H*C > 65535 dim) plus strided concat.cu.
+//   - Explicit CPU fallback / A-B benchmarking overrides:
+//       LLAMA_LTX2_AUDIO_CPU=1
+//       LLAMA_LTX2_AUDIO_ON_GPU=0
+//       LLAMA_LTX2_CPU_STAGES=audio
+//       LLAMA_LTX2_DEVICE=CPU
 static bool ltx2_stage_forced_to_cpu(const char * key, const char * label) {
     if (ltx2_gpu_stage_on_cpu(key)) {
         fprintf(stderr, "ltx2: LLAMA_LTX2_CPU_STAGES pins the %s to the CPU\n", label);
         return true;
     }
     if (key && !strcmp(key, "audio")) {
-        const char * opt = getenv("LLAMA_LTX2_AUDIO_ON_GPU");
-        const bool forced_on = opt && opt[0] && opt[0] != '0';
-        ggml_backend_dev_t d = ltx2_pick_device();
-        const char * dev = d ? ggml_backend_dev_name(d) : "";
-
-        // Reason 1: the CUDA-family CONCAT grid cap. NOT overridable by
-        // LLAMA_LTX2_AUDIO_ON_GPU, deliberately: that env is the numerics
-        // override, and this pin is the difference between a CPU render and a
-        // dead process. Its own escape hatch is LLAMA_LTX2_AUDIO_CUDA.
-        if (d && !getenv("LLAMA_LTX2_AUDIO_CUDA")) {
-            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
-            const char * nm = reg ? ggml_backend_reg_name(reg) : "";
-            if (!strcmp(nm, "CUDA") || !strcmp(nm, "ROCm") ||
-                !strcmp(nm, "HIP")  || !strcmp(nm, "MUSA")) {
-                static bool said = false;
-                if (!said) {
-                    said = true;
-                    fprintf(stderr, "ltx2: the %s stays on the CPU on %s -- its CONCAT grid "
-                                    "dimension overflows 65535 on a long clip and a CUDA error "
-                                    "aborts the process; set LLAMA_LTX2_AUDIO_CUDA=1 to "
-                                    "override\n", label, nm);
-                }
-                return true;
-            }
-        }
-
-        // Reason 2: the Vulkan numerics divergence.
-        if (forced_on) { return false; }
-        if (d && !strncmp(dev, "Vulkan", 6)) {
-            fprintf(stderr, "ltx2: the %s stays on the CPU on Vulkan -- the accelerated chain "
-                            "diverges from it by mel 2.1e-03 / pcm48 4.0e-03 against a 1.0e-03 "
-                            "bar (LLAMA_LTX2_AUDIO_ON_GPU=1 overrides)\n", label);
+        const char * cpu_env = getenv("LLAMA_LTX2_AUDIO_CPU");
+        if (cpu_env && cpu_env[0] && cpu_env[0] != '0') {
+            fprintf(stderr, "ltx2: LLAMA_LTX2_AUDIO_CPU=%s pins the %s to the CPU\n",
+                    cpu_env, label);
             return true;
+        }
+        const char * gpu_env = getenv("LLAMA_LTX2_AUDIO_ON_GPU");
+        if (gpu_env && gpu_env[0] == '0' && gpu_env[1] == '\0') {
+            fprintf(stderr, "ltx2: LLAMA_LTX2_AUDIO_ON_GPU=0 pins the %s to the CPU\n", label);
+            return true;
+        }
+        const bool force_gpu = (gpu_env && gpu_env[0] && gpu_env[0] != '0');
+        if (!force_gpu) {
+            if (ggml_backend_dev_t dev = ltx2_pick_device()) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                const char * rname = reg ? ggml_backend_reg_name(reg) : nullptr;
+                if (rname && !strcmp(rname, "KILN")) {
+                    // KILN lacks IM2COL/COL2IM_1D/SIN required by the audio VAE and vocoder.
+                    fprintf(stderr, "ltx2: KILN lacks audio conv/sin ops; pinning the %s to the CPU\n", label);
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -1117,6 +1017,11 @@ bool ltx2_gpu_run(struct ltx2_gpu_state & g,
         ggml_backend_sched_new(bes, nullptr, 2, (size_t) ggml_graph_n_nodes(gf) + 512, false, false);
     if (sched) {
         if (profiling) { ggml_backend_sched_set_eval_callback(sched, ltx2_prof_cb, &prof); }
+        for (const auto & in : inputs) {
+            if (in.first) {
+                ggml_backend_sched_set_tensor_backend(sched, in.first, g.gpu);
+            }
+        }
         if (ggml_backend_sched_alloc_graph(sched, gf)) {
             for (const auto & in : inputs) {
                 if (in.first && in.second) {
