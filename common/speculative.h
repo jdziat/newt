@@ -5,6 +5,8 @@
 #include "llama-judi-verify.h"
 #include "llama-lowrank-head.h"
 #include "llama-pearl-spec.h"
+#include "llama-saguaro.h"
+#include "llama-jetspec.h"
 #include "llama-suffix-tree.h"
 #include "common.h"
 
@@ -379,6 +381,56 @@ bool                       common_speculative_spmoe_prefetch_hints(
         int32_t                      current_layer,
         const llama_tokens         & draft_tokens,
         llama_spmoe_prefetch_hints * out_hints);
+
+// Saguaro Async Speculative Speculative Decoding (arXiv:2603.03251) controls (LLAMA_SAGUARO=1)
+bool common_speculative_saguaro_is_enabled(const common_speculative * spec);
+
+bool common_speculative_saguaro_lookup(
+        common_speculative             * spec,
+        llama_seq_id                     seq_id,
+        const llama_tokens             & prefix,
+        int32_t                          verified_len,
+        llama_token                      accepted_last_token,
+        llama_tokens                   & out_tokens,
+        common_speculative_verify_tree * out_tree = nullptr);
+
+bool common_speculative_saguaro_prefetch_async(
+        common_speculative                               * spec,
+        llama_seq_id                                       seq_id,
+        const llama_tokens                               & prefix,
+        const llama_tokens                               & current_draft,
+        const std::vector<std::vector<llama_token_data>> * draft_q = nullptr);
+
+bool common_speculative_saguaro_stats(
+        const common_speculative * spec,
+        llama_saguaro_stats * out_stats);
+
+// JetSpec++ Causal Parallel Tree Drafter (arXiv:2606.18394, 2610.19792) controls
+bool common_speculative_attach_jetspec(
+        common_speculative       * spec,
+        llama_jetspec_model * model,
+        bool                       take_ownership = false);
+
+bool common_speculative_has_jetspec(const common_speculative * spec);
+
+bool common_speculative_jetspec_draft_tree(
+        common_speculative             * spec,
+        llama_seq_id                     seq_id,
+        llama_token                      id_last,
+        const float                    * hidden_in,
+        bool                             is_prefused,
+        int32_t                          max_nodes,
+        common_speculative_verify_tree & out_tree,
+        std::vector<float>             * out_cum_probs     = nullptr,
+        float                          * out_unref_entropy = nullptr,
+        float                          * out_ref_entropy   = nullptr);
+
+bool common_speculative_jetspec_verify_tree_lossless(
+        const common_speculative_verify_tree & tree,
+        const float                          * target_logits_per_node,
+        int32_t                                n_vocab,
+        llama_tokens                         & out_accepted_tokens,
+        std::vector<int32_t>                 * out_accepted_nodes = nullptr);
 
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }

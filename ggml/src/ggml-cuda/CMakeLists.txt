@@ -122,7 +122,8 @@ if (CUDAToolkit_FOUND)
         "${CMAKE_CURRENT_SOURCE_DIR}/nvfp4-moe.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/moe-megakernel.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/mmvq-pq4_2.cuh"
-        "${CMAKE_CURRENT_SOURCE_DIR}/sageattn3-fp4.cuh")
+        "${CMAKE_CURRENT_SOURCE_DIR}/sageattn3-fp4.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/dspark-megakernel.cuh")
     list(REMOVE_DUPLICATES GGML_HEADERS_CUDA)
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
@@ -136,7 +137,8 @@ if (CUDAToolkit_FOUND)
         "${CMAKE_CURRENT_SOURCE_DIR}/moe-megakernel.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/mmvq-pq4_2.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/statequant-gdn.cu"
-        "${CMAKE_CURRENT_SOURCE_DIR}/sageattn3-fp4.cu")
+        "${CMAKE_CURRENT_SOURCE_DIR}/sageattn3-fp4.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/dspark-megakernel.cu")
     list(REMOVE_DUPLICATES GGML_SOURCES_CUDA)
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})

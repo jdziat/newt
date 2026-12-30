@@ -78,6 +78,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-skip.cpp
     llama-ecospec.cpp
     llama-suffix-tree.cpp
+    llama-saguaro.cpp
     llama-judi-verify.cpp
     llama-lowrank-head.cpp
     llama-tp-overlap.cpp
@@ -143,7 +144,7 @@ set_source_files_properties(
     ${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
     models/deepseek4.cpp models/deepseek4-dspark.cpp models/glm-dsa.cpp
     models/inkling2-loop.cpp models/qwen4exp.cpp models/qwen35moe.cpp
-    models/zaya.cpp models/gemma4-iswa-landmark.cpp
+    models/zaya.cpp models/gemma4-iswa-landmark.cpp models/jetspec.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)

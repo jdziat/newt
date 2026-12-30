@@ -2740,3 +2740,19 @@ target_include_directories(test-posttrain-rlvr-v2 PRIVATE
 target_link_libraries(test-posttrain-rlvr-v2 PRIVATE llama ggml Threads::Threads)
 add_test(NAME test-posttrain-rlvr-v2 COMMAND $<TARGET_FILE:test-posttrain-rlvr-v2>)
 set_property(TEST test-posttrain-rlvr-v2 PROPERTY LABELS main)
+
+# test-saguaro-jetspec - Weights That Stay DSpark megakernel, Saguaro async SSD & JetSpec++ causal tree drafter
+add_executable(test-saguaro-jetspec test-saguaro-jetspec.cpp)
+target_compile_features(test-saguaro-jetspec PRIVATE cxx_std_17)
+target_include_directories(test-saguaro-jetspec PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/common)
+if (GGML_KILN)
+    target_compile_definitions(test-saguaro-jetspec PRIVATE GGML_USE_KILN)
+    target_include_directories(test-saguaro-jetspec PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-kiln)
+    target_link_libraries(test-saguaro-jetspec PRIVATE llama-common llama ggml kiln::asm kiln::ir Threads::Threads)
+else()
+    target_link_libraries(test-saguaro-jetspec PRIVATE llama-common llama ggml Threads::Threads)
+endif()
+add_test(NAME test-saguaro-jetspec COMMAND $<TARGET_FILE:test-saguaro-jetspec>)
+set_property(TEST test-saguaro-jetspec PROPERTY LABELS main)

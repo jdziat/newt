@@ -452,7 +452,6 @@ ggml_metal_kiln_apple_t ggml_metal_kiln_apple_init(void * mtl_device, void * mtl
     return NULL;
 }
 void ggml_metal_kiln_apple_free(ggml_metal_kiln_apple_t ctx) {
-    ggml_metal_statequant_release_pipelines();
     (void)ctx;
 }
 bool ggml_metal_kiln_apple_is_available(ggml_metal_device_t dev) { (void)dev; return false; }
@@ -530,12 +529,15 @@ static void ggml_metal_statequant_release_pipelines_locked(void) {
     if (g_sq_metal_dev)  { [g_sq_metal_dev  release]; g_sq_metal_dev  = nil; }
 }
 
+static void ggml_metal_dspark_mega_release_device(void * mtl_device);
+
 void ggml_metal_statequant_release_device(void * mtl_device) {
     pthread_mutex_lock(&g_sq_metal_mu);
     if (!mtl_device || g_sq_metal_dev == (id<MTLDevice>)mtl_device) {
         ggml_metal_statequant_release_pipelines_locked();
     }
     pthread_mutex_unlock(&g_sq_metal_mu);
+    ggml_metal_dspark_mega_release_device(mtl_device);
 }
 
 static bool sq_mtl_buf_ok(struct ggml_metal_buffer_id bid, size_t nbytes) {
@@ -851,4 +853,417 @@ bool ggml_metal_statequant_leap_int4_step(
     [enc dispatchThreadgroups:grid_size threadsPerThreadgroup:tg_size];
     [pso release];
     return true;
+}
+
+// =============================================================================
+// SIP-Safe Metal 4 Weights-That-Stay Persistent DSpark Vocab-Shard Megakernel
+// Loads embedded / precompiled dspark_megakernel.metal via public Metal APIs
+// with strict MRR (non-ARC) retain/release discipline and zero Xcode dep.
+// =============================================================================
+
+#if defined(GGML_METAL_EMBED_LIBRARY)
+extern const char ggml_metallib_dspark_megakernel_start[];
+extern const char ggml_metallib_dspark_megakernel_end[];
+#endif
+
+struct ggml_metal_dspark_mega_kargs {
+    uint32_t n_blocks;
+    uint32_t n_steps;
+    uint32_t n_vocab;
+    uint32_t n_vocab_in;
+    uint32_t rank;
+    uint32_t n_embd;
+    uint32_t n_joint;
+    uint32_t flags;
+    float    softcap;
+    float    p_min;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+static pthread_mutex_t             g_dspark_mtl_mu  = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLDevice>               g_dspark_mtl_dev = nil;
+static id<MTLComputePipelineState> g_dspark_mtl_pso = nil;
+
+static void ggml_metal_dspark_mega_release_pipelines_locked(void) {
+    if (g_dspark_mtl_pso) { [g_dspark_mtl_pso release]; g_dspark_mtl_pso = nil; }
+    if (g_dspark_mtl_dev) { [g_dspark_mtl_dev release]; g_dspark_mtl_dev = nil; }
+}
+
+static void ggml_metal_dspark_mega_release_device(void * mtl_device) {
+    pthread_mutex_lock(&g_dspark_mtl_mu);
+    if (!mtl_device || g_dspark_mtl_dev == (id<MTLDevice>)mtl_device) {
+        ggml_metal_dspark_mega_release_pipelines_locked();
+    }
+    pthread_mutex_unlock(&g_dspark_mtl_mu);
+}
+
+static id<MTLLibrary> ggml_metal_dspark_mega_load_library(id<MTLDevice> device) {
+    NSError * err = nil;
+
+    // 1. Precompiled default library in app bundle
+    id<MTLLibrary> lib = [device newDefaultLibrary];
+    if (lib) {
+        id<MTLFunction> probe = [lib newFunctionWithName:@"kernel_dspark_megakernel_walk_f32"];
+        if (probe) {
+            [probe release];
+            return lib;
+        }
+        [lib release];
+        lib = nil;
+    }
+
+    // 2. Precompiled default.metallib next to executable (zero Xcode runtime compile)
+    NSString * exe_dir = [[[NSProcessInfo processInfo] arguments][0] stringByDeletingLastPathComponent];
+    if (exe_dir && [exe_dir length] > 0) {
+        NSString * metallib_path = [exe_dir stringByAppendingPathComponent:@"default.metallib"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:metallib_path]) {
+            NSURL * url = [NSURL fileURLWithPath:metallib_path];
+            lib = [device newLibraryWithURL:url error:&err];
+            if (lib) {
+                id<MTLFunction> probe = [lib newFunctionWithName:@"kernel_dspark_megakernel_walk_f32"];
+                if (probe) {
+                    [probe release];
+                    return lib;
+                }
+                [lib release];
+                lib = nil;
+            }
+        }
+    }
+
+#if defined(GGML_METAL_EMBED_LIBRARY)
+    // 3. Embedded in-memory Metal library source (__DATA,__ggml_metallib)
+    const size_t src_len = (size_t)(ggml_metallib_dspark_megakernel_end - ggml_metallib_dspark_megakernel_start);
+    if (src_len > 0u) {
+        NSString * src = [[NSString alloc] initWithBytesNoCopy:(void *)ggml_metallib_dspark_megakernel_start
+                                                        length:src_len
+                                                      encoding:NSUTF8StringEncoding
+                                                  freeWhenDone:NO];
+        if (src) {
+            MTLCompileOptions * opts = [[MTLCompileOptions alloc] init];
+            opts.fastMathEnabled = YES;
+            lib = [device newLibraryWithSource:src options:opts error:&err];
+            [opts release];
+            [src release];
+            if (lib) {
+                return lib;
+            }
+            if (err) {
+                fprintf(stderr, "ggml_metal_dspark_mega: failed to compile embedded dspark_megakernel.metal: %s\n",
+                        [[err localizedDescription] UTF8String]);
+            }
+        }
+    }
+#endif
+
+    return nil;
+}
+
+static bool ggml_metal_dspark_mega_ensure_pipeline_locked(id<MTLDevice> device) {
+    if (!device) {
+        return false;
+    }
+    if (g_dspark_mtl_dev == device && g_dspark_mtl_pso != nil) {
+        return true;
+    }
+
+    ggml_metal_dspark_mega_release_pipelines_locked();
+
+    bool ok = false;
+    @autoreleasepool {
+        NSError * err = nil;
+        id<MTLLibrary> lib = ggml_metal_dspark_mega_load_library(device);
+        if (!lib) {
+            return false;
+        }
+        id<MTLFunction> fn = [lib newFunctionWithName:@"kernel_dspark_megakernel_walk_f32"];
+        id<MTLComputePipelineState> pso = fn ? [device newComputePipelineStateWithFunction:fn error:&err] : nil;
+        if (fn) {
+            [fn release];
+        }
+        [lib release];
+
+        if (pso) {
+            g_dspark_mtl_dev = [device retain];
+            g_dspark_mtl_pso = pso;
+            ok = true;
+        } else {
+            fprintf(stderr, "ggml-metal dspark-mega: failed to create pipeline state: %s\n",
+                    err ? [[err localizedDescription] UTF8String] : "missing kernel function");
+        }
+    }
+    return ok;
+}
+
+bool ggml_metal_dspark_megakernel_walk_encode(
+        void *                      mtl_device,
+        void *                      mtl_encoder,
+        struct ggml_metal_buffer_id bid_base_logits,
+        struct ggml_metal_buffer_id bid_w1,
+        struct ggml_metal_buffer_id bid_w2,
+        struct ggml_metal_buffer_id bid_w2_b,
+        struct ggml_metal_buffer_id bid_hidden,
+        struct ggml_metal_buffer_id bid_f_rnn,
+        struct ggml_metal_buffer_id bid_joint_proj,
+        struct ggml_metal_buffer_id bid_joint_proj_b,
+        struct ggml_metal_buffer_id bid_conf_inp,
+        struct ggml_metal_buffer_id bid_conf_proj,
+        struct ggml_metal_buffer_id bid_conf_proj_b,
+        struct ggml_metal_buffer_id bid_d2t,
+        struct ggml_metal_buffer_id bid_anchor,
+        struct ggml_metal_buffer_id bid_out_tokens,
+        struct ggml_metal_buffer_id bid_out_probs,
+        struct ggml_metal_buffer_id bid_out_confs,
+        struct ggml_metal_buffer_id bid_out_n_steps,
+        uint32_t                    n_blocks,
+        uint32_t                    n_steps,
+        uint32_t                    n_vocab,
+        uint32_t                    n_vocab_in,
+        uint32_t                    rank,
+        uint32_t                    n_embd,
+        uint32_t                    n_joint,
+        float                       softcap,
+        float                       p_min) {
+    if (!mtl_device || !mtl_encoder || n_blocks == 0u || n_steps == 0u ||
+        n_vocab == 0u || n_vocab_in == 0u || rank == 0u || rank > 512u) {
+        return false;
+    }
+
+    if (!sq_mtl_buf_ok(bid_base_logits, (size_t)n_blocks * n_steps * n_vocab * sizeof(float)) ||
+        !sq_mtl_buf_ok(bid_w1,          (size_t)n_vocab_in * rank * sizeof(float))            ||
+        !sq_mtl_buf_ok(bid_w2,          (size_t)n_vocab * rank * sizeof(float))               ||
+        !sq_mtl_buf_ok(bid_anchor,      (size_t)n_blocks * sizeof(int32_t))                   ||
+        !sq_mtl_buf_ok(bid_out_tokens,  (size_t)n_blocks * n_steps * sizeof(int32_t))         ||
+        !sq_mtl_buf_ok(bid_out_probs,   (size_t)n_blocks * n_steps * sizeof(float))           ||
+        !sq_mtl_buf_ok(bid_out_confs,   (size_t)n_blocks * n_steps * sizeof(float))           ||
+        !sq_mtl_buf_ok(bid_out_n_steps, (size_t)n_blocks * sizeof(int32_t))) {
+        return false;
+    }
+
+    id<MTLDevice> dev = (id<MTLDevice>)mtl_device;
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)mtl_encoder;
+
+    pthread_mutex_lock(&g_dspark_mtl_mu);
+    const bool ready = ggml_metal_dspark_mega_ensure_pipeline_locked(dev);
+    id<MTLComputePipelineState> pso = ready ? [g_dspark_mtl_pso retain] : nil;
+    pthread_mutex_unlock(&g_dspark_mtl_mu);
+
+    if (!pso) {
+        return false;
+    }
+
+    uint32_t flags = 0u;
+    if (bid_w2_b.metal != NULL)                                                   flags |= 1u;
+    if (bid_joint_proj.metal != NULL && bid_hidden.metal != NULL && n_joint > 0u) flags |= 2u;
+    if (bid_f_rnn.metal != NULL && n_embd > 0u)                                   flags |= 4u;
+    if (bid_conf_proj.metal != NULL && bid_conf_inp.metal != NULL && n_embd > 0u) flags |= 8u;
+    if (bid_d2t.metal != NULL)                                                    flags |= 16u;
+    if ((flags & 2u) && bid_joint_proj_b.metal != NULL)                           flags |= 32u;
+    if ((flags & 8u) && bid_conf_proj_b.metal != NULL)                            flags |= 64u;
+
+    struct ggml_metal_dspark_mega_kargs args = {
+        n_blocks, n_steps, n_vocab, n_vocab_in,
+        rank, n_embd, n_joint, flags,
+        softcap, p_min, 0u, 0u
+    };
+
+    id<MTLBuffer> fb = (id<MTLBuffer>)bid_w1.metal;
+    [enc setComputePipelineState:pso];
+    [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)bid_base_logits.metal offset:bid_base_logits.offs atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)bid_w1.metal          offset:bid_w1.offs          atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)bid_w2.metal          offset:bid_w2.offs          atIndex:3];
+    [enc setBuffer:(bid_w2_b.metal         ? (id<MTLBuffer>)bid_w2_b.metal         : fb) offset:(bid_w2_b.metal         ? bid_w2_b.offs         : 0) atIndex:4];
+    [enc setBuffer:(bid_hidden.metal       ? (id<MTLBuffer>)bid_hidden.metal       : fb) offset:(bid_hidden.metal       ? bid_hidden.offs       : 0) atIndex:5];
+    [enc setBuffer:(bid_f_rnn.metal        ? (id<MTLBuffer>)bid_f_rnn.metal        : fb) offset:(bid_f_rnn.metal        ? bid_f_rnn.offs        : 0) atIndex:6];
+    [enc setBuffer:(bid_joint_proj.metal   ? (id<MTLBuffer>)bid_joint_proj.metal   : fb) offset:(bid_joint_proj.metal   ? bid_joint_proj.offs   : 0) atIndex:7];
+    [enc setBuffer:(bid_joint_proj_b.metal ? (id<MTLBuffer>)bid_joint_proj_b.metal : fb) offset:(bid_joint_proj_b.metal ? bid_joint_proj_b.offs : 0) atIndex:8];
+    [enc setBuffer:(bid_conf_inp.metal     ? (id<MTLBuffer>)bid_conf_inp.metal     : fb) offset:(bid_conf_inp.metal     ? bid_conf_inp.offs     : 0) atIndex:9];
+    [enc setBuffer:(bid_conf_proj.metal    ? (id<MTLBuffer>)bid_conf_proj.metal    : fb) offset:(bid_conf_proj.metal    ? bid_conf_proj.offs    : 0) atIndex:10];
+    [enc setBuffer:(bid_conf_proj_b.metal  ? (id<MTLBuffer>)bid_conf_proj_b.metal  : fb) offset:(bid_conf_proj_b.metal  ? bid_conf_proj_b.offs  : 0) atIndex:11];
+    [enc setBuffer:(bid_d2t.metal          ? (id<MTLBuffer>)bid_d2t.metal          : fb) offset:(bid_d2t.metal          ? bid_d2t.offs          : 0) atIndex:12];
+    [enc setBuffer:(id<MTLBuffer>)bid_anchor.metal      offset:bid_anchor.offs      atIndex:13];
+    [enc setBuffer:(id<MTLBuffer>)bid_out_tokens.metal  offset:bid_out_tokens.offs  atIndex:14];
+    [enc setBuffer:(id<MTLBuffer>)bid_out_probs.metal   offset:bid_out_probs.offs   atIndex:15];
+    [enc setBuffer:(id<MTLBuffer>)bid_out_confs.metal   offset:bid_out_confs.offs   atIndex:16];
+    [enc setBuffer:(id<MTLBuffer>)bid_out_n_steps.metal offset:bid_out_n_steps.offs atIndex:17];
+
+    MTLSize tg_size   = MTLSizeMake(256, 1, 1);
+    MTLSize grid_size = MTLSizeMake(n_blocks, 1, 1);
+    [enc dispatchThreadgroups:grid_size threadsPerThreadgroup:tg_size];
+    [pso release];
+    return true;
+}
+
+// Plugin-safe host-buffer entry point exported via ggml_backend_metal_get_proc_address.
+struct ggml_metal_dspark_mega_params_abi {
+    const float   * base_logits;
+    const float   * w1;
+    const float   * w2;
+    const float   * w2_b;
+    const float   * hidden;
+    const float   * f_rnn;
+    const float   * joint_proj;
+    const float   * joint_proj_b;
+    const float   * conf_inp;
+    const float   * conf_proj;
+    const float   * conf_proj_b;
+    const int32_t * d2t;
+    const int32_t * anchor_tokens;
+    int32_t       * out_tokens;
+    float         * out_probs;
+    float         * out_confs;
+    int32_t       * out_n_steps;
+    int32_t         n_blocks;
+    int32_t         n_steps;
+    int32_t         n_vocab;
+    int32_t         n_vocab_in;
+    int32_t         rank;
+    int32_t         n_embd;
+    int32_t         n_joint;
+    float           softcap;
+    float           p_min;
+    void          * stream;
+};
+
+int ggml_metal_dspark_megakernel_walk_host(const void * raw_params) {
+    const struct ggml_metal_dspark_mega_params_abi * hp =
+        (const struct ggml_metal_dspark_mega_params_abi *)raw_params;
+    if (!hp || !hp->base_logits || !hp->w1 || !hp->w2 || !hp->anchor_tokens ||
+        !hp->out_tokens || !hp->out_probs || !hp->out_confs || !hp->out_n_steps) {
+        return -1;
+    }
+    if (hp->n_blocks <= 0 || hp->n_steps <= 0 || hp->n_vocab <= 0 ||
+        hp->n_vocab_in <= 0 || hp->rank <= 0 || hp->rank > 512) {
+        return -2;
+    }
+
+    int rc = -3;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            return -4;
+        }
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        if (!queue) {
+            [dev release];
+            return -5;
+        }
+
+        const size_t base_bytes   = (size_t)hp->n_blocks * (size_t)hp->n_steps * (size_t)hp->n_vocab * sizeof(float);
+        const size_t w1_bytes     = (size_t)hp->n_vocab_in * (size_t)hp->rank * sizeof(float);
+        const size_t w2_bytes     = (size_t)hp->n_vocab * (size_t)hp->rank * sizeof(float);
+        const size_t w2b_bytes    = hp->w2_b ? ((size_t)hp->n_vocab * sizeof(float)) : 0u;
+        const size_t hidden_bytes = (hp->hidden && hp->n_embd > 0)
+                ? ((size_t)hp->n_blocks * (size_t)hp->n_steps * (size_t)hp->n_embd * sizeof(float)) : 0u;
+        const size_t frnn_bytes   = (hp->f_rnn && hp->n_embd > 0)
+                ? ((size_t)hp->n_blocks * (size_t)hp->n_embd * sizeof(float)) : 0u;
+        const size_t jp_bytes     = (hp->joint_proj && hp->n_joint > 0)
+                ? ((size_t)3 * (size_t)hp->rank * (size_t)hp->n_joint * sizeof(float)) : 0u;
+        const size_t jpb_bytes    = (hp->joint_proj_b && jp_bytes > 0u)
+                ? ((size_t)3 * (size_t)hp->rank * sizeof(float)) : 0u;
+        const size_t cinp_bytes   = (hp->conf_inp && hp->conf_proj && hp->n_embd > 0)
+                ? ((size_t)hp->n_blocks * (size_t)hp->n_steps * (size_t)hp->n_embd * sizeof(float)) : 0u;
+        const size_t cproj_bytes  = (cinp_bytes > 0u)
+                ? ((size_t)(hp->n_embd + hp->rank) * sizeof(float)) : 0u;
+        const size_t cprojb_bytes = (cinp_bytes > 0u && hp->conf_proj_b) ? sizeof(float) : 0u;
+        const size_t d2t_bytes    = hp->d2t ? ((size_t)hp->n_vocab * sizeof(int32_t)) : 0u;
+        const size_t anchor_bytes = (size_t)hp->n_blocks * sizeof(int32_t);
+        const size_t otok_bytes   = (size_t)hp->n_blocks * (size_t)hp->n_steps * sizeof(int32_t);
+        const size_t oprob_bytes  = (size_t)hp->n_blocks * (size_t)hp->n_steps * sizeof(float);
+        const size_t onst_bytes   = (size_t)hp->n_blocks * sizeof(int32_t);
+
+        const MTLResourceOptions opt = MTLResourceStorageModeShared;
+        id<MTLBuffer> b_base   = [dev newBufferWithBytes:hp->base_logits   length:base_bytes   options:opt];
+        id<MTLBuffer> b_w1     = [dev newBufferWithBytes:hp->w1            length:w1_bytes     options:opt];
+        id<MTLBuffer> b_w2     = [dev newBufferWithBytes:hp->w2            length:w2_bytes     options:opt];
+        id<MTLBuffer> b_w2b    = w2b_bytes    ? [dev newBufferWithBytes:hp->w2_b         length:w2b_bytes    options:opt] : nil;
+        id<MTLBuffer> b_hidden = hidden_bytes ? [dev newBufferWithBytes:hp->hidden       length:hidden_bytes options:opt] : nil;
+        id<MTLBuffer> b_frnn   = frnn_bytes   ? [dev newBufferWithBytes:hp->f_rnn        length:frnn_bytes   options:opt] : nil;
+        id<MTLBuffer> b_jp     = jp_bytes     ? [dev newBufferWithBytes:hp->joint_proj   length:jp_bytes     options:opt] : nil;
+        id<MTLBuffer> b_jpb    = jpb_bytes    ? [dev newBufferWithBytes:hp->joint_proj_b length:jpb_bytes    options:opt] : nil;
+        id<MTLBuffer> b_cinp   = cinp_bytes   ? [dev newBufferWithBytes:hp->conf_inp     length:cinp_bytes   options:opt] : nil;
+        id<MTLBuffer> b_cproj  = cproj_bytes  ? [dev newBufferWithBytes:hp->conf_proj    length:cproj_bytes  options:opt] : nil;
+        id<MTLBuffer> b_cprojb = cprojb_bytes ? [dev newBufferWithBytes:hp->conf_proj_b  length:cprojb_bytes options:opt] : nil;
+        id<MTLBuffer> b_d2t    = d2t_bytes    ? [dev newBufferWithBytes:hp->d2t          length:d2t_bytes    options:opt] : nil;
+        id<MTLBuffer> b_anchor = [dev newBufferWithBytes:hp->anchor_tokens length:anchor_bytes options:opt];
+        id<MTLBuffer> b_otok   = [dev newBufferWithLength:otok_bytes  options:opt];
+        id<MTLBuffer> b_oprob  = [dev newBufferWithLength:oprob_bytes options:opt];
+        id<MTLBuffer> b_oconf  = [dev newBufferWithLength:oprob_bytes options:opt];
+        id<MTLBuffer> b_onst   = [dev newBufferWithLength:onst_bytes  options:opt];
+
+        const bool alloc_ok = b_base && b_w1 && b_w2 && b_anchor && b_otok && b_oprob && b_oconf && b_onst &&
+                              (!w2b_bytes || b_w2b) && (!hidden_bytes || b_hidden) && (!frnn_bytes || b_frnn) &&
+                              (!jp_bytes || b_jp) && (!jpb_bytes || b_jpb) && (!cinp_bytes || b_cinp) &&
+                              (!cproj_bytes || b_cproj) && (!cprojb_bytes || b_cprojb) && (!d2t_bytes || b_d2t);
+
+        if (alloc_ok) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+            if (enc) {
+                struct ggml_metal_buffer_id id_base   = { b_base,   0 };
+                struct ggml_metal_buffer_id id_w1     = { b_w1,     0 };
+                struct ggml_metal_buffer_id id_w2     = { b_w2,     0 };
+                struct ggml_metal_buffer_id id_w2b    = { b_w2b,    0 };
+                struct ggml_metal_buffer_id id_hidden = { b_hidden, 0 };
+                struct ggml_metal_buffer_id id_frnn   = { b_frnn,   0 };
+                struct ggml_metal_buffer_id id_jp     = { b_jp,     0 };
+                struct ggml_metal_buffer_id id_jpb    = { b_jpb,    0 };
+                struct ggml_metal_buffer_id id_cinp   = { b_cinp,   0 };
+                struct ggml_metal_buffer_id id_cproj  = { b_cproj,  0 };
+                struct ggml_metal_buffer_id id_cprojb = { b_cprojb, 0 };
+                struct ggml_metal_buffer_id id_d2t    = { b_d2t,    0 };
+                struct ggml_metal_buffer_id id_anchor = { b_anchor, 0 };
+                struct ggml_metal_buffer_id id_otok   = { b_otok,   0 };
+                struct ggml_metal_buffer_id id_oprob  = { b_oprob,  0 };
+                struct ggml_metal_buffer_id id_oconf  = { b_oconf,  0 };
+                struct ggml_metal_buffer_id id_onst   = { b_onst,   0 };
+
+                const bool encoded = ggml_metal_dspark_megakernel_walk_encode(
+                        (void *)dev, (void *)enc,
+                        id_base, id_w1, id_w2, id_w2b,
+                        id_hidden, id_frnn, id_jp, id_jpb,
+                        id_cinp, id_cproj, id_cprojb, id_d2t,
+                        id_anchor, id_otok, id_oprob, id_oconf, id_onst,
+                        (uint32_t)hp->n_blocks, (uint32_t)hp->n_steps,
+                        (uint32_t)hp->n_vocab,  (uint32_t)hp->n_vocab_in,
+                        (uint32_t)hp->rank,     (uint32_t)hp->n_embd,
+                        (uint32_t)hp->n_joint,  hp->softcap, hp->p_min);
+                [enc endEncoding];
+                if (encoded) {
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if ([cb status] == MTLCommandBufferStatusCompleted) {
+                        memcpy(hp->out_tokens,  [b_otok  contents], otok_bytes);
+                        memcpy(hp->out_probs,   [b_oprob contents], oprob_bytes);
+                        memcpy(hp->out_confs,   [b_oconf contents], oprob_bytes);
+                        memcpy(hp->out_n_steps, [b_onst  contents], onst_bytes);
+                        rc = 0;
+                    }
+                }
+            }
+        }
+
+        if (b_onst)   [b_onst   release];
+        if (b_oconf)  [b_oconf  release];
+        if (b_oprob)  [b_oprob  release];
+        if (b_otok)   [b_otok   release];
+        if (b_anchor) [b_anchor release];
+        if (b_d2t)    [b_d2t    release];
+        if (b_cprojb) [b_cprojb release];
+        if (b_cproj)  [b_cproj  release];
+        if (b_cinp)   [b_cinp   release];
+        if (b_jpb)    [b_jpb    release];
+        if (b_jp)     [b_jp     release];
+        if (b_frnn)   [b_frnn   release];
+        if (b_hidden) [b_hidden release];
+        if (b_w2b)    [b_w2b    release];
+        if (b_w2)     [b_w2     release];
+        if (b_w1)     [b_w1     release];
+        if (b_base)   [b_base   release];
+        [queue release];
+        [dev release];
+    }
+    return rc;
 }
