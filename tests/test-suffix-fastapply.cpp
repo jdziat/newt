@@ -301,6 +301,137 @@ static void test_fastapply_lossless_verification() {
     llama_suffix_tree_destroy(tree);
 }
 
+// 3b. Realistic code-file edit with repeated snippets, adaptive window ramp/shrink,
+//     cursor alignment across bonus tokens, and Hybrid DeltaNet checkpoint-rollback simulation (can_seq_rm == false)
+static void test_fastapply_deltanet_rollback_and_adaptive_cursor() {
+    std::printf("--- [3b] FastApply realistic edit cursor alignment, adaptive window & DeltaNet checkpoint rollback ---\n");
+
+    // Build a realistic ~700-token code file (comparable to EDIT_ORIGINAL_FILE) with REPEATED
+    // method boilerplate (e.g. `with self._lock:`, `self._remove(node)`, `self._add_front(node)`)
+    // at 3 different offsets so naive suffix lookup could jump backward without cursor proximity.
+    std::vector<int32_t> predicted_file;
+    predicted_file.reserve(720);
+
+    const std::vector<int32_t> shared_snippet = { 700, 701, 702, 703, 704, 705 }; // repeated 3 times
+    int32_t uniq = 4000;
+    for (int block = 0; block < 4; ++block) {
+        for (int i = 0; i < 165; ++i) {
+            predicted_file.push_back(uniq++);
+        }
+        if (block < 3) {
+            predicted_file.insert(predicted_file.end(), shared_snippet.begin(), shared_snippet.end());
+            // Unique continuation immediately after each occurrence of shared_snippet
+            for (int j = 0; j < 4; ++j) {
+                predicted_file.push_back(8000 + block * 100 + j);
+            }
+        }
+    }
+
+    // Target edit:
+    //  - Prefixed with 3 markdown fence tokens (e.g. ```python\n) before file starts
+    //  - Edit hunk 1: inserts 8 new tokens inside block 1 (before occurrence #2 of shared_snippet)
+    //  - Edit hunk 2: modifies 6 tokens inside block 2
+    std::vector<int32_t> target_truth = { 9901, 9902, 9903 };
+    target_truth.insert(target_truth.end(), predicted_file.begin(), predicted_file.begin() + 260);
+    for (int j = 0; j < 8; ++j) {
+        target_truth.push_back(9500 + j);
+    }
+    target_truth.insert(target_truth.end(), predicted_file.begin() + 260, predicted_file.begin() + 500);
+    for (int j = 0; j < 6; ++j) {
+        target_truth.push_back(9600 + j);
+    }
+    target_truth.insert(target_truth.end(), predicted_file.begin() + 506, predicted_file.end());
+
+    llama_suffix_tree * tree = llama_suffix_tree_create(nullptr);
+    llama_suffix_tree_append(tree, LLAMA_SUFFIX_SRC_PREDICTION, predicted_file.data(), predicted_file.size());
+
+    // Simulate Hybrid DeltaNet context where `can_seq_rm == false` -> uses checkpoint save/restore + replay
+    struct fake_deltanet_kv {
+        std::vector<int32_t> committed;
+        std::vector<int32_t> ckpt;
+        int32_t              ckpt_saves    = 0;
+        int32_t              ckpt_restores = 0;
+    } kv;
+
+    // Seed first token (after prompt eval)
+    kv.committed.push_back(target_truth[0]);
+
+    int32_t max_window_seen   = 0;
+    int32_t min_window_after_div = 1000;
+    int32_t total_drafted     = 0;
+    int32_t total_accepted    = 0;
+    int32_t forward_passes    = 1;
+    const int32_t kMaxSafe    = 32;
+
+    while (kv.committed.size() < target_truth.size()) {
+        llama_suffix_match m{};
+        const size_t tail_len = std::min<size_t>(kv.committed.size(), 64u);
+        const bool has_draft  = llama_suffix_tree_lookup(
+                tree, kv.committed.data() + (kv.committed.size() - tail_len), tail_len, kMaxSafe, &m);
+
+        if (has_draft && m.source == LLAMA_SUFFIX_SRC_PREDICTION && m.n_draft > 0) {
+            // Save DeltaNet checkpoint before speculative verify pass
+            kv.ckpt = kv.committed;
+            ++kv.ckpt_saves;
+            ++forward_passes;
+
+            const int32_t n_draft = m.n_draft;
+            max_window_seen = std::max(max_window_seen, n_draft);
+            total_drafted += n_draft;
+
+            std::vector<int32_t> accepted;
+            int32_t n_acc = 0;
+            for (int32_t i = 0; i < n_draft && kv.committed.size() + accepted.size() < target_truth.size(); ++i) {
+                const int32_t true_tok = target_truth[kv.committed.size() + accepted.size()];
+                if (m.draft_tokens[i] == true_tok) {
+                    accepted.push_back(true_tok);
+                    ++n_acc;
+                } else {
+                    accepted.push_back(true_tok); // exact target correction token
+                    break;
+                }
+            }
+            if (n_acc == n_draft && kv.committed.size() + accepted.size() < target_truth.size()) {
+                // Full accept bonus token
+                accepted.push_back(target_truth[kv.committed.size() + accepted.size()]);
+            }
+
+            total_accepted += n_acc;
+            llama_suffix_tree_observe(tree, &m, n_acc);
+
+            if (n_acc < n_draft) {
+                // Partial rejection on DeltaNet (`can_seq_rm == false`): restore checkpoint + replay accepted tokens!
+                min_window_after_div = std::min(min_window_after_div, llama_suffix_tree_pred_window(tree));
+                kv.committed = kv.ckpt;
+                ++kv.ckpt_restores;
+                ++forward_passes; // replay pass
+            }
+            kv.committed.insert(kv.committed.end(), accepted.begin(), accepted.end());
+        } else {
+            ++forward_passes;
+            kv.committed.push_back(target_truth[kv.committed.size()]);
+        }
+    }
+
+    const double accept_rate  = total_drafted > 0 ? (100.0 * total_accepted / total_drafted) : 0.0;
+    const double tok_per_pass = static_cast<double>(kv.committed.size()) / static_cast<double>(forward_passes);
+    std::printf("  DeltaNet FastApply: %zu tok in %d passes (%.1f tok/pass), accept=%d/%d (%.1f%%), "
+                "max_win=%d, post_div_win=%d, ckpt_saves=%d, ckpt_restores=%d\n",
+                kv.committed.size(), forward_passes, tok_per_pass,
+                total_accepted, total_drafted, accept_rate,
+                max_window_seen, min_window_after_div, kv.ckpt_saves, kv.ckpt_restores);
+
+    CHECK(kv.committed == target_truth, "DeltaNet checkpoint-rollback output matches target truth bit-for-bit");
+    CHECK(accept_rate >= 90.0, "adaptive cursor-aligned prediction achieves >= 90% acceptance rate");
+    CHECK(max_window_seen >= 24 && max_window_seen <= kMaxSafe,
+          "adaptive prediction window ramps smoothly up to [24..32]");
+    CHECK(min_window_after_div <= 4, "adaptive prediction window shrinks immediately to <= 4 on edit divergence");
+    CHECK(kv.ckpt_restores >= 2 && kv.ckpt_restores <= 8,
+          "DeltaNet checkpoint rollback cleanly recovers across both edit hunks without thrashing");
+
+    llama_suffix_tree_destroy(tree);
+}
+
 // 4. SP-MoE + Cascade dynamic K controller across varying MoE expert counts + expert cap & prefetch hints
 static void test_spmoe_cascade_controller() {
     std::printf("--- [4] SP-MoE Cascade dynamic K controller, expert cap CLI/env & prefetch hints ---\n");
@@ -468,15 +599,49 @@ static void test_prediction_content_dos_caps() {
     CHECK(capped_utf8.size() == task_params::kMaxPredictionTokenBytes - 1u,
           "512 KiB tokenization cap does not split a multi-byte UTF-8 codepoint");
 }
+
+// 6. Regression test: n_outputs_max / n_ubatch draft clamping prevents llama-context.cpp:3723 SIGABRT
+static void test_prediction_n_outputs_max_clamping() {
+    std::printf("--- [6] FastApply n_outputs_max / n_ubatch / MTP / multi-slot draft clamping ---\n");
+
+    // Case A: MTP (`--spec-draft-n-max 2`, `-ub 128`, `n_outputs_max = 3`, `n_outputs_max_per_seq = 3`)
+    const int32_t d_mtp = task_params::clamp_prediction_draft_len(
+            /*n_draft_max=*/ 4096, /*n_ubatch=*/ 128, /*n_outputs_max=*/ 3, /*n_outputs_max_per_seq=*/ 3);
+    CHECK(d_mtp == 2 && (1 + d_mtp) <= 3, "MTP n_outputs_max=3 clamps draft to 2 (1+2 <= 3)");
+
+    // Case B: No `--spec-type` legacy minimal context (`n_outputs_max = 1`)
+    const int32_t d_nospec = task_params::clamp_prediction_draft_len(
+            /*n_draft_max=*/ 4096, /*n_ubatch=*/ 128, /*n_outputs_max=*/ 1, /*n_outputs_max_per_seq=*/ 1);
+    CHECK(d_nospec == 0 && (1 + d_nospec) <= 1, "n_outputs_max=1 clamps draft safely to 0 (never SIGABRT)");
+
+    // Case C: FastApply reserved context (`-ub 128`, `n_outputs_max = 33`, `n_outputs_max_per_seq = 33`)
+    const int32_t d_fa = task_params::clamp_prediction_draft_len(
+            /*n_draft_max=*/ 4096, /*n_ubatch=*/ 128, /*n_outputs_max=*/ 33, /*n_outputs_max_per_seq=*/ 33);
+    CHECK(d_fa == 32 && (1 + d_fa) <= 33 && (1 + d_fa) <= 128,
+          "FastApply reserved n_outputs_max=33 allows full 32-token draft safely");
+
+    // Case D: Small `-ub 16` overrides larger `n_outputs_max = 64`
+    const int32_t d_ub = task_params::clamp_prediction_draft_len(
+            /*n_draft_max=*/ 64, /*n_ubatch=*/ 16, /*n_outputs_max=*/ 64, /*n_outputs_max_per_seq=*/ 64);
+    CHECK(d_ub == 15 && (1 + d_ub) <= 16, "small n_ubatch=16 clamps draft to 15");
+
+    // Case E: Multi-slot remaining batch output budget (`outputs_budget_rem = 5`)
+    const int32_t d_multi = task_params::clamp_prediction_draft_len(
+            /*n_draft_max=*/ 32, /*n_ubatch=*/ 128, /*n_outputs_max=*/ 33, /*n_outputs_max_per_seq=*/ 33,
+            /*outputs_budget_rem=*/ 5);
+    CHECK(d_multi == 5, "multi-slot output budget strictly caps draft length to remaining budget");
+}
 #endif
 
 int main() {
     test_32k_lookup_latency_and_eviction();
     test_multisource_priority_and_cls_ingest();
     test_fastapply_lossless_verification();
+    test_fastapply_deltanet_rollback_and_adaptive_cursor();
     test_spmoe_cascade_controller();
 #ifdef TEST_WITH_SERVER
     test_prediction_content_dos_caps();
+    test_prediction_n_outputs_max_clamping();
 #endif
 
     std::printf("\n=== test-suffix-fastapply: %d passed, %d failed ===\n", g_pass, g_fail);

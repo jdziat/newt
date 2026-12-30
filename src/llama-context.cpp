@@ -402,6 +402,8 @@ llama_context::llama_context(
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    // output_reserve() always reserves at least n_seq_max() output slots, so keep cparams.n_outputs_max >= n_seq_max.
+    cparams.n_outputs_max = std::max(cparams.n_outputs_max, cparams.n_seq_max);
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -3411,6 +3413,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
+    if (n_outputs_all > cparams.n_outputs_max) {
+        LLAMA_LOG_ERROR("%s: n_outputs = %u exceeds n_outputs_max = %u\n",
+                __func__, n_outputs_all, cparams.n_outputs_max);
+        return -1;
+    }
+
     if (model.arch == LLM_ARCH_GLM_DSA && model.hparams.hc_mult > 0) {
         // The DSA cache holds one live sequence, positions 0..n-1 in cells 0..n-1 (the layers read cell index as position).
         // Everything that would break that is an error code here; the graph builder would otherwise mis-attend silently.
@@ -4072,6 +4080,11 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & vocab   = model.vocab;
 
     const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
+    if (n_outputs_max > (int64_t) cparams.n_outputs_max) {
+        LLAMA_LOG_ERROR("%s: requested n_outputs_max = %" PRId64 " exceeds cparams.n_outputs_max = %u\n",
+                __func__, n_outputs_max, cparams.n_outputs_max);
+        return 0;
+    }
 
     const auto n_batch    = cparams.n_batch;
     const auto n_vocab    = vocab.n_tokens();

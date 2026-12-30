@@ -180,6 +180,14 @@ struct task_params {
 
     // Truncate `content` safely at <= kMaxPredictionTokenBytes on a UTF-8 boundary for tokenization.
     static std::string cap_prediction_for_tokenize(const std::string & content);
+
+    // Clamp speculative / FastApply draft length safely against ubatch and context output limits.
+    static int32_t clamp_prediction_draft_len(
+            int32_t n_draft_max,
+            int32_t n_ubatch,
+            int32_t n_outputs_max,
+            int32_t n_outputs_max_per_seq,
+            int32_t outputs_budget_rem = -1);
 };
 
 // struct for tracking the state of a task (e.g., for streaming)
@@ -516,6 +524,10 @@ struct server_task_result_cmpl_final : server_task_result {
     bool    has_prediction             = false;
     int32_t accepted_prediction_tokens = 0;
     int32_t rejected_prediction_tokens = 0;
+    bool     llg_jump_forward_active   = false;
+    uint64_t llg_ff_tokens_injected    = 0;
+    uint64_t llg_ff_jumps              = 0;
+    bool     llg_grammar_cache_hit     = false;
     bool has_new_line;
     std::string stopping_word;
     stop_type stop = STOP_TYPE_NONE;
