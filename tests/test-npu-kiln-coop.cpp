@@ -119,7 +119,7 @@ static void ref_rmsnorm_bf16(int64_t M, int64_t D, const float * x, const float 
 static void ref_gemm_bf16(
         int64_t M, int64_t N, int64_t K,
         const float * x, const float * w, const float * bias, float * y) {
-    constexpr int64_t K_TILE = 480;
+    constexpr int64_t K_TILE = 256;
     for (int64_t m = 0; m < M; ++m) {
         for (int64_t n = 0; n < N; ++n) {
             float accum = 0.0f;
@@ -216,7 +216,7 @@ static int test_probe_and_aie2p_compiler(void) {
     CHECK(std::strcmp(st.active_workload, "idle") == 0, "stateless probe reports idle");
 
 #if defined(TEST_HAVE_KILN_NPU) && TEST_HAVE_KILN_NPU
-    // Verify zero-XRT in-process AIE2P PDI + instruction stream compilation via kiln_ir!
+    // Verify zero-XRT in-process AIE2P PDI + CDO + instruction stream compilation via kiln_ir!
     size_t pdi_sz = 0u, insts_sz = 0u;
     int rc = ggml_backend_npu_kiln_compile_matvec_pdi(256u, 64u, 4u, &pdi_sz, &insts_sz);
     CHECK(rc == 0, "AIE2P 4-col matvec_bf16 PDI compilation succeeded");
@@ -228,13 +228,77 @@ static int test_probe_and_aie2p_compiler(void) {
     CHECK(rc == 0, "AIE2P 8-col matvec_bf16 PDI compilation succeeded");
     CHECK(pdi_sz8 > 256u && insts_sz8 >= 16u, "compiled 8-col PDI & insts non-empty");
 
-    // Reject invalid shapes cleanly.
-    size_t bad_pdi = 1u, bad_insts = 1u;
-    CHECK(ggml_backend_npu_kiln_compile_matvec_pdi(17u, 64u, 4u, &bad_pdi, &bad_insts) == -EINVAL,
-          "invalid non-multiple-of-32 rows rejected");
-    CHECK(bad_pdi == 0u && bad_insts == 0u, "failed compilation resets output sizes to 0");
-    std::printf("[PASS] kiln_npu probe (online=%d) + AIE2P compiler (4-col PDI=%zu B / insts=%zu B, 8-col PDI=%zu B / insts=%zu B)\n",
-                online ? 1 : 0, pdi_sz, insts_sz, pdi_sz8, insts_sz8);
+    // Regression: (256, 256, 8) previously returned -22 (EINVAL) because depth=2 required
+    // rows % (8*32*2) == 0 instead of falling back cleanly to depth=1 (256 % (8*32) == 0).
+    size_t pdi_256 = 0u, insts_256 = 0u;
+    rc = ggml_backend_npu_kiln_compile_matvec_pdi(256u, 256u, 8u, &pdi_256, &insts_256);
+    CHECK(rc == 0, "AIE2P (256, 256, 8) matvec PDI compilation succeeded (not -EINVAL)");
+    CHECK(pdi_256 > 256u && insts_256 >= 16u && (insts_256 % 4u) == 0u,
+          "compiled (256, 256, 8) PDI & insts valid and non-empty");
+
+    // Standard LLM shapes across 1/2/4/8 columns, including K > 256 bank-tiled shapes
+    // (512x2048, 512x512, 2048x2048, SLKP 128x512) and depth=1/depth=2 transitions.
+    struct matvec_shape_case {
+        uint32_t rows;
+        uint32_t cols;
+        uint32_t npu_cols;
+    };
+    const matvec_shape_case valid_shapes[] = {
+        {   32u,   32u, 1u },
+        {   64u,  256u, 2u },
+        {  128u,  256u, 4u },
+        {  128u,  512u, 8u }, // SLKP Q-proj (clamps active cols to 4, k_tile=256)
+        {  256u,   32u, 8u },
+        {  256u,   64u, 8u },
+        {  256u,   96u, 8u },
+        {  256u,  128u, 8u },
+        {  256u,  160u, 8u },
+        {  256u,  192u, 8u },
+        {  256u,  224u, 8u },
+        {  256u,  256u, 1u },
+        {  256u,  256u, 2u },
+        {  256u,  256u, 4u },
+        {  256u,  256u, 8u }, // depth=1 on 8 cols
+        {  512u,  256u, 8u }, // depth=2 on 8 cols, full 16 KiB bank tile
+        {  768u,  256u, 8u }, // odd tile count (3 chunks/col -> depth=1) on 8 cols
+        {  512u,  512u, 8u }, // gemm_64x512x512_bf16 tile PDI
+        {  512u, 2048u, 8u }, // gemm_1x512x2048_bf16 tile PDI
+        { 2048u, 2048u, 8u }, // large LLM projection tile PDI
+        { 4096u, 2048u, 8u }, // max N-tile projection PDI
+    };
+    for (const auto & sc : valid_shapes) {
+        size_t spdi = 0u, sinst = 0u;
+        const int src = ggml_backend_npu_kiln_compile_matvec_pdi(
+                sc.rows, sc.cols, sc.npu_cols, &spdi, &sinst);
+        if (src != 0) {
+            std::fprintf(stderr, "FAIL: compile_matvec_pdi(%u, %u, %u) returned %d\n",
+                         sc.rows, sc.cols, sc.npu_cols, src);
+            return 1;
+        }
+        CHECK(spdi > 256u && sinst >= 16u && (sinst % 4u) == 0u,
+              "tiled LLM matvec PDI & insts valid and non-empty");
+    }
+
+    // Reject invalid shapes cleanly and verify output sizes reset to 0 on every error path.
+    struct {
+        uint32_t rows;
+        uint32_t cols;
+        uint32_t npu_cols;
+        const char * label;
+    } invalid_cases[] = {
+        {  17u,  64u, 4u, "invalid non-multiple-of-32 rows rejected" },
+        { 256u,  17u, 8u, "invalid non-multiple-of-32 cols rejected" },
+        { 256u, 256u, 3u, "invalid column count (3) rejected" },
+        {   0u, 256u, 8u, "zero rows rejected" },
+    };
+    for (const auto & ic : invalid_cases) {
+        size_t bad_pdi = 1u, bad_insts = 1u;
+        CHECK(ggml_backend_npu_kiln_compile_matvec_pdi(ic.rows, ic.cols, ic.npu_cols, &bad_pdi, &bad_insts) == -EINVAL,
+              ic.label);
+        CHECK(bad_pdi == 0u && bad_insts == 0u, "failed compilation resets output sizes to 0");
+    }
+    std::printf("[PASS] kiln_npu probe (online=%d) + AIE2P compiler (4-col PDI=%zu B / insts=%zu B, 8-col 256x256 PDI=%zu B / insts=%zu B, 8-col 512x128 PDI=%zu B / insts=%zu B)\n",
+                online ? 1 : 0, pdi_sz, insts_sz, pdi_256, insts_256, pdi_sz8, insts_sz8);
 #else
     std::printf("[PASS] kiln_npu probe (online=%d, kiln offline build)\n", online ? 1 : 0);
 #endif
@@ -416,12 +480,12 @@ static int test_dmabuf_bridge_and_arbiter(void) {
     if (!used_hw) {
         CHECK(std::fabs(big_y[0] - expected_val) < 1e-3f, "large prefill_proj FP32 fallback matches");
     } else {
-        // Native AIE2P BF16 path tiles K in chunks of 480 with BF16-rounded inputs/tile outputs.
+        // Native AIE2P BF16 path tiles K in chunks of 256 with BF16-rounded inputs/tile outputs.
         const float a_bf16 = bf16_round(0.01f);
         const float w_bf16 = bf16_round(0.02f);
         float expected_bf16 = 0.0f;
-        for (int64_t k0 = 0; k0 < pK; k0 += 480) {
-            const int64_t kr = std::min<int64_t>(480, pK - k0);
+        for (int64_t k0 = 0; k0 < pK; k0 += 256) {
+            const int64_t kr = std::min<int64_t>(256, pK - k0);
             expected_bf16 += bf16_round(static_cast<float>(kr) * a_bf16 * w_bf16);
         }
         CHECK(std::fabs(big_y[0] - expected_bf16) < 2e-2f, "large prefill_proj matches BF16 reference");
@@ -883,14 +947,251 @@ static int test_async_queue_and_clean_shutdown(void) {
     return 0;
 }
 
+static float rel_l2_err(const float * got, const float * ref, size_t n) {
+    double err_sq = 0.0;
+    double ref_sq = 0.0;
+    for (size_t i = 0u; i < n; ++i) {
+        const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+        const double r = static_cast<double>(ref[i]);
+        err_sq += d * d;
+        ref_sq += r * r;
+    }
+    return ref_sq > 0.0 ? static_cast<float>(std::sqrt(err_sq / ref_sq)) : static_cast<float>(std::sqrt(err_sq));
+}
+
+static int test_tiled_gemm_llm_shapes_and_dtypes(void) {
+    ggml_backend_t be = ggml_backend_npu_kiln_init(nullptr);
+    CHECK(be != nullptr, "ggml_backend_npu_kiln_init succeeded");
+
+    struct ggml_npu_kiln_device_info info = {};
+    CHECK(ggml_backend_npu_kiln_get_info(be, &info), "get_info succeeded");
+
+    uint32_t rng = 0x9e3779b9u;
+
+    // 1. Tiled LLM decode projection: (M=1, N=512, K=2048) across BF16, INT8, INT4 weights
+    {
+        const int64_t M = 1, N = 512, K = 2048;
+        std::vector<uint16_t> x_bf16(static_cast<size_t>(M * K));
+        std::vector<float>    x_f32(static_cast<size_t>(M * K));
+        std::vector<float>    bias(static_cast<size_t>(N));
+        for (size_t i = 0u; i < x_bf16.size(); ++i) {
+            x_bf16[i] = f32_to_bf16(rand_uniform(&rng, -0.5f, 0.5f));
+            x_f32[i]  = bf16_to_f32(x_bf16[i]);
+        }
+        for (float & v : bias) v = rand_uniform(&rng, -0.1f, 0.1f);
+
+        // 1a. BF16 x BF16 (exact gemm_1x512x2048_bf16 shape)
+        std::vector<uint16_t> w_bf16(static_cast<size_t>(N * K));
+        std::vector<float>    w_bf16_f32(static_cast<size_t>(N * K));
+        for (size_t i = 0u; i < w_bf16.size(); ++i) {
+            w_bf16[i]     = f32_to_bf16(rand_uniform(&rng, -0.2f, 0.2f));
+            w_bf16_f32[i] = bf16_to_f32(w_bf16[i]);
+        }
+        std::vector<float> y_bf16(static_cast<size_t>(M * N), 0.0f);
+        std::vector<float> ref_bf16_f32(static_cast<size_t>(M * N), 0.0f);
+        ref_gemm_f32(M, N, K, x_f32.data(), w_bf16_f32.data(), bias.data(), ref_bf16_f32.data());
+
+        bool used_hw_bf16 = false;
+        int rc = ggml_backend_npu_kiln_gemm(
+                be, M, N, K,
+                x_bf16.data(), GGML_NPU_KILN_ACT_BF16,
+                w_bf16.data(), GGML_NPU_KILN_W_BF16,
+                nullptr, bias.data(), y_bf16.data(), &used_hw_bf16);
+        CHECK(rc == 0, "tiled (1, 512, 2048) BF16 GEMM succeeded");
+        if (info.npu_online) {
+            CHECK(used_hw_bf16, "online NPU must execute tiled (1, 512, 2048) BF16 GEMM on HW");
+            std::vector<float> ref_hw(static_cast<size_t>(M * N));
+            ref_gemm_bf16(M, N, K, x_f32.data(), w_bf16_f32.data(), bias.data(), ref_hw.data());
+            CHECK(max_abs_diff(y_bf16.data(), ref_hw.data(), ref_hw.size()) < 2e-2f &&
+                  cosine_similarity(y_bf16.data(), ref_hw.data(), ref_hw.size()) > 0.999f,
+                  "tiled (1, 512, 2048) BF16 HW parity vs BF16 ref");
+            CHECK(rel_l2_err(y_bf16.data(), ref_bf16_f32.data(), ref_bf16_f32.size()) < 1e-2f,
+                  "tiled (1, 512, 2048) BF16 HW parity vs FP32 ref");
+        } else {
+            CHECK(rel_l2_err(y_bf16.data(), ref_bf16_f32.data(), ref_bf16_f32.size()) < 1e-3f &&
+                  max_abs_diff(y_bf16.data(), ref_bf16_f32.data(), ref_bf16_f32.size()) < 1e-3f,
+                  "tiled (1, 512, 2048) BF16 GEMM parity < 1e-3");
+        }
+
+        // 1b. INT8 weights (bits=8) with per-row scales
+        std::vector<int8_t> w_i8(static_cast<size_t>(N * K));
+        std::vector<float>  s_i8(static_cast<size_t>(N));
+        std::vector<float>  w_i8_deq(static_cast<size_t>(N * K));
+        for (int64_t n = 0; n < N; ++n) {
+            s_i8[static_cast<size_t>(n)] = rand_uniform(&rng, 0.001f, 0.004f);
+            for (int64_t k = 0; k < K; ++k) {
+                const int8_t q = static_cast<int8_t>((static_cast<int>(xorshift32(&rng) % 255u)) - 127);
+                w_i8[static_cast<size_t>(n * K + k)]     = q;
+                w_i8_deq[static_cast<size_t>(n * K + k)] = static_cast<float>(q) * s_i8[static_cast<size_t>(n)];
+            }
+        }
+        std::vector<float> y_i8(static_cast<size_t>(M * N), 0.0f);
+        std::vector<float> ref_i8(static_cast<size_t>(M * N), 0.0f);
+        ref_gemm_f32(M, N, K, x_f32.data(), w_i8_deq.data(), bias.data(), ref_i8.data());
+
+        bool used_hw_i8 = false;
+        rc = ggml_backend_npu_kiln_gemm(
+                be, M, N, K,
+                x_f32.data(), GGML_NPU_KILN_ACT_FP32,
+                w_i8.data(), GGML_NPU_KILN_W_INT8,
+                s_i8.data(), bias.data(), y_i8.data(), &used_hw_i8);
+        CHECK(rc == 0, "tiled (1, 512, 2048) INT8 GEMM succeeded");
+        if (info.npu_online) {
+            CHECK(used_hw_i8, "online NPU must execute tiled (1, 512, 2048) INT8 GEMM on HW");
+            std::vector<float> ref_hw(static_cast<size_t>(M * N));
+            ref_gemm_bf16(M, N, K, x_f32.data(), w_i8_deq.data(), bias.data(), ref_hw.data());
+            CHECK(max_abs_diff(y_i8.data(), ref_hw.data(), ref_hw.size()) < 2e-2f &&
+                  cosine_similarity(y_i8.data(), ref_hw.data(), ref_hw.size()) > 0.999f,
+                  "tiled (1, 512, 2048) INT8 HW parity vs BF16 ref");
+        } else {
+            CHECK(rel_l2_err(y_i8.data(), ref_i8.data(), ref_i8.size()) < 1e-3f &&
+                  max_abs_diff(y_i8.data(), ref_i8.data(), ref_i8.size()) < 1e-3f,
+                  "tiled (1, 512, 2048) INT8 GEMM parity < 1e-3");
+        }
+
+        // 1c. INT4 packed weights (bits=4) with per-row scales
+        const int64_t row_bytes_i4 = (K + 1) / 2;
+        std::vector<uint8_t> w_i4(static_cast<size_t>(N * row_bytes_i4), 0u);
+        std::vector<float>   s_i4(static_cast<size_t>(N));
+        std::vector<float>   w_i4_deq(static_cast<size_t>(N * K));
+        for (int64_t n = 0; n < N; ++n) {
+            s_i4[static_cast<size_t>(n)] = rand_uniform(&rng, 0.01f, 0.03f);
+            for (int64_t k = 0; k < K; ++k) {
+                const int8_t q = static_cast<int8_t>((static_cast<int>(xorshift32(&rng) % 15u)) - 7);
+                const uint8_t nib = static_cast<uint8_t>(q & 0x0f);
+                uint8_t & byte = w_i4[static_cast<size_t>(n * row_bytes_i4 + (k >> 1))];
+                if ((k & 1) == 0) byte = static_cast<uint8_t>((byte & 0xf0u) | nib);
+                else              byte = static_cast<uint8_t>((byte & 0x0fu) | (nib << 4));
+                w_i4_deq[static_cast<size_t>(n * K + k)] = static_cast<float>(q) * s_i4[static_cast<size_t>(n)];
+            }
+        }
+        std::vector<float> y_i4(static_cast<size_t>(M * N), 0.0f);
+        std::vector<float> ref_i4(static_cast<size_t>(M * N), 0.0f);
+        ref_gemm_f32(M, N, K, x_f32.data(), w_i4_deq.data(), bias.data(), ref_i4.data());
+
+        bool used_hw_i4 = false;
+        rc = ggml_backend_npu_kiln_gemm(
+                be, M, N, K,
+                x_f32.data(), GGML_NPU_KILN_ACT_FP32,
+                w_i4.data(), GGML_NPU_KILN_W_INT4,
+                s_i4.data(), bias.data(), y_i4.data(), &used_hw_i4);
+        CHECK(rc == 0, "tiled (1, 512, 2048) INT4 GEMM succeeded");
+        if (info.npu_online) {
+            CHECK(used_hw_i4, "online NPU must execute tiled (1, 512, 2048) INT4 GEMM on HW");
+            std::vector<float> ref_hw(static_cast<size_t>(M * N));
+            ref_gemm_bf16(M, N, K, x_f32.data(), w_i4_deq.data(), bias.data(), ref_hw.data());
+            CHECK(max_abs_diff(y_i4.data(), ref_hw.data(), ref_hw.size()) < 2e-2f &&
+                  cosine_similarity(y_i4.data(), ref_hw.data(), ref_hw.size()) > 0.999f,
+                  "tiled (1, 512, 2048) INT4 HW parity vs BF16 ref");
+        } else {
+            CHECK(rel_l2_err(y_i4.data(), ref_i4.data(), ref_i4.size()) < 1e-3f &&
+                  max_abs_diff(y_i4.data(), ref_i4.data(), ref_i4.size()) < 1e-3f,
+                  "tiled (1, 512, 2048) INT4 GEMM parity < 1e-3");
+        }
+    }
+
+    // 2. Tiled prefill projection: (M=64, N=512, K=512) BF16 (exact gemm_64x512x512_bf16 shape)
+    {
+        const int64_t M = 64, N = 512, K = 512;
+        std::vector<uint16_t> x_bf16(static_cast<size_t>(M * K));
+        std::vector<uint16_t> w_bf16(static_cast<size_t>(N * K));
+        std::vector<float>    x_f32(static_cast<size_t>(M * K));
+        std::vector<float>    w_f32(static_cast<size_t>(N * K));
+        for (size_t i = 0u; i < x_bf16.size(); ++i) {
+            x_bf16[i] = f32_to_bf16(rand_uniform(&rng, -0.5f, 0.5f));
+            x_f32[i]  = bf16_to_f32(x_bf16[i]);
+        }
+        for (size_t i = 0u; i < w_bf16.size(); ++i) {
+            w_bf16[i] = f32_to_bf16(rand_uniform(&rng, -0.25f, 0.25f));
+            w_f32[i]  = bf16_to_f32(w_bf16[i]);
+        }
+        std::vector<float> y_out(static_cast<size_t>(M * N), 0.0f);
+        std::vector<float> y_ref(static_cast<size_t>(M * N), 0.0f);
+        ref_gemm_f32(M, N, K, x_f32.data(), w_f32.data(), nullptr, y_ref.data());
+
+        bool used_hw = false;
+        int rc = ggml_backend_npu_kiln_gemm(
+                be, M, N, K,
+                x_bf16.data(), GGML_NPU_KILN_ACT_BF16,
+                w_bf16.data(), GGML_NPU_KILN_W_BF16,
+                nullptr, nullptr, y_out.data(), &used_hw);
+        CHECK(rc == 0, "tiled (64, 512, 512) BF16 GEMM succeeded");
+        if (info.npu_online) {
+            CHECK(used_hw, "online NPU must execute tiled (64, 512, 512) BF16 GEMM on HW");
+            std::vector<float> ref_hw(static_cast<size_t>(M * N));
+            ref_gemm_bf16(M, N, K, x_f32.data(), w_f32.data(), nullptr, ref_hw.data());
+            CHECK(max_abs_diff(y_out.data(), ref_hw.data(), ref_hw.size()) < 2e-2f &&
+                  cosine_similarity(y_out.data(), ref_hw.data(), ref_hw.size()) > 0.999f,
+                  "tiled (64, 512, 512) BF16 HW parity vs BF16 ref");
+        } else {
+            CHECK(rel_l2_err(y_out.data(), y_ref.data(), y_ref.size()) < 1e-3f &&
+                  max_abs_diff(y_out.data(), y_ref.data(), y_ref.size()) < 1e-3f,
+                  "tiled (64, 512, 512) BF16 GEMM parity < 1e-3");
+        }
+    }
+
+    // 3. Non-multiple-of-tile remainder shape: (M=3, N=300, K=520) INT8 (K = 256 + 256 + 8)
+    {
+        const int64_t M = 3, N = 300, K = 520;
+        std::vector<float>  x_f32(static_cast<size_t>(M * K));
+        std::vector<int8_t> w_i8(static_cast<size_t>(N * K));
+        std::vector<float>  s_i8(static_cast<size_t>(N));
+        std::vector<float>  w_deq(static_cast<size_t>(N * K));
+        for (float & v : x_f32) v = rand_uniform(&rng, -0.5f, 0.5f);
+        for (int64_t n = 0; n < N; ++n) {
+            s_i8[static_cast<size_t>(n)] = rand_uniform(&rng, 0.002f, 0.008f);
+            for (int64_t k = 0; k < K; ++k) {
+                const int8_t q = static_cast<int8_t>((static_cast<int>(xorshift32(&rng) % 255u)) - 127);
+                w_i8[static_cast<size_t>(n * K + k)]  = q;
+                w_deq[static_cast<size_t>(n * K + k)] = static_cast<float>(q) * s_i8[static_cast<size_t>(n)];
+            }
+        }
+        std::vector<float> y_out(static_cast<size_t>(M * N), 0.0f);
+        std::vector<float> y_ref(static_cast<size_t>(M * N), 0.0f);
+        ref_gemm_f32(M, N, K, x_f32.data(), w_deq.data(), nullptr, y_ref.data());
+
+        bool used_hw = false;
+        int rc = ggml_backend_npu_kiln_gemm(
+                be, M, N, K,
+                x_f32.data(), GGML_NPU_KILN_ACT_FP32,
+                w_i8.data(), GGML_NPU_KILN_W_INT8,
+                s_i8.data(), nullptr, y_out.data(), &used_hw);
+        CHECK(rc == 0, "tiled tail-remainder (3, 300, 520) INT8 GEMM succeeded");
+        if (info.npu_online) {
+            CHECK(used_hw, "online NPU must execute tail-remainder (3, 300, 520) INT8 GEMM on HW");
+            std::vector<float> ref_hw(static_cast<size_t>(M * N));
+            ref_gemm_bf16(M, N, K, x_f32.data(), w_deq.data(), nullptr, ref_hw.data());
+            CHECK(max_abs_diff(y_out.data(), ref_hw.data(), ref_hw.size()) < 2e-2f &&
+                  cosine_similarity(y_out.data(), ref_hw.data(), ref_hw.size()) > 0.999f,
+                  "tail-remainder (3, 300, 520) INT8 HW parity vs BF16 ref");
+        } else {
+            CHECK(rel_l2_err(y_out.data(), y_ref.data(), y_ref.size()) < 1e-3f &&
+                  max_abs_diff(y_out.data(), y_ref.data(), y_ref.size()) < 1e-3f,
+                  "tail-remainder (3, 300, 520) INT8 GEMM parity < 1e-3");
+        }
+    }
+
+    struct ggml_npu_kiln_stats stats = {};
+    CHECK(ggml_backend_npu_kiln_get_stats(be, &stats), "get_stats succeeded");
+    CHECK(stats.hw_errors == 0u, "zero hardware errors across all tiled GEMM shapes");
+
+    ggml_backend_free(be);
+    std::printf("[PASS] tiled LLM GEMM shapes & dtypes (1x512x2048 BF16/INT8/INT4, 64x512x512 BF16, 3x300x520 INT8; hw=%llu, fb=%llu, err=%llu)\n",
+                static_cast<unsigned long long>(stats.npu_hw_dispatches),
+                static_cast<unsigned long long>(stats.cpu_fallback_dispatches),
+                static_cast<unsigned long long>(stats.hw_errors));
+    return 0;
+}
+
 } // namespace
 
 int main(void) {
-    if (test_probe_and_aie2p_compiler() != 0)   return 1;
-    if (test_ggml_backend_graph_compute() != 0) return 1;
-    if (test_dmabuf_bridge_and_arbiter() != 0)  return 1;
-    if (test_cooperative_workloads_parity() != 0) return 1;
-    if (test_async_queue_and_clean_shutdown() != 0) return 1;
+    if (test_probe_and_aie2p_compiler() != 0)         return 1;
+    if (test_ggml_backend_graph_compute() != 0)       return 1;
+    if (test_tiled_gemm_llm_shapes_and_dtypes() != 0) return 1;
+    if (test_dmabuf_bridge_and_arbiter() != 0)        return 1;
+    if (test_cooperative_workloads_parity() != 0)     return 1;
+    if (test_async_queue_and_clean_shutdown() != 0)   return 1;
 
     std::printf("ALL test-npu-kiln-coop TESTS PASSED\n");
     return 0;

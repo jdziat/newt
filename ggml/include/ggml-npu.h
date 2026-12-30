@@ -86,6 +86,7 @@ GGML_BACKEND_API bool ggml_backend_npu_kiln_get_stats(
 
 // Compile an AIE2P BF16 matvec PDI + instruction stream in-process via kiln_ir
 // (zero XRT, zero hardware required) to verify the bare-metal toolchain.
+// Supports multiple-of-32 (rows, cols) shapes across 1/2/4/8 AIE2P columns.
 // Returns 0 on success or negative errno.
 GGML_BACKEND_API int ggml_backend_npu_kiln_compile_matvec_pdi(
         uint32_t rows,
