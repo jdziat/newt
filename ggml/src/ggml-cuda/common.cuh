@@ -143,6 +143,9 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 
 #define GGML_CUDA_MAX_STREAMS 8
 
+// Default capacity of the per-device LRU CUDA graph cache (override via LLAMA_CUDA_GRAPH_CACHE_SLOTS)
+#define LLAMA_CUDA_GRAPH_CACHE_DEFAULT_SLOTS 16
+
 [[noreturn]]
 void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);
 
