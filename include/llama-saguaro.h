@@ -48,6 +48,8 @@ typedef struct llama_saguaro_config {
     uint32_t max_cache_entries; // Hard upper bound on cached entries (LRU eviction, default: 256)
     int32_t  max_tree_nodes;    // Hard upper bound on nodes per cached tree (default: 32)
     uint32_t bw_guard_yield_us; // Pacing yield (us) in UNIFIED_BW_GUARDED mode (default: 25)
+    bool     enable_circuit_breaker; // Auto-throttle fanout when rolling hit rate < 15% (default: true)
+    float    min_hit_rate_threshold; // Rolling hit-rate floor over 16 steps (default: 0.15f)
 } llama_saguaro_config;
 
 typedef struct llama_saguaro_candidate_alt {
@@ -81,7 +83,19 @@ typedef struct llama_saguaro_stats {
     uint32_t max_cache_entries;
     double   accept_rate_ema;
     enum llama_saguaro_overlap_mode resolved_mode;
+    uint64_t circuit_breaker_trips;
+    uint64_t prefetch_throttled;
+    double   rolling_hit_rate;
+    int32_t  effective_fanout_branches;
+    bool     circuit_breaker_open;
 } llama_saguaro_stats;
+
+typedef struct llama_dspark_mega_cache_stats {
+    uint64_t weight_uploads;
+    uint64_t weight_cache_hits;
+    uint64_t weight_cache_invalidations;
+    uint32_t resident_slots;
+} llama_dspark_mega_cache_stats;
 
 // Async draft callback invoked on the Saguaro worker thread (serialized per engine).
 // Callers must ensure `user_data` remains valid until `llama_saguaro_destroy` completes and is
@@ -107,10 +121,24 @@ LLAMA_API enum llama_saguaro_overlap_mode llama_saguaro_resolve_overlap_mode(
 LLAMA_API const char * llama_saguaro_overlap_mode_name(
         enum llama_saguaro_overlap_mode mode);
 
-// Deterministic 64-bit prefix hash over token IDs (FNV-1a + SplitMix64 finalizer).
+// Deterministic 64-bit window prefix hash over the trailing 64 token IDs seeded with n_tokens.
 LLAMA_API uint64_t llama_saguaro_hash_prefix(
         const llama_token * tokens,
         size_t                   n_tokens);
+
+// Bounded window prefix hash identical to llama_saguaro_hash_prefix(full, total_len),
+// computed from only the trailing `n_tail` tokens (up to 64) and logical `total_len`.
+LLAMA_API uint64_t llama_saguaro_hash_prefix_window(
+        const llama_token * tail_tokens,
+        size_t                   n_tail,
+        size_t                   total_len);
+
+// Anchor-position + horizon key hash combining (anchor_pos, suffix_hash, draft_step_horizon).
+LLAMA_API uint64_t llama_saguaro_hash_anchor_outcome(
+        int64_t                  anchor_pos,
+        const llama_token * tail_tokens,
+        size_t                   n_tail,
+        int32_t                  draft_step_horizon);
 
 LLAMA_API struct llama_saguaro_engine * llama_saguaro_create(
         const llama_saguaro_config * cfg,
@@ -153,6 +181,23 @@ LLAMA_API bool llama_saguaro_lookup_prefix(
         llama_token                   accepted_last_token,
         llama_saguaro_tree          * out_tree);
 
+// O(1) anchor-position & horizon-aware lookup using only a bounded trailing prefix window
+// (zero full-prompt copy). Queries:
+//   1. (anchor_pos, suffix_hash, draft_step_horizon, accepted_last_token)
+//   2. (hash_window(tail, total_len), 0, accepted_last_token)
+//   3. (fallback_pre_hash, fallback_verified_len, accepted_last_token)
+LLAMA_API bool llama_saguaro_lookup_outcome(
+        struct llama_saguaro_engine * engine,
+        int64_t                            anchor_pos,
+        const llama_token           * tail_prefix,
+        size_t                             n_tail_prefix,
+        size_t                             total_prefix_len,
+        uint64_t                           fallback_pre_hash,
+        int32_t                            fallback_verified_len,
+        llama_token                   accepted_last_token,
+        int32_t                            draft_step_horizon,
+        llama_saguaro_tree          * out_tree);
+
 // Launch asynchronous geometric fan-out pre-speculation over the top-B likely verification
 // outcomes while the target verifies `current_draft[0..n_draft-1]` after `prefix[0..n_prefix-1]`.
 LLAMA_API bool llama_saguaro_prefetch_async(
@@ -161,6 +206,20 @@ LLAMA_API bool llama_saguaro_prefetch_async(
         int32_t                                   n_prefix,
         const llama_token                  * current_draft,
         int32_t                                   n_draft,
+        const llama_saguaro_candidate_alt  * alts,
+        int32_t                                   n_alts);
+
+// Anchor-position & horizon-aware async prefetch using bounded prefix tail (O(1) copy)
+// and bonus-shifted full-accept indexing. Respects the adaptive hit-rate circuit breaker.
+LLAMA_API bool llama_saguaro_prefetch_outcome_async(
+        struct llama_saguaro_engine        * engine,
+        int64_t                                   anchor_pos,
+        const llama_token                  * tail_prefix,
+        int32_t                                   n_tail_prefix,
+        size_t                                    total_prefix_len,
+        const llama_token                  * current_draft,
+        int32_t                                   n_draft,
+        int32_t                                   draft_step_horizon,
         const llama_saguaro_candidate_alt  * alts,
         int32_t                                   n_alts);
 
@@ -173,9 +232,21 @@ LLAMA_API void llama_saguaro_observe_accept(
         int32_t                            n_drafted,
         int32_t                            n_accepted);
 
+// Feed step wall-clock latency (us) into the adaptive circuit breaker so Saguaro
+// automatically throttles back if net step latency regresses under low hit rate.
+LLAMA_API void llama_saguaro_observe_step_latency(
+        struct llama_saguaro_engine * engine,
+        double                             step_latency_us,
+        bool                               was_hit);
+
 LLAMA_API void llama_saguaro_get_stats(
         const struct llama_saguaro_engine * engine,
         llama_saguaro_stats               * out_stats);
+
+// Persistent device-resident weight cache telemetry for Weights That Stay DSpark megakernel.
+LLAMA_API void llama_dspark_mega_get_cache_stats(
+        llama_dspark_mega_cache_stats * out_stats);
+LLAMA_API void llama_dspark_mega_reset_cache(void);
 
 #ifdef __cplusplus
 }

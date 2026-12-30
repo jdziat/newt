@@ -862,6 +862,13 @@ struct kiln_device_state {
     kiln_gpu_buffer * dspark_mega_stage_bo = nullptr;
     void *            dspark_mega_stage_ptr = nullptr;
     size_t            dspark_mega_stage_sz = 0;
+
+    struct kiln_dspark_mega_weight_bo {
+        kiln_gpu_buffer * bo   = nullptr;
+        void            * ptr  = nullptr;
+        size_t            size = 0;
+    };
+    ggml_kiln::dspark_mega_weight_cache<kiln_dspark_mega_weight_bo> dspark_wcache;
     kiln_gpu_buffer * ctrl_h_bo = nullptr;
     uint64_t          ctrl_h_va = 0;
     uint32_t          ctrl_h_slot = 0;
@@ -1123,6 +1130,12 @@ struct kiln_device_state {
             dspark_mega_stage_bo  = nullptr;
             dspark_mega_stage_ptr = nullptr;
             dspark_mega_stage_sz  = 0;
+        }
+        for (auto & s : dspark_wcache.slots) {
+            if (s.handle.bo) {
+                kiln_gpu_buffer_free(s.handle.bo);
+            }
+            s = {};
         }
         if (ctrl_h_bo) {
             kiln_gpu_buffer_free(ctrl_h_bo);
@@ -30247,14 +30260,57 @@ static bool ensure_dspark_mega_stage_locked(
     return true;
 }
 
+struct kiln_dspark_mega_cache_stats_abi {
+    uint64_t weight_uploads;
+    uint64_t weight_cache_hits;
+    uint64_t weight_cache_invalidations;
+    uint32_t resident_slots;
+};
+
+static void ggml_kiln_dspark_megakernel_get_cache_stats(void * raw_out) {
+    if (!raw_out) return;
+    auto * out = static_cast<kiln_dspark_mega_cache_stats_abi *>(raw_out);
+    std::memset(out, 0, sizeof(*out));
+    kiln_device_state * state = get_device_state();
+    if (!state) return;
+    std::lock_guard<std::mutex> lk(state->mutex);
+    out->weight_uploads             = state->dspark_wcache.uploads;
+    out->weight_cache_hits          = state->dspark_wcache.hits;
+    out->weight_cache_invalidations = state->dspark_wcache.invalidations;
+    uint32_t live = 0;
+    for (const auto & s : state->dspark_wcache.slots) {
+        if (s.valid && s.handle.bo != nullptr) live++;
+    }
+    out->resident_slots = live;
+}
+
+static void ggml_kiln_dspark_megakernel_reset_cache(void) {
+    kiln_device_state * state = get_device_state();
+    if (!state) return;
+    std::lock_guard<std::mutex> lk(state->mutex);
+    if (state->available && state->gpu) {
+        ensure_idle_locked(state);
+    }
+    for (auto & s : state->dspark_wcache.slots) {
+        if (s.handle.bo) {
+            kiln_gpu_buffer_free(s.handle.bo);
+        }
+        s = {};
+    }
+    state->dspark_wcache.tick          = 1u;
+    state->dspark_wcache.uploads       = 0u;
+    state->dspark_wcache.hits          = 0u;
+    state->dspark_wcache.invalidations = 0u;
+}
+
 static int ggml_kiln_dspark_megakernel_walk(const void * raw_params) {
     const auto * p = static_cast<const kiln_dspark_megakernel_params_abi *>(raw_params);
-    if (!p || !p->base_logits || !p->w1 || !p->w2 || !p->anchor_tokens ||
-        !p->out_tokens || !p->out_probs || !p->out_confs || !p->out_n_steps) {
+    if (!p || !p->base_logits || !p->w1 || !p->w2 || !p->anchor_tokens || !p->out_tokens) {
         return -1;
     }
+    const int32_t n_vocab_in_eff = p->n_vocab_in > 0 ? p->n_vocab_in : p->n_vocab;
     if (p->n_blocks <= 0 || p->n_steps <= 0 || p->n_vocab <= 0 ||
-        p->n_vocab_in <= 0 || p->rank <= 0 || p->rank > 256) {
+        n_vocab_in_eff <= 0 || p->rank <= 0 || p->rank > 256) {
         return -2;
     }
     if (p->w2_b || p->joint_proj || p->conf_proj || p->d2t || p->softcap > 0.0f) {
@@ -30270,7 +30326,7 @@ static int ggml_kiln_dspark_megakernel_walk(const void * raw_params) {
     const uint64_t n_blocks   = static_cast<uint64_t>(p->n_blocks);
     const uint64_t n_steps    = static_cast<uint64_t>(p->n_steps);
     const uint64_t n_vocab    = static_cast<uint64_t>(p->n_vocab);
-    const uint64_t n_vocab_in = static_cast<uint64_t>(p->n_vocab_in);
+    const uint64_t n_vocab_in = static_cast<uint64_t>(n_vocab_in_eff);
     const uint64_t rank       = static_cast<uint64_t>(p->rank);
 
     if (n_blocks >= (1ULL << 30) ||
@@ -30298,10 +30354,10 @@ static int ggml_kiln_dspark_megakernel_walk(const void * raw_params) {
         return -11;
     }
 
+    // Per-call dynamic staging buffer holds only base_logits, anchor_tokens, and outputs;
+    // W1/W2 stay persistently cached in dedicated GPU BOs across calls.
     const size_t off_base   = 0u;
-    const size_t off_w1     = kiln_align256(off_base + sz_base);
-    const size_t off_w2     = kiln_align256(off_w1 + sz_w1);
-    const size_t off_anchor = kiln_align256(off_w2 + sz_w2);
+    const size_t off_anchor = kiln_align256(off_base + sz_base);
     const size_t off_otok   = kiln_align256(off_anchor + sz_anchor);
     const size_t off_oprob  = kiln_align256(off_otok + sz_otok);
     const size_t off_onst   = kiln_align256(off_oprob + sz_oprob);
@@ -30310,7 +30366,52 @@ static int ggml_kiln_dspark_megakernel_walk(const void * raw_params) {
         return -11;
     }
 
+    const size_t w_off_w1   = 0u;
+    const size_t w_off_w2   = kiln_align256(w_off_w1 + sz_w1);
+    const size_t w_total_sz = kiln_align256(w_off_w2 + sz_w2);
+    if (w_total_sz == 0u || w_total_sz > kMaxDsparkMegaStageBytes) {
+        return -11;
+    }
+
     std::lock_guard<std::mutex> lk(state->mutex);
+
+    uint64_t fp = 0u;
+    bool needs_upload = true;
+    const size_t slot_idx = state->dspark_wcache.lookup_or_select(
+        p->w1, p->w2, static_cast<uint32_t>(p->n_vocab),
+        static_cast<uint32_t>(n_vocab_in_eff), static_cast<uint32_t>(p->rank),
+        fp, needs_upload);
+
+    auto & wslot = state->dspark_wcache.slots[slot_idx];
+    if (needs_upload || !wslot.handle.bo || wslot.handle.size < w_total_sz) {
+        ensure_idle_locked(state);
+        kiln_device_state::kiln_dspark_mega_weight_bo wbo = wslot.handle;
+        if (!wbo.bo || wbo.size < w_total_sz) {
+            if (wbo.bo) {
+                kiln_gpu_buffer_free(wbo.bo);
+                wbo = {};
+            }
+            const size_t alloc_bytes = (w_total_sz + 65535u) & ~size_t(65535u);
+            if (kiln_gpu_buffer_alloc(state->gpu, alloc_bytes, KILN_GPU_HEAP_GTT, &wbo.bo) != 0 || !wbo.bo ||
+                kiln_gpu_buffer_map(wbo.bo, &wbo.ptr) != 0 || !wbo.ptr) {
+                if (wbo.bo) kiln_gpu_buffer_free(wbo.bo);
+                wslot.valid = false;
+                wslot.handle = {};
+                return -4;
+            }
+            wbo.size = alloc_bytes;
+        }
+        auto * wp = static_cast<uint8_t *>(wbo.ptr);
+        std::memcpy(wp + w_off_w1, p->w1, sz_w1);
+        std::memcpy(wp + w_off_w2, p->w2, sz_w2);
+        const uint64_t w_va = kiln_gpu_buffer_address(wbo.bo);
+        state->dspark_wcache.commit_upload(
+            slot_idx, p->w1, p->w2,
+            static_cast<uint32_t>(p->n_vocab), static_cast<uint32_t>(n_vocab_in_eff),
+            static_cast<uint32_t>(p->rank), fp,
+            w_va + w_off_w1, w_va + w_off_w2, wbo);
+    }
+
     kiln_gpu_buffer * stage_bo = nullptr;
     void * stage_ptr = nullptr;
     if (!ensure_dspark_mega_stage_locked(state, total_sz, stage_bo, stage_ptr)) {
@@ -30322,14 +30423,12 @@ static int ggml_kiln_dspark_megakernel_walk(const void * raw_params) {
     ensure_idle_locked(state);
 
     std::memcpy(base_p + off_base,   p->base_logits,   sz_base);
-    std::memcpy(base_p + off_w1,     p->w1,            sz_w1);
-    std::memcpy(base_p + off_w2,     p->w2,            sz_w2);
     std::memcpy(base_p + off_anchor, p->anchor_tokens, sz_anchor);
 
     ggml_kiln::ka_dspark_mega_walk_t ka = {};
     ka.base_logits_va = base_va + off_base;
-    ka.w1_va          = base_va + off_w1;
-    ka.w2_va          = base_va + off_w2;
+    ka.w1_va          = wslot.w1_va;
+    ka.w2_va          = wslot.w2_va;
     ka.anchor_va      = base_va + off_anchor;
     ka.out_tokens_va  = base_va + off_otok;
     ka.out_probs_va   = base_va + off_oprob;
@@ -30338,21 +30437,31 @@ static int ggml_kiln_dspark_megakernel_walk(const void * raw_params) {
     ka.n_vocab        = static_cast<uint32_t>(p->n_vocab);
     ka.rank           = static_cast<uint32_t>(p->rank);
     ka.p_min          = p->p_min;
-    ka.n_vocab_in     = static_cast<uint32_t>(p->n_vocab_in);
+    ka.n_vocab_in     = static_cast<uint32_t>(n_vocab_in_eff);
     ka.pad0           = 0u;
 
-    kiln_gpu_buffer * bufs[1] = { stage_bo };
+    kiln_gpu_buffer * bufs[2] = { stage_bo, wslot.handle.bo };
     if (launch_async_locked(state, state->kernels.dspark_mega_walk_f32,
                             32u, static_cast<uint32_t>(p->n_blocks), 1u,
-                            &ka, bufs, 1u, 1, 1u) != 0) {
+                            &ka, bufs, 2u, 1, 1u) != 0) {
         return -5;
     }
     ensure_idle_locked(state);
 
-    fast_wc_memcpy(p->out_tokens,  base_p + off_otok,  sz_otok);
-    fast_wc_memcpy(p->out_probs,   base_p + off_oprob, sz_oprob);
-    std::memcpy   (p->out_confs,   p->out_probs,       sz_oprob);
-    fast_wc_memcpy(p->out_n_steps, base_p + off_onst,  sz_onst);
+    fast_wc_memcpy(p->out_tokens, base_p + off_otok, sz_otok);
+    if (p->out_probs) {
+        fast_wc_memcpy(p->out_probs, base_p + off_oprob, sz_oprob);
+    }
+    if (p->out_confs) {
+        if (p->out_probs) {
+            std::memcpy(p->out_confs, p->out_probs, sz_oprob);
+        } else {
+            fast_wc_memcpy(p->out_confs, base_p + off_oprob, sz_oprob);
+        }
+    }
+    if (p->out_n_steps) {
+        fast_wc_memcpy(p->out_n_steps, base_p + off_onst, sz_onst);
+    }
     return 0;
 }
 
@@ -30363,6 +30472,12 @@ static void * ggml_backend_kiln_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (std::strcmp(name, "ggml_kiln_dspark_megakernel_walk") == 0) {
         return reinterpret_cast<void *>(ggml_kiln_dspark_megakernel_walk);
+    }
+    if (std::strcmp(name, "ggml_kiln_dspark_megakernel_get_cache_stats") == 0) {
+        return reinterpret_cast<void *>(ggml_kiln_dspark_megakernel_get_cache_stats);
+    }
+    if (std::strcmp(name, "ggml_kiln_dspark_megakernel_reset_cache") == 0) {
+        return reinterpret_cast<void *>(ggml_kiln_dspark_megakernel_reset_cache);
     }
     return nullptr;
 }

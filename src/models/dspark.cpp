@@ -5,6 +5,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-jetspec.h"
+#include "llama-saguaro.h"
 
 #include <atomic>
 #include <cfloat>
@@ -261,6 +262,9 @@ public:
     const bool greedy;
 };
 
+// Forward declaration for direct device-pointer megakernel dispatch.
+static int dspark_mega_walk_internal(const llama_dspark_mega_params * params, bool weights_are_device_ptrs);
+
 // DSpark (DFlash + Markov & Confidence head): Markov bias on the draft logits, chained per block position
 // rnn_state: [n_embd, n_tokens] per-token state of the Inkling2 rnn head (see llama_batch_ext_select_n_embd_state)
 //   anchor row: f_rnn, an extra rnn input; draft row i: [uniform | 1/temp | 0...] of its draw
@@ -410,19 +414,53 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     // Live greedy Weights-That-Stay persistent megakernel graph path:
     // Dispatches directly via llama_dspark_mega_walk() when LLAMA_DSPARK_MEGAKERNEL=1,
-    // greedy mode without full-block output logits, and host-accessible FP32 Markov weights.
+    // greedy mode without full-block output logits, and either host FP32 OR device-resident CUDA FP32
+    // Markov weights (direct device-pointer zero-copy path!).
     const auto is_host_f32 = [](const ggml_tensor * t) {
         return t != nullptr && t->type == GGML_TYPE_F32 && t->data != nullptr &&
                (t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer));
     };
-    const auto is_opt_host_f32 = [&](const ggml_tensor * t) {
-        return t == nullptr || is_host_f32(t);
+    const auto is_cuda_dev_f32 = [](const ggml_tensor * t) {
+        if (t == nullptr || t->type != GGML_TYPE_F32 || t->data == nullptr || t->buffer == nullptr) {
+            return false;
+        }
+        if (ggml_backend_buffer_is_host(t->buffer)) {
+            return false;
+        }
+        const char * bname = ggml_backend_buffer_name(t->buffer);
+        return bname != nullptr && std::strncmp(bname, "CUDA", 4) == 0;
+    };
+    const bool cuda_mega_avail =
+        ggml_backend_reg_by_name("CUDA") != nullptr &&
+        ggml_backend_reg_get_proc_address(ggml_backend_reg_by_name("CUDA"), "ggml_cuda_dspark_megakernel_walk") != nullptr;
+    const auto is_mega_w_f32 = [&](const ggml_tensor * t) {
+        return is_host_f32(t) || (cuda_mega_avail && is_cuda_dev_f32(t));
+    };
+    const auto is_opt_mega_w_f32 = [&](const ggml_tensor * t) {
+        return t == nullptr || is_mega_w_f32(t);
+    };
+    const auto is_mega_d2t_i32 = [&](const ggml_tensor * t) {
+        if (!t || t->type != GGML_TYPE_I32 || !t->data) {
+            return false;
+        }
+        if (t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer)) {
+            return true;
+        }
+        if (!cuda_mega_avail) {
+            return false;
+        }
+        const char * bname = ggml_backend_buffer_name(t->buffer);
+        return bname != nullptr && std::strncmp(bname, "CUDA", 4) == 0;
     };
     if (mega_enabled && rnn_state && greedy && !out_logits && !is_rnn && !has_conf &&
         block_drafts > i_draft_beg &&
-        is_host_f32(w1) && is_host_f32(w2) && is_opt_host_f32(model.dspark_markov_w2_b) &&
-        (!compact_d2t || (model.d2t && model.d2t->type == GGML_TYPE_I32 && model.d2t->data != nullptr &&
-                          (model.d2t->buffer == nullptr || ggml_backend_buffer_is_host(model.d2t->buffer))))) {
+        is_mega_w_f32(w1) && is_mega_w_f32(w2) && is_opt_mega_w_f32(model.dspark_markov_w2_b) &&
+        (!compact_d2t || is_mega_d2t_i32(model.d2t))) {
+        const bool weights_on_device =
+            !is_host_f32(w1) || !is_host_f32(w2) ||
+            (model.dspark_markov_w2_b != nullptr && !is_host_f32(model.dspark_markov_w2_b)) ||
+            (compact_d2t && model.d2t != nullptr && model.d2t->buffer != nullptr &&
+             !ggml_backend_buffer_is_host(model.d2t->buffer));
         struct dspark_mega_graph_ud {
             const llama_model * model;
             int64_t             n_blocks;
@@ -431,6 +469,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             int64_t             n_embd;
             float               softcap;
             bool                compact_d2t;
+            bool                weights_on_device;
         };
         static std::mutex s_mega_ud_mu;
         static std::deque<dspark_mega_graph_ud> s_mega_ud_pool;
@@ -442,14 +481,14 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
                 if (entry.model == &model && entry.n_blocks == n_blocks &&
                     entry.block_drafts == block_drafts && entry.i_draft_beg == i_draft_beg &&
                     entry.n_embd == n_embd && entry.softcap == softcap &&
-                    entry.compact_d2t == compact_d2t) {
+                    entry.compact_d2t == compact_d2t && entry.weights_on_device == weights_on_device) {
                     ud_ptr = &entry;
                     break;
                 }
             }
             if (!ud_ptr) {
                 s_mega_ud_pool.push_back(dspark_mega_graph_ud{
-                    &model, n_blocks, block_drafts, i_draft_beg, n_embd, softcap, compact_d2t
+                    &model, n_blocks, block_drafts, i_draft_beg, n_embd, softcap, compact_d2t, weights_on_device
                 });
                 ud_ptr = &s_mega_ud_pool.back();
             }
@@ -465,9 +504,14 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             }
             const auto * ud = static_cast<const dspark_mega_graph_ud *>(userdata);
             const llama_model & mdl = *ud->model;
-            const auto check_host_f32 = [](const ggml_tensor * t) {
-                return t != nullptr && t->type == GGML_TYPE_F32 && t->data != nullptr &&
-                       (t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer));
+            const auto check_weight_f32 = [&](const ggml_tensor * t) {
+                if (t == nullptr || t->type != GGML_TYPE_F32 || t->data == nullptr) {
+                    return false;
+                }
+                if (!ud->weights_on_device && t->buffer != nullptr && !ggml_backend_buffer_is_host(t->buffer)) {
+                    return false;
+                }
+                return true;
             };
             const int32_t nb         = static_cast<int32_t>(ud->n_blocks);
             const int32_t b_drafts   = static_cast<int32_t>(ud->block_drafts);
@@ -479,11 +523,12 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             float * out_all = static_cast<float *>(dst->data);
             std::memset(out_all, 0, ggml_nbytes(dst));
 
-            if (!check_host_f32(mdl.dspark_markov_w1) || !check_host_f32(mdl.dspark_markov_w2) ||
-                (mdl.dspark_markov_w2_b && !check_host_f32(mdl.dspark_markov_w2_b)) ||
+            if (!check_weight_f32(mdl.dspark_markov_w1) || !check_weight_f32(mdl.dspark_markov_w2) ||
+                (mdl.dspark_markov_w2_b && !check_weight_f32(mdl.dspark_markov_w2_b)) ||
                 mdl.dspark_markov_w2->ne[1] < nv ||
                 mdl.dspark_markov_w1->ne[0] != mdl.dspark_markov_w2->ne[0]) {
-                LLAMA_LOG_ERROR("dspark_mega_graph_cb: invalid or non-host Markov weight tensors (nv=%d)\n", nv);
+                LLAMA_LOG_ERROR("dspark_mega_graph_cb: invalid Markov weight tensors (nv=%d, dev=%d)\n",
+                        nv, ud->weights_on_device ? 1 : 0);
                 return;
             }
             const int32_t rank       = static_cast<int32_t>(mdl.dspark_markov_w1->ne[0]);
@@ -528,8 +573,8 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             mp.softcap       = ud->softcap;
             mp.p_min         = 0.0f;
 
-            int walk_rc = llama_dspark_mega_walk(&mp);
-            if (walk_rc != 0) {
+            int walk_rc = dspark_mega_walk_internal(&mp, ud->weights_on_device);
+            if (walk_rc != 0 && !ud->weights_on_device) {
                 LLAMA_LOG_WARN("dspark_mega_graph_cb: megakernel walk failed (rc=%d), retrying host reference\n", walk_rc);
                 walk_rc = llama_dspark_mega_walk_reference(&mp);
             }
@@ -1286,11 +1331,172 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
 namespace {
 
 using dspark_mega_proc_t = int (*)(const llama_dspark_mega_params *);
+using dspark_cuda_cache_stats_proc_t = void (*)(llama_dspark_mega_cache_stats *);
+using dspark_cuda_cache_reset_proc_t = void (*)(void);
 
 static std::atomic<uint64_t> g_dspark_mega_gpu_dispatches{0};
 static std::atomic<uint64_t> g_dspark_mega_host_fallbacks{0};
 static std::atomic<uint64_t> g_dspark_mega_steps_emitted{0};
 static std::atomic<uint64_t> g_dspark_mega_early_stops{0};
+
+// Unified 4-slot LRU persistent weight cache (for host/dispatch tracking & non-CUDA backends).
+// Keys on (w1_ptr, w2_ptr, optional weights, n_vocab, n_vocab_in, rank) + O(1) strided content
+// fingerprint so repeated walks across 20 calls upload W1/W2 ONCE and invalidate safely on mutation.
+struct dspark_dispatch_weight_slot {
+    bool         valid      = false;
+    uint64_t     lru_tick   = 0u;
+    uint64_t     fp         = 0u;
+    const void * w1         = nullptr;
+    const void * w2         = nullptr;
+    const void * w2_b       = nullptr;
+    const void * joint_proj = nullptr;
+    const void * conf_proj  = nullptr;
+    const void * d2t        = nullptr;
+    int32_t      n_vocab    = 0;
+    int32_t      n_vocab_in = 0;
+    int32_t      rank       = 0;
+};
+
+struct dspark_dispatch_weight_cache {
+    static constexpr size_t kSlots = 4u;
+    std::mutex mu;
+    dspark_dispatch_weight_slot slots[kSlots];
+    uint64_t tick = 1u;
+    uint64_t weight_uploads = 0u;
+    uint64_t weight_cache_hits = 0u;
+    uint64_t weight_cache_invalidations = 0u;
+
+    static inline uint64_t mix64(uint64_t h) {
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+        return h ^ (h >> 31);
+    }
+
+    static uint64_t fingerprint_buf(const void * ptr, size_t nbytes) {
+        if (!ptr || nbytes == 0u) {
+            return 0u;
+        }
+        const auto * p = static_cast<const uint8_t *>(ptr);
+        uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(nbytes);
+        auto feed = [&](size_t off) {
+            uint32_t w = 0u;
+            if (off + sizeof(uint32_t) <= nbytes) {
+                std::memcpy(&w, p + off, sizeof(uint32_t));
+            } else if (off < nbytes) {
+                std::memcpy(&w, p + off, nbytes - off);
+            }
+            h ^= static_cast<uint64_t>(w);
+            h *= 1099511628211ULL;
+        };
+        feed(0u);
+        if (nbytes > 4u) {
+            feed(nbytes - 4u);
+        }
+        const size_t stride = std::max<size_t>(4u, (nbytes / 64u) & ~size_t(3u));
+        for (size_t off = stride; off + 4u <= nbytes; off += stride) {
+            feed(off);
+        }
+        return mix64(h);
+    }
+
+    void observe_weights(const llama_dspark_mega_params * p) {
+        if (!p || !p->w1 || !p->w2 || p->n_vocab <= 0 || p->rank <= 0) {
+            return;
+        }
+        const int32_t n_vin = (p->n_vocab_in > 0) ? p->n_vocab_in : p->n_vocab;
+        uint64_t fp = fingerprint_buf(p->w1, static_cast<size_t>(n_vin) * static_cast<size_t>(p->rank) * sizeof(float));
+        fp = mix64(fp ^ fingerprint_buf(p->w2, static_cast<size_t>(p->n_vocab) * static_cast<size_t>(p->rank) * sizeof(float)));
+        if (p->w2_b) {
+            fp = mix64(fp ^ fingerprint_buf(p->w2_b, static_cast<size_t>(p->n_vocab) * sizeof(float)));
+        }
+        if (p->joint_proj && p->n_joint > 0) {
+            fp = mix64(fp ^ fingerprint_buf(p->joint_proj, static_cast<size_t>(3 * p->rank) * static_cast<size_t>(p->n_joint) * sizeof(float)));
+        }
+        if (p->conf_proj && p->n_embd > 0) {
+            fp = mix64(fp ^ fingerprint_buf(p->conf_proj, static_cast<size_t>(p->n_embd + p->rank) * sizeof(float)));
+        }
+        if (p->d2t) {
+            fp = mix64(fp ^ fingerprint_buf(p->d2t, static_cast<size_t>(p->n_vocab) * sizeof(int32_t)));
+        }
+
+        std::lock_guard<std::mutex> lk(mu);
+        int      match_idx = -1;
+        size_t   lru_idx   = 0u;
+        uint64_t min_tick  = UINT64_MAX;
+        for (size_t i = 0; i < kSlots; ++i) {
+            const auto & s = slots[i];
+            if (s.valid && s.w1 == p->w1 && s.w2 == p->w2 && s.w2_b == p->w2_b &&
+                s.joint_proj == p->joint_proj && s.conf_proj == p->conf_proj && s.d2t == p->d2t &&
+                s.n_vocab == p->n_vocab && s.n_vocab_in == n_vin && s.rank == p->rank) {
+                match_idx = static_cast<int>(i);
+                break;
+            }
+            if (!s.valid) {
+                lru_idx  = i;
+                min_tick = 0u;
+            } else if (s.lru_tick < min_tick) {
+                min_tick = s.lru_tick;
+                lru_idx  = i;
+            }
+        }
+
+        if (match_idx >= 0) {
+            auto & s = slots[static_cast<size_t>(match_idx)];
+            if (s.fp == fp) {
+                s.lru_tick = ++tick;
+                weight_cache_hits++;
+                return;
+            }
+            s.fp       = fp;
+            s.lru_tick = ++tick;
+            weight_cache_invalidations++;
+            weight_uploads++;
+            return;
+        }
+
+        auto & s = slots[lru_idx];
+        s.valid      = true;
+        s.lru_tick   = ++tick;
+        s.fp         = fp;
+        s.w1         = p->w1;
+        s.w2         = p->w2;
+        s.w2_b       = p->w2_b;
+        s.joint_proj = p->joint_proj;
+        s.conf_proj  = p->conf_proj;
+        s.d2t        = p->d2t;
+        s.n_vocab    = p->n_vocab;
+        s.n_vocab_in = n_vin;
+        s.rank       = p->rank;
+        weight_uploads++;
+    }
+
+    void get_stats(llama_dspark_mega_cache_stats * out) {
+        std::lock_guard<std::mutex> lk(mu);
+        uint32_t res = 0u;
+        for (size_t i = 0; i < kSlots; ++i) {
+            if (slots[i].valid) res++;
+        }
+        out->weight_uploads             = weight_uploads;
+        out->weight_cache_hits          = weight_cache_hits;
+        out->weight_cache_invalidations = weight_cache_invalidations;
+        out->resident_slots             = res;
+    }
+
+    void reset() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = 0; i < kSlots; ++i) {
+            slots[i] = dspark_dispatch_weight_slot{};
+        }
+        weight_uploads             = 0u;
+        weight_cache_hits          = 0u;
+        weight_cache_invalidations = 0u;
+    }
+};
+
+static dspark_dispatch_weight_cache & get_dspark_dispatch_cache() {
+    static dspark_dispatch_weight_cache cache;
+    return cache;
+}
 
 static inline float dspark_cpu_sigmoid(float x) {
     if (x >= 0.0f) {
@@ -1321,12 +1527,12 @@ static dspark_mega_proc_t dspark_resolve_gpu_proc() {
 }
 
 static int dspark_walk_host_impl(const llama_dspark_mega_params * p, bool vocab_tiled) {
-    if (!p || !p->base_logits || !p->w1 || !p->w2 || !p->anchor_tokens ||
-        !p->out_tokens || !p->out_probs || !p->out_confs || !p->out_n_steps) {
+    if (!p || !p->base_logits || !p->w1 || !p->w2 || !p->anchor_tokens || !p->out_tokens) {
         return -1;
     }
+    const int32_t n_vocab_in = (p->n_vocab_in > 0) ? p->n_vocab_in : p->n_vocab;
     if (p->n_blocks <= 0 || p->n_steps <= 0 || p->n_vocab <= 0 ||
-        p->n_vocab_in <= 0 || p->rank <= 0) {
+        n_vocab_in <= 0 || p->rank <= 0) {
         return -2;
     }
 
@@ -1343,7 +1549,9 @@ static int dspark_walk_host_impl(const llama_dspark_mega_params * p, bool vocab_
     for (int32_t blk = 0; blk < p->n_blocks; ++blk) {
         std::fill(state.begin(), state.end(), 0.0f);
         int32_t prev = p->anchor_tokens[blk];
-        p->out_n_steps[blk] = 0;
+        if (p->out_n_steps) {
+            p->out_n_steps[blk] = 0;
+        }
 
         const float * blk_base   = p->base_logits + static_cast<size_t>(blk) * static_cast<size_t>(p->n_steps) * static_cast<size_t>(V);
         const float * blk_hidden = p->hidden   ? (p->hidden   + static_cast<size_t>(blk) * static_cast<size_t>(p->n_steps) * static_cast<size_t>(p->n_embd)) : nullptr;
@@ -1351,11 +1559,11 @@ static int dspark_walk_host_impl(const llama_dspark_mega_params * p, bool vocab_
         const float * blk_cinp   = p->conf_inp ? (p->conf_inp + static_cast<size_t>(blk) * static_cast<size_t>(p->n_steps) * static_cast<size_t>(p->n_embd)) : nullptr;
 
         int32_t * blk_otok  = p->out_tokens + static_cast<size_t>(blk) * static_cast<size_t>(p->n_steps);
-        float   * blk_oprob = p->out_probs  + static_cast<size_t>(blk) * static_cast<size_t>(p->n_steps);
-        float   * blk_oconf = p->out_confs  + static_cast<size_t>(blk) * static_cast<size_t>(p->n_steps);
+        float   * blk_oprob = p->out_probs ? (p->out_probs + static_cast<size_t>(blk) * static_cast<size_t>(p->n_steps)) : nullptr;
+        float   * blk_oconf = p->out_confs ? (p->out_confs + static_cast<size_t>(blk) * static_cast<size_t>(p->n_steps)) : nullptr;
 
         for (int32_t step = 0; step < p->n_steps; ++step) {
-            const int32_t prev_safe = (prev >= 0 && prev < p->n_vocab_in) ? prev : 0;
+            const int32_t prev_safe = (prev >= 0 && prev < n_vocab_in) ? prev : 0;
             const float * w1_row    = p->w1 + static_cast<size_t>(prev_safe) * static_cast<size_t>(R);
 
             if (!is_rnn) {
@@ -1501,11 +1709,11 @@ static int dspark_walk_host_impl(const llama_dspark_mega_params * p, bool vocab_
             }
 
             const int32_t tok = p->d2t ? p->d2t[best_idx] : best_idx;
-            blk_otok[step]      = tok;
-            blk_oprob[step]     = max_prob;
-            blk_oconf[step]     = conf;
-            prev                = tok;
-            p->out_n_steps[blk] = step + 1;
+            blk_otok[step] = tok;
+            if (blk_oprob) blk_oprob[step] = max_prob;
+            if (blk_oconf) blk_oconf[step] = conf;
+            prev = tok;
+            if (p->out_n_steps) p->out_n_steps[blk] = step + 1;
         }
     }
 
@@ -1534,46 +1742,141 @@ int llama_dspark_mega_walk_reference(const llama_dspark_mega_params * params) {
     return dspark_walk_host_impl(params, /*vocab_tiled=*/ false);
 }
 
-int llama_dspark_mega_walk(const llama_dspark_mega_params * params) {
+static int dspark_mega_walk_internal(const llama_dspark_mega_params * params, bool weights_are_device_ptrs) {
     if (!params) {
         return -1;
     }
 
+    // Normalize optional outputs and n_vocab_in cleanly so backends requiring non-null
+    // output pointers (e.g., KILN0) never fail with rc=-1 when callers omit optional buffers.
+    std::vector<float>   tmp_probs;
+    std::vector<float>   tmp_confs;
+    std::vector<int32_t> tmp_nsteps;
+    llama_dspark_mega_params norm = *params;
+    if (norm.n_vocab_in <= 0 && norm.n_vocab > 0) {
+        norm.n_vocab_in = norm.n_vocab;
+    }
+    if (norm.n_blocks > 0 && norm.n_steps > 0) {
+        const size_t n_out = static_cast<size_t>(norm.n_blocks) * static_cast<size_t>(norm.n_steps);
+        if (!norm.out_probs) {
+            tmp_probs.assign(n_out, 0.0f);
+            norm.out_probs = tmp_probs.data();
+        }
+        if (!norm.out_confs) {
+            tmp_confs.assign(n_out, 0.0f);
+            norm.out_confs = tmp_confs.data();
+        }
+        if (!norm.out_n_steps) {
+            tmp_nsteps.assign(static_cast<size_t>(norm.n_blocks), 0);
+            norm.out_n_steps = tmp_nsteps.data();
+        }
+    }
+
     int rc = -1;
-    bool dispatched_gpu = false;
+    bool dispatched_gpu      = false;
+    bool cuda_exports_cstats = false;
+    bool kiln_exports_cstats = false;
 
     if (llama_dspark_mega_is_enabled()) {
-        if (dspark_mega_proc_t fn = dspark_resolve_gpu_proc()) {
-            rc = fn(params);
-            if (rc == 0) {
-                dispatched_gpu = true;
-                g_dspark_mega_gpu_dispatches.fetch_add(1, std::memory_order_relaxed);
-            } else if (rc != -10) {
-                LLAMA_LOG_WARN("dspark_mega_walk: GPU proc failed (rc=%d), falling back to host walk\n", rc);
+        if (ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA")) {
+            cuda_exports_cstats =
+                ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_dspark_megakernel_get_cache_stats") != nullptr;
+            if (void * fn = ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_dspark_megakernel_walk")) {
+                rc = reinterpret_cast<dspark_mega_proc_t>(fn)(&norm);
+                if (rc == 0) {
+                    dispatched_gpu = true;
+                    g_dspark_mega_gpu_dispatches.fetch_add(1, std::memory_order_relaxed);
+                } else if (rc != -10) {
+                    LLAMA_LOG_WARN("dspark_mega_walk: CUDA proc failed (rc=%d), falling back\n", rc);
+                }
+            }
+        }
+        if (!dispatched_gpu && !weights_are_device_ptrs) {
+            if (ggml_backend_reg_t kiln_reg = ggml_backend_reg_by_name("KILN")) {
+                kiln_exports_cstats =
+                    ggml_backend_reg_get_proc_address(kiln_reg, "ggml_kiln_dspark_megakernel_get_cache_stats") != nullptr;
+            }
+            if (dspark_mega_proc_t fn = dspark_resolve_gpu_proc()) {
+                rc = fn(&norm);
+                if (rc == 0) {
+                    dispatched_gpu = true;
+                    g_dspark_mega_gpu_dispatches.fetch_add(1, std::memory_order_relaxed);
+                } else if (rc != -10) {
+                    LLAMA_LOG_WARN("dspark_mega_walk: GPU proc failed (rc=%d), falling back to host walk\n", rc);
+                }
             }
         }
     }
 
     if (!dispatched_gpu) {
-        rc = dspark_walk_host_impl(params, /*vocab_tiled=*/ true);
+        if (weights_are_device_ptrs) {
+            return -1; // Never dereference device-only weight pointers on CPU.
+        }
+        rc = dspark_walk_host_impl(&norm, /*vocab_tiled=*/ true);
         if (rc == 0) {
             g_dspark_mega_host_fallbacks.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
-    if (rc == 0 && params->out_n_steps) {
+    if (rc == 0 && !weights_are_device_ptrs && !(dispatched_gpu && (cuda_exports_cstats || kiln_exports_cstats))) {
+        get_dspark_dispatch_cache().observe_weights(&norm);
+    }
+
+    if (rc == 0 && norm.out_n_steps) {
         uint64_t emitted = 0;
         uint64_t stops   = 0;
-        for (int32_t b = 0; b < params->n_blocks; ++b) {
-            const int32_t n = params->out_n_steps[b];
+        for (int32_t b = 0; b < norm.n_blocks; ++b) {
+            const int32_t n = norm.out_n_steps[b];
             if (n > 0) emitted += static_cast<uint64_t>(n);
-            if (n < params->n_steps) stops += 1;
+            if (n < norm.n_steps) stops += 1;
         }
         g_dspark_mega_steps_emitted.fetch_add(emitted, std::memory_order_relaxed);
         g_dspark_mega_early_stops.fetch_add(stops, std::memory_order_relaxed);
     }
 
     return rc;
+}
+
+int llama_dspark_mega_walk(const llama_dspark_mega_params * params) {
+    return dspark_mega_walk_internal(params, /*weights_are_device_ptrs=*/ false);
+}
+
+void llama_dspark_mega_get_cache_stats(llama_dspark_mega_cache_stats * out_stats) {
+    if (!out_stats) {
+        return;
+    }
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    if (ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA")) {
+        if (void * fn = ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_dspark_megakernel_get_cache_stats")) {
+            reinterpret_cast<dspark_cuda_cache_stats_proc_t>(fn)(out_stats);
+            if (out_stats->weight_uploads > 0u || out_stats->weight_cache_hits > 0u) {
+                return;
+            }
+        }
+    }
+    if (ggml_backend_reg_t kiln_reg = ggml_backend_reg_by_name("KILN")) {
+        if (void * fn = ggml_backend_reg_get_proc_address(kiln_reg, "ggml_kiln_dspark_megakernel_get_cache_stats")) {
+            reinterpret_cast<dspark_cuda_cache_stats_proc_t>(fn)(out_stats);
+            if (out_stats->weight_uploads > 0u || out_stats->weight_cache_hits > 0u) {
+                return;
+            }
+        }
+    }
+    get_dspark_dispatch_cache().get_stats(out_stats);
+}
+
+void llama_dspark_mega_reset_cache(void) {
+    if (ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA")) {
+        if (void * fn = ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_dspark_megakernel_reset_cache")) {
+            reinterpret_cast<dspark_cuda_cache_reset_proc_t>(fn)();
+        }
+    }
+    if (ggml_backend_reg_t kiln_reg = ggml_backend_reg_by_name("KILN")) {
+        if (void * fn = ggml_backend_reg_get_proc_address(kiln_reg, "ggml_kiln_dspark_megakernel_reset_cache")) {
+            reinterpret_cast<dspark_cuda_cache_reset_proc_t>(fn)();
+        }
+    }
+    get_dspark_dispatch_cache().reset();
 }
 
 void llama_dspark_mega_get_stats(llama_dspark_mega_stats * out_stats) {

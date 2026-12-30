@@ -401,6 +401,17 @@ bool common_speculative_saguaro_prefetch_async(
         const llama_tokens                               & current_draft,
         const std::vector<std::vector<llama_token_data>> * draft_q = nullptr);
 
+// Seed zero-cost DFlash2 selector-lattice partial-accept correction branches directly into
+// the Saguaro speculation cache without touching ctx_dft KV or hidden-state buffers.
+int32_t common_speculative_saguaro_seed_lattice_branches(
+        common_speculative                             * spec,
+        llama_seq_id                                     seq_id,
+        int64_t                                          anchor_pos,
+        const llama_tokens                             & prefix,
+        const common_speculative_dflash2_lattice_block & blk0,
+        int32_t                                          max_branches = 4,
+        float                                            cal_temp     = 1.0f);
+
 bool common_speculative_saguaro_stats(
         const common_speculative * spec,
         llama_saguaro_stats * out_stats);
