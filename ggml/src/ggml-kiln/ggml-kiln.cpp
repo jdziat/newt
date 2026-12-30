@@ -11899,8 +11899,11 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                         rk.sinks_nb1  = sinks ? static_cast<uint32_t>(sinks->nb[1]) : 0u;
                         rk.sinks_ne1  = sinks ? static_cast<uint32_t>(sinks->ne[1]) : 1u;
                         kiln_gpu_buffer * rbufs[3] = { split_bo, bod, bosi };
+                        // Pass 1 (fattn_ggml_kv_d256_f32) cleared state->cur_barrier/gl1_dirty, so pass 2
+                        // MUST use unconditional barrier=2 (CS_PARTIAL_FLUSH + GL2/GL1/GL0 acquire) to
+                        // guarantee all split partials in split_bo are visible before reduction.
                         rc = launch_async_locked(state, state->kernels.fattn_ggml_kv_reduce_f32,
-                                                 32u, H_Q, B, &rk, rbufs, bosi ? 3u : 2u, 4);
+                                                 32u, H_Q, B, &rk, rbufs, bosi ? 3u : 2u, /*barrier=*/ 2);
                         return rc == 0 ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
                     }
 

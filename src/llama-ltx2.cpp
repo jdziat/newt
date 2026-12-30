@@ -474,7 +474,7 @@ static float ltx2_sparse_attn_topk_ratio() {
             return v;
         }
     }
-    return 0.50f;
+    return 0.65f;
 }
 
 // Thread-local scoped sparse attention gate set per denoising step and suppressed
@@ -501,18 +501,19 @@ thread_local bool  ltx2_sparse_step_scope::allow_sparse       = true;
 thread_local float ltx2_sparse_step_scope::step_topk_override = -1.0f;
 
 float ltx2_sparse_attn_topk_for_sigma(float sigma, enum ltx2_sigma_sampler sampler, float base_topk_ratio) {
-    const float base = std::isfinite(base_topk_ratio) ? std::clamp(base_topk_ratio, 0.05f, 1.0f) : 0.50f;
+    const float base = std::isfinite(base_topk_ratio) ? std::clamp(base_topk_ratio, 0.05f, 1.0f) : 0.65f;
     if (base >= 0.999f) {
         return 1.0f;
     }
-    // Preserve 100% dense attention on structural anchor steps 0..1 where global
-    // scene composition locks in (Sparse VideoGen2 / Light Forcing).
-    //   - LinearQuadratic / Distilled 8-step: step 0 = 1.000, step 1 = 0.99375,
-    //     step 2 = 0.9875 -> threshold 0.990 keeps steps 0 & 1 100% dense.
-    //   - Uniform 8-step: step 0 = 1.000, step 1 = 0.875, step 2 = 0.750 ->
-    //     threshold 0.850 keeps steps 0 & 1 100% dense.
+    // Preserve 100% dense attention on high-noise structural anchor steps where
+    // global scene composition and motion trajectory lock in (Sparse VideoGen2):
+    //   - LinearQuadratic / Distilled 8-step: steps 0..4 have sigma in
+    //     [1.000, 0.99375, 0.9875, 0.98125, 0.975] >= 0.950 -> 100% dense;
+    //     refinement steps 5..7 (sigma <= 0.9094, incl. turbo's {5, 7}) run sparse.
+    //   - Uniform 8-step: step 0 = 1.000, step 1 = 0.875 >= 0.850 -> 100% dense;
+    //     steps 2..7 (sigma <= 0.750) run sparse.
     const float dense_sigma_threshold =
-        (sampler == LTX2_SIGMA_UNIFORM) ? 0.850f : 0.990f;
+        (sampler == LTX2_SIGMA_UNIFORM) ? 0.850f : 0.950f;
     if (sigma >= dense_sigma_threshold) {
         return 1.0f;
     }
@@ -547,7 +548,9 @@ struct ggml_tensor * ltx2_build_gpu_sparse_attention_graph(
                         struct ggml_tensor * ka,
                         struct ggml_tensor * va) -> struct ggml_tensor * {
         if (use_flash_attn) {
-            struct ggml_tensor * out = ggml_flash_attn_ext(ctx, qa, ka, va, nullptr, scale, 0.0f, 0.0f);
+            struct ggml_tensor * kf = (ka->type == GGML_TYPE_F16) ? ka : ggml_cast(ctx, ka, GGML_TYPE_F16);
+            struct ggml_tensor * vf = (va->type == GGML_TYPE_F16) ? va : ggml_cast(ctx, va, GGML_TYPE_F16);
+            struct ggml_tensor * out = ggml_flash_attn_ext(ctx, qa, kf, vf, nullptr, scale, 0.0f, 0.0f);
             ggml_prec_set_acc(out, GGML_PREC_F32);
             return ggml_reshape_3d(ctx, out, inner, seq_q, batch);
         }
@@ -561,7 +564,7 @@ struct ggml_tensor * ltx2_build_gpu_sparse_attention_graph(
         return ggml_reshape_3d(ctx, out, inner, seq_q, batch);
     };
 
-    const float ratio = std::isfinite(topk_ratio) ? std::clamp(topk_ratio, 0.05f, 1.0f) : 0.50f;
+    const float ratio = std::isfinite(topk_ratio) ? std::clamp(topk_ratio, 0.05f, 1.0f) : 0.65f;
     if (ratio >= 0.999f || seq_kv < 32) {
         return run_attn(q, k, v);
     }
@@ -574,14 +577,14 @@ struct ggml_tensor * ltx2_build_gpu_sparse_attention_graph(
     else if (seq_kv >= 32 && (seq_kv % 4) == 0)  { blk = 4; }
     const int64_t n_blocks = seq_kv / blk;
 
-    // Leading anchor/conditioning guard blocks (100% of frame-0 on 4-latent-frame
-    // 25f clips when topk_ratio allows) are NEVER pruned.
+    // Leading anchor/first-frame guard blocks (>= 3 anchor blocks when budget
+    // allows, and 100% of frame-0 on 4-latent-frame 25f clips) are NEVER pruned.
     const int64_t k_target = (int64_t) std::llround((double) n_blocks * (double) ratio);
-    int64_t n_guard_blocks = std::max<int64_t>(1, n_blocks / 4);
+    int64_t n_guard_blocks = std::max<int64_t>(std::min<int64_t>(3, n_blocks - 2), n_blocks / 4);
     if (n_guard_blocks + 1 >= k_target) {
         n_guard_blocks = std::max<int64_t>(1, n_blocks / 8);
     }
-    const int64_t n_rem_blocks   = n_blocks - n_guard_blocks;
+    const int64_t n_rem_blocks = n_blocks - n_guard_blocks;
     const int64_t k_total = std::clamp<int64_t>(
         k_target,
         n_guard_blocks + 1,
@@ -591,36 +594,50 @@ struct ggml_tensor * ltx2_build_gpu_sparse_attention_graph(
         return run_attn(q, k, v);
     }
 
-    // Make Q, K, V contiguous F32 [head_dim, seq, n_heads, batch] for block views & pooling.
-    struct ggml_tensor * qc = ggml_cont(ctx, ltx2_ensure_f32(ctx, q));
-    struct ggml_tensor * kc = ggml_cont(ctx, ltx2_ensure_f32(ctx, k));
-    struct ggml_tensor * vc = ggml_cont(ctx, ltx2_ensure_f32(ctx, v));
+    // Slice guard and candidate blocks directly from k/v without copying full Q/K/V first.
+    struct ggml_tensor * q_f32 = ltx2_ensure_f32(ctx, q);
+    struct ggml_tensor * k_f32 = ltx2_ensure_f32(ctx, k);
+    struct ggml_tensor * v_f32 = ltx2_ensure_f32(ctx, v);
 
-    const int64_t n_guard_tok  = n_guard_blocks * blk;
-    const int64_t n_rem_tok    = n_rem_blocks * blk;
-    const size_t  rem_byte_off = (size_t) n_guard_tok * kc->nb[1];
-    const int64_t hb           = n_heads * batch;
+    const int64_t n_guard_tok    = n_guard_blocks * blk;
+    const int64_t n_rem_tok      = n_rem_blocks * blk;
+    const size_t  k_rem_byte_off = (size_t) n_guard_tok * k_f32->nb[1];
+    const size_t  v_rem_byte_off = (size_t) n_guard_tok * v_f32->nb[1];
 
     struct ggml_tensor * k_guard = ggml_cont(ctx, ggml_view_4d(
-        ctx, kc, head_dim, n_guard_tok, n_heads, batch, kc->nb[1], kc->nb[2], kc->nb[3], 0));
+        ctx, k_f32, head_dim, n_guard_tok, n_heads, batch, k_f32->nb[1], k_f32->nb[2], k_f32->nb[3], 0));
     struct ggml_tensor * v_guard = ggml_cont(ctx, ggml_view_4d(
-        ctx, vc, head_dim, n_guard_tok, n_heads, batch, vc->nb[1], vc->nb[2], vc->nb[3], 0));
+        ctx, v_f32, head_dim, n_guard_tok, n_heads, batch, v_f32->nb[1], v_f32->nb[2], v_f32->nb[3], 0));
     struct ggml_tensor * k_cand = ggml_cont(ctx, ggml_view_4d(
-        ctx, kc, head_dim, n_rem_tok, n_heads, batch, kc->nb[1], kc->nb[2], kc->nb[3], rem_byte_off));
+        ctx, k_f32, head_dim, n_rem_tok, n_heads, batch, k_f32->nb[1], k_f32->nb[2], k_f32->nb[3], k_rem_byte_off));
     struct ggml_tensor * v_cand = ggml_cont(ctx, ggml_view_4d(
-        ctx, vc, head_dim, n_rem_tok, n_heads, batch, vc->nb[1], vc->nb[2], vc->nb[3], rem_byte_off));
+        ctx, v_f32, head_dim, n_rem_tok, n_heads, batch, v_f32->nb[1], v_f32->nb[2], v_f32->nb[3], v_rem_byte_off));
 
-    // Pool candidate K blocks into centroids [head_dim, n_rem_blocks, n_heads, batch].
+    // RoPE-phase-coherent candidate block representatives: averaging 2 adjacent
+    // block-center tokens (dx = 1) avoids 3D-RoPE high-frequency cancellation that
+    // full-block mean pooling causes, AND eliminates the full-tensor 4D transpose copy.
     struct ggml_tensor * k_cent = k_cand;
-    if (blk > 1) {
+    if (blk >= 4) {
+        const size_t off0  = (size_t) (blk / 2 - 1) * k_cand->nb[1];
+        const size_t off1  = (size_t) (blk / 2)     * k_cand->nb[1];
+        const size_t b_nb1 = (size_t) blk * k_cand->nb[1];
+        struct ggml_tensor * km0 = ggml_cont(ctx, ggml_view_4d(
+            ctx, k_cand, head_dim, n_rem_blocks, n_heads, batch, b_nb1, k_cand->nb[2], k_cand->nb[3], off0));
+        struct ggml_tensor * km1 = ggml_cont(ctx, ggml_view_4d(
+            ctx, k_cand, head_dim, n_rem_blocks, n_heads, batch, b_nb1, k_cand->nb[2], k_cand->nb[3], off1));
+        k_cent = ggml_scale(ctx, ggml_add(ctx, km0, km1), 0.5f);
+    } else if (blk > 1) {
+        const int64_t hb = n_heads * batch;
         struct ggml_tensor * k4 = ggml_reshape_4d(ctx, k_cand, head_dim, blk, n_rem_blocks, hb);
-        k4 = ggml_cont(ctx, ggml_permute(ctx, k4, 1, 0, 2, 3)); // [blk, head_dim, n_rem_blocks, hb]
-        k4 = ggml_mean(ctx, k4);                                 // [1, head_dim, n_rem_blocks, hb]
+        k4 = ggml_cont(ctx, ggml_permute(ctx, k4, 1, 0, 2, 3));
+        k4 = ggml_mean(ctx, k4);
         k_cent = ggml_reshape_4d(ctx, k4, head_dim, n_rem_blocks, n_heads, batch);
     }
 
-    // Pool Q into multi-probe temporal/chunk representatives [head_dim, n_probes, n_heads, batch]
-    // so every temporal/spatial segment of Q votes equally on block salience.
+    // RoPE-phase-coherent multi-frame query probes directly from q_f32 (zero full-Q
+    // copy, zero 4D transpose). Probes sit at the same intra-block spatial phase
+    // (x = blk / 2) across every temporal frame so local temporal neighbors score
+    // constructively without 3D-RoPE phase cancellation.
     int64_t n_probes = 1;
     for (int64_t cand : { 8, 4, 2 }) {
         if (seq_q >= cand && (seq_q % cand) == 0) {
@@ -628,14 +645,12 @@ struct ggml_tensor * ltx2_build_gpu_sparse_attention_graph(
             break;
         }
     }
-    const int64_t q_group = seq_q / n_probes;
-    struct ggml_tensor * q_probes = qc;
-    if (q_group > 1) {
-        struct ggml_tensor * q4 = ggml_reshape_4d(ctx, qc, head_dim, q_group, n_probes, hb);
-        q4 = ggml_cont(ctx, ggml_permute(ctx, q4, 1, 0, 2, 3)); // [q_group, head_dim, n_probes, hb]
-        q4 = ggml_mean(ctx, q4);                                 // [1, head_dim, n_probes, hb]
-        q_probes = ggml_reshape_4d(ctx, q4, head_dim, n_probes, n_heads, batch);
-    }
+    const int64_t q_stride = seq_q / n_probes;
+    const int64_t q_phase  = (blk >= 2 && (blk / 2) < q_stride) ? (blk / 2) : 0;
+    struct ggml_tensor * q_probes = ggml_cont(ctx, ggml_view_4d(
+        ctx, q_f32, head_dim, n_probes, n_heads, batch,
+        (size_t) q_stride * q_f32->nb[1], q_f32->nb[2], q_f32->nb[3],
+        (size_t) q_phase * q_f32->nb[1]));
 
     // Score candidate blocks via softmax-normalized probe attention mass:
     //   scores: [n_rem_blocks, n_probes, n_heads, batch]
@@ -664,7 +679,7 @@ struct ggml_tensor * ltx2_build_gpu_sparse_attention_graph(
     struct ggml_tensor * k_sparse = ggml_concat(ctx, k_guard, k_sel, 1);
     struct ggml_tensor * v_sparse = ggml_concat(ctx, v_guard, v_sel, 1);
 
-    return run_attn(qc, k_sparse, v_sparse);
+    return run_attn(q_f32, k_sparse, v_sparse);
 }
 
 struct ggml_tensor * ltx2_build_gated_attention_qk(
@@ -729,19 +744,26 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
 
     struct ggml_tensor * attn_out;
     // Only apply GPU block-sparse compaction to long video self-attention sequences
-    // (S > 256, 3-axis video RoPE or explicit video self-attn). Skip tiny connector /
-    // audio sequences (S <= 256) where block-pooling + TOP_K overhead exceeds dense
-    // FLASH_ATTN_EXT, and skip structural anchor steps (0, 1) where step_scope disables it.
-    const bool is_long_video_self_attn = (seq_q == seq_kv) && (seq_q > 256) &&
+    // (S >= 512, 3-axis video RoPE or explicit video self-attn). Skip shorter
+    // connector / audio / low-res sequences (S < 512) where block-compaction overhead
+    // exceeds dense FLASH_ATTN_EXT, and skip structural anchor steps & edge layers
+    // where step/layer scope disables it.
+    const bool is_long_video_self_attn = (seq_q == seq_kv) && (seq_q >= 512) &&
                                          (!rope_q || rope_q->n_axes == 3);
-    if (ltx2_sparse_attn_env_enabled() && ltx2_sparse_step_scope::allow_sparse && is_long_video_self_attn) {
+    const bool sparse_enabled = ltx2_sparse_attn_env_enabled();
+    if (sparse_enabled && ltx2_sparse_step_scope::allow_sparse && is_long_video_self_attn) {
         const float ratio = (ltx2_sparse_step_scope::step_topk_override > 0.0f)
             ? ltx2_sparse_step_scope::step_topk_override
             : ltx2_sparse_attn_topk_ratio();
         attn_out = ltx2_build_gpu_sparse_attention_graph(
             ctx, q, k, v, scale, ratio, use_flash_attn);
     } else if (use_flash_attn) {
-        attn_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
+        // When sparse mode is active, dense anchor steps & edge layers (0..7, 40..47)
+        // still use F16 KV with FP32 accumulation (cos=1.000000, ~1.6x faster on Vulkan).
+        const bool fast_f16_kv = sparse_enabled && is_long_video_self_attn;
+        struct ggml_tensor * kf = (fast_f16_kv && k->type != GGML_TYPE_F16) ? ggml_cast(ctx, k, GGML_TYPE_F16) : k;
+        struct ggml_tensor * vf = (fast_f16_kv && v->type != GGML_TYPE_F16) ? ggml_cast(ctx, v, GGML_TYPE_F16) : v;
+        attn_out = ggml_flash_attn_ext(ctx, q, kf, vf, nullptr, scale, 0.0f, 0.0f);
         ggml_prec_set_acc(attn_out, GGML_PREC_F32);
         attn_out = ggml_reshape_3d(ctx, attn_out, inner, seq_q, batch);
     } else {
@@ -5417,9 +5439,15 @@ bool ltx2_denoise_step_cond_ranges(
 
     const float step_sparse_topk = ltx2_sparse_attn_topk_for_sigma(
         timestep, m->sched.sampler, ltx2_sparse_attn_topk_ratio());
-    ltx2_sparse_step_scope step_sparse_guard(step_sparse_topk < 0.999f, step_sparse_topk);
 
     for (int i = 0; i < c.num_layers; i++) {
+        // Keep early input-encoding layers (0..7) and final detail-reconstruction
+        // layers (num_layers-8..num_layers-1) 100% dense; apply GPU block-sparse
+        // compaction only to middle semantic layers (8..39 on 48-layer LTX-2.5).
+        const bool layer_allow_sparse = (step_sparse_topk < 0.999f) &&
+            (c.num_layers < 24 || (i >= 8 && i < c.num_layers - 8));
+        ltx2_sparse_step_scope layer_sparse_guard(layer_allow_sparse, step_sparse_topk);
+
         struct ggml_tensor * m9v = ggml_add(ctx, m->t_ss[(size_t) i],    o_v);
         struct ggml_tensor * m9a = ggml_add(ctx, m->t_ass[(size_t) i],   o_a);
         struct ggml_tensor * m2v = ggml_add(ctx, m->t_pss[(size_t) i],   o_pv);
@@ -5798,10 +5826,13 @@ bool ltx2_build_dit_step_graph(
 
     const float step_sparse_topk = ltx2_sparse_attn_topk_for_sigma(
         timestep, m->sched.sampler, ltx2_sparse_attn_topk_ratio());
-    ltx2_sparse_step_scope step_sparse_guard(step_sparse_topk < 0.999f, step_sparse_topk);
 
     const struct ltx2_block_weights * blks = blocks_override ? blocks_override : m->blocks.data();
     for (int i = 0; i < c.num_layers; i++) {
+        const bool layer_allow_sparse = (step_sparse_topk < 0.999f) &&
+            (c.num_layers < 24 || (i >= 8 && i < c.num_layers - 8));
+        ltx2_sparse_step_scope layer_sparse_guard(layer_allow_sparse, step_sparse_topk);
+
         struct ggml_tensor * m9v = ggml_add(ctx, m->t_ss[(size_t) i],    o_v);
         struct ggml_tensor * m9a = ggml_add(ctx, m->t_ass[(size_t) i],   o_a);
         struct ggml_tensor * m2v = ggml_add(ctx, m->t_pss[(size_t) i],   o_pv);

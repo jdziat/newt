@@ -1512,11 +1512,38 @@ static int test_ggml_graph_e2e_parity(bool run_bench) {
                     CHECK(std::isfinite(out_gpu[i]), "Qwen4 GQA8 GPU output finite");
                     max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
                 }
+                if (max_err >= 5e-3f) {
+                    std::fprintf(stderr, "  [FAIL DETAIL] %s (%s): max_err=%.4e\n", be_name, qc.name, max_err);
+                }
                 CHECK(max_err < 5e-3f, "Qwen4 GQA8 GPU vs CPU parity");
                 std::printf("[PASS] %s graph E2E (%s): max_err=%.2e\n", be_name, qc.name, max_err);
             }
             if (gpu_backends.empty()) {
                 std::printf("[PASS] CPU graph E2E (%s): finite\n", qc.name);
+            }
+        }
+
+        // Back-to-back Split-KV OSCAR2/OSCAR2 stress: verifies split_bo reuse & inter-pass barrier coherence
+        for (int rep = 0; rep < 2; ++rep) {
+            for (float & x : h_q) x = 0.5f * rng.next_gauss();
+            std::vector<float> out_cpu;
+            CHECK(run_graph_on_backend(cpu_be, GGML_TYPE_OSCAR2, GGML_TYPE_OSCAR2, d, n_hq, n_hkv, n_kv, 1,
+                                       true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask, out_cpu) == 0,
+                  "Qwen4 GQA8 Split-KV back-to-back CPU");
+            for (auto & [be_name, gpu_be] : gpu_backends) {
+                std::vector<float> out_gpu;
+                CHECK(run_graph_on_backend(gpu_be, GGML_TYPE_OSCAR2, GGML_TYPE_OSCAR2, d, n_hq, n_hkv, n_kv, 1,
+                                           true, false, h_q, h_k, h_v, h_k_ex, h_v_ex, h_emap, h_mask, out_gpu) == 0,
+                      "Qwen4 GQA8 Split-KV back-to-back GPU");
+                float max_err = 0.0f;
+                for (size_t i = 0; i < out_cpu.size(); ++i) {
+                    CHECK(std::isfinite(out_gpu[i]), "Qwen4 GQA8 Split-KV back-to-back finite");
+                    max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
+                }
+                if (max_err >= 5e-3f) {
+                    std::fprintf(stderr, "  [FAIL DETAIL] %s back-to-back rep=%d: max_err=%.4e\n", be_name, rep, max_err);
+                }
+                CHECK(max_err < 5e-3f, "Qwen4 GQA8 Split-KV back-to-back GPU vs CPU parity");
             }
         }
     }
@@ -1595,6 +1622,9 @@ static int test_ggml_graph_e2e_parity(bool run_bench) {
                         CHECK(std::isfinite(out_gpu[i]), "GPU Split-KV sinks output finite");
                         max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
                     }
+                    if (max_err >= 5e-3f) {
+                        std::fprintf(stderr, "  [FAIL DETAIL] %s (%s split8+sinks): max_err=%.4e\n", be_name, qc.name, max_err);
+                    }
                     CHECK(max_err < 5e-3f, "GPU Split-KV sinks vs CPU parity");
                     std::printf("[PASS] %s graph E2E (%s split8+sinks): vs_cpu=%.2e vs_ref=%.2e\n", be_name, qc.name, max_err, cpu_ref_err);
                 }
@@ -1628,6 +1658,9 @@ static int test_ggml_graph_e2e_parity(bool run_bench) {
                     for (size_t i = 0; i < out_cpu.size(); ++i) {
                         CHECK(std::isfinite(out_gpu[i]), "GPU QSA kv_rows output finite");
                         max_err = std::max(max_err, std::fabs(out_cpu[i] - out_gpu[i]));
+                    }
+                    if (max_err >= 5e-3f) {
+                        std::fprintf(stderr, "  [FAIL DETAIL] %s (%s QSA kv_rows+split): max_err=%.4e\n", be_name, qc.name, max_err);
                     }
                     CHECK(max_err < 5e-3f, "GPU QSA kv_rows vs CPU parity");
                     std::printf("[PASS] %s graph E2E (%s QSA kv_rows+split): vs_cpu=%.2e vs_ref=%.2e\n", be_name, qc.name, max_err, cpu_ref_err);
