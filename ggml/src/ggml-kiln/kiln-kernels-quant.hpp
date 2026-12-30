@@ -2754,16 +2754,17 @@ inline void append_quant_kernels(std::string & s, bool is_gfx12 = false) {
 
   v_lshlrev_b32_e32 v2, 2, v1
   global_load_b32 v3, v2, s[8:9]          ; h
-  global_load_b32 v4, v2, s[10:11]        ; r
   global_load_b32 v5, v2, s[12:13]        ; hb
   global_load_b32 v6, v2, s[14:15]        ; hs
+  global_load_b32 v4, v2, s[10:11]        ; r
   global_load_b32 v7, v2, s[16:17]        ; rb
   global_load_b32 v8, v2, s[18:19]        ; rs
-  s_waitcnt vmcnt(0)
+  s_waitcnt vmcnt(3)
 
   v_add_f32_e32   v3, v3, v5              ; h + hb
-  v_add_f32_e32   v4, v4, v7              ; r + rb
   v_mul_f32_e32   v3, v3, v6              ; (h + hb) * hs
+  s_waitcnt vmcnt(0)
+  v_add_f32_e32   v4, v4, v7              ; r + rb
   v_fmac_f32_e32  v3, v4, v8              ; + (r + rb) * rs
   global_store_b32 v2, v3, s[20:21]
 .Lzrs_done:

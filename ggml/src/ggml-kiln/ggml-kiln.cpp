@@ -6125,7 +6125,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                 }();
                 static const uint32_t pq2_128x128_min_n = []() -> uint32_t {
                     const char * e = std::getenv("GGML_KILN_PQ4_128X128_MIN_N");
-                    return (e && *e) ? static_cast<uint32_t>(std::atoi(e)) : 4096u;
+                    return (e && *e) ? static_cast<uint32_t>(std::atoi(e)) : 8192u;
                 }();
                 const bool use_p2_128x128 = (!state->is_gfx12 && !disable_wmma &&
                                              M >= pq2_128x128_min && N >= pq2_128x128_min_n &&
@@ -6248,7 +6248,7 @@ static enum ggml_status compute_node_locked(kiln_device_state * state, struct gg
                 }();
                 static const uint32_t pq_128x128_min_n = []() -> uint32_t {
                     const char * e = std::getenv("GGML_KILN_PQ4_128X128_MIN_N");
-                    return (e && *e) ? static_cast<uint32_t>(std::atoi(e)) : 4096u;
+                    return (e && *e) ? static_cast<uint32_t>(std::atoi(e)) : 8192u;
                 }();
                 if (!state->is_gfx12 && !disable_wmma && !disable_pq_dp4a &&
                     M >= pq_128x64_min &&
@@ -15575,7 +15575,7 @@ static enum ggml_status ggml_backend_kiln_graph_compute(ggml_backend_t backend,
                                             ? pq_qkv4_128x128_min_env : 512u;
                                         static const uint32_t pq_qkv4_128x128_min_n = []() -> uint32_t {
                                             const char * e = std::getenv("GGML_KILN_PQ4_128X128_MIN_N");
-                                            return (e && *e) ? static_cast<uint32_t>(std::atoi(e)) : 4096u;
+                                            return (e && *e) ? static_cast<uint32_t>(std::atoi(e)) : 8192u;
                                         }();
                                         static const uint32_t pq_qkv4_min_n = []() -> uint32_t {
                                             const char * e = std::getenv("GGML_KILN_QKV4_MIN_N");
