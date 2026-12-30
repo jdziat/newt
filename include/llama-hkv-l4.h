@@ -165,7 +165,9 @@ public:
     // Segment lifecycle (immutable parent/child segments for update_diff())
     uint64_t create_segment(uint64_t parent_segment_id = 0);
     uint64_t parent_segment(uint64_t segment_id) const;
-    void     release_segment(uint64_t segment_id);
+    // Release an unreferenced segment and its L2/L3/L4/DC-Box/tombstone state.
+    // Returns false without mutating state if segment_id is 0 or still has live child segments.
+    bool     release_segment(uint64_t segment_id);
 
     // Pool tombstoning (-inf mask in QSA attention, 0% ghosting on file edits)
     void tombstone_pool(uint64_t segment_id, uint32_t pool_idx);

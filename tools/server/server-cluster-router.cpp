@@ -2193,30 +2193,37 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
         std::string src_nid;
         std::string dst_nid;
         std::string ctx_model = model;
+        bool claimed_mig = false;
         {
             std::lock_guard<std::mutex> lk(mesh_mtx_);
-            auto cit = contexts_.find(context_id);
-            if (cit != contexts_.end()) {
-                if (ctx_model.empty()) ctx_model = cit->second.model;
-                auto pit = peers_.find(cit->second.node_id);
-                if (pit != peers_.end() && pit->second.online) {
-                    const bool is_draining = (pit->second.participation == cluster_node_state::DRAIN);
-                    const bool is_overloaded = (pit->second.slots_total > 0 && pit->second.slots_busy >= pit->second.slots_total);
-                    if (is_draining || is_overloaded) {
-                        const std::string cand = pick_migration_target_locked(pit->second.node_id, ctx_model);
-                        if (!cand.empty()) {
-                            src_nid = pit->second.node_id;
-                            dst_nid = cand;
+            if (!migrating_contexts_.count(context_id)) {
+                auto cit = contexts_.find(context_id);
+                if (cit != contexts_.end()) {
+                    if (ctx_model.empty()) ctx_model = cit->second.model;
+                    auto pit = peers_.find(cit->second.node_id);
+                    if (pit != peers_.end() && pit->second.online) {
+                        const bool is_draining = (pit->second.participation == cluster_node_state::DRAIN);
+                        const bool is_overloaded = (pit->second.slots_total > 0 && pit->second.slots_busy >= pit->second.slots_total);
+                        if (is_draining || is_overloaded) {
+                            const std::string cand = pick_migration_target_locked(pit->second.node_id, ctx_model);
+                            if (!cand.empty()) {
+                                src_nid = pit->second.node_id;
+                                dst_nid = cand;
+                                migrating_contexts_.insert(context_id);
+                                claimed_mig = true;
+                            }
                         }
                     }
                 }
             }
         }
-        if (!src_nid.empty() && !dst_nid.empty()) {
+        if (claimed_mig) {
             std::string mig_err;
             if (migrate_context_p2p(context_id, src_nid, dst_nid, ctx_model, mig_err)) {
                 migrated_from_node = src_nid;
             }
+            std::lock_guard<std::mutex> lk(mesh_mtx_);
+            migrating_contexts_.erase(context_id);
         }
     }
 
@@ -2324,7 +2331,10 @@ server_http_res_ptr server_cluster_router::proxy_routed_request(
             : hres.body;
         res->headers["X-Llama-Routed-Node"] = dec.node_id;
         res->headers["X-Llama-Route-Reason"] = dec.route_reason;
-        res->headers["Access-Control-Expose-Headers"] = "X-Llama-Routed-Node, X-Llama-Route-Reason, X-Llama-Request-Id";
+        if (!migrated_from_node.empty()) {
+            res->headers["X-Llama-Migrated-From"] = migrated_from_node;
+        }
+        res->headers["Access-Control-Expose-Headers"] = "X-Llama-Routed-Node, X-Llama-Route-Reason, X-Llama-Request-Id, X-Llama-Migrated-From";
         return res;
     }
 
@@ -2497,11 +2507,18 @@ bool server_cluster_router::migrate_context_p2p(
     record_context_location(context_id, dst_node_id, model);
     if (src_is_self) {
         std::string evict_err;
-        llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir()).evict_vram(context_id, evict_err);
+        if (!llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir()).evict_vram(context_id, evict_err)) {
+            SRV_WRN("P2P L4 migration: failed to evict local source context '%s': %s\n",
+                    context_id.c_str(), evict_err.c_str());
+        }
     } else {
         const auto su = parse_http_url(src_url);
         if (is_allowed_peer_url(su)) {
-            (void) peer_http_post(src_url, "/v1/contexts/" + context_id + "/evict", "{}", 10);
+            auto eres = peer_http_post(src_url, "/v1/contexts/" + context_id + "/evict", "{}", 10);
+            if (!eres.ok) {
+                SRV_WRN("P2P L4 migration: failed to evict source context '%s' on '%s' (status %d): %s\n",
+                        context_id.c_str(), src_node_id.c_str(), eres.status, eres.error.c_str());
+            }
         }
     }
     SRV_INF("P2P L4 context migrated: %s (%zu bytes) %s -> %s\n",
@@ -3844,39 +3861,6 @@ static json cls_info_to_json_v3(const llama_cls_context_info & info, const llama
         j["estimated_ttft_speedup"]       = info.compose_telemetry.estimated_ttft_speedup;
     }
     return j;
-}
-
-server_http_res_ptr server_cluster_router::handle_local_post_contexts_compose(const server_http_req & req) {
-    if (req.body.size() > (4ULL << 20)) {
-        return make_error_res(413, "compose request exceeds 4 MiB limit", "payload_too_large");
-    }
-    json body = json::parse_no_throw(req.body);
-    if (body.is_discarded() || !body.is_object() ||
-        !body.contains("file_context_ids") || !body.at("file_context_ids").is_array()) {
-        return make_error_res(400, "'file_context_ids' array is required", "invalid_request");
-    }
-    const auto & arr = body.at("file_context_ids");
-    if (arr.empty() || arr.size() > 256u) {
-        return make_error_res(400, "'file_context_ids' must contain 1..256 entries", "invalid_request");
-    }
-    std::vector<std::string> cids;
-    cids.reserve(arr.size());
-    for (const auto & item : arr) {
-        if (!item.is_string() || !is_safe_path_id(item.get<std::string>())) {
-            return make_error_res(400, "invalid context id in 'file_context_ids'", "invalid_id");
-        }
-        cids.push_back(item.get<std::string>());
-    }
-    const float blend_ratio = std::clamp(body.value("blend_ratio", 0.15f), 0.01f, 1.0f);
-    const bool  is_hybrid   = body.value("is_hybrid_deltanet", false);
-
-    auto & mgr = llama_cls_context_manager::global(llama_fast_cache::global().kv_cache_dir());
-    llama_cls_context_info info;
-    std::string err;
-    if (!mgr.compose_contexts_auto(cids, blend_ratio, is_hybrid, info, err)) {
-        return make_error_res(err.find("not found") != std::string::npos ? 404 : 400, err, "compose_failed");
-    }
-    return make_json_res(200, cls_info_to_json_v3(info, mgr));
 }
 
 server_http_res_ptr server_cluster_router::handle_local_get_context_bundle(const server_http_req & req) {

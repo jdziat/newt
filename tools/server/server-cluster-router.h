@@ -17,6 +17,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Per-node participation state in the symmetric peer mesh.
@@ -238,6 +239,7 @@ private:
     mutable std::mutex                                     mesh_mtx_;
     std::map<std::string, cluster_peer_info>               peers_; // node_id -> info
     std::unordered_map<std::string, cluster_context_location> contexts_; // context_id -> loc
+    std::unordered_set<std::string>                           migrating_contexts_; // in-flight P2P migrations
     std::deque<cluster_routing_record>                     routing_history_;
     uint64_t                                               routing_seq_ = 0;
     static constexpr size_t                                MAX_ROUTING_HISTORY = 200;
@@ -336,7 +338,6 @@ private:
     server_http_res_ptr handle_get_models(const server_http_req & req);
     server_http_res_ptr handle_get_routing_history(const server_http_req & req);
     server_http_res_ptr handle_get_contexts_index(const server_http_req & req);
-    server_http_res_ptr handle_local_post_contexts_compose(const server_http_req & req);
     server_http_res_ptr handle_local_get_context_bundle(const server_http_req & req);
     server_http_res_ptr handle_local_post_context_import(const server_http_req & req);
     server_http_res_ptr handle_cluster_post_contexts_compose(const server_http_req & req);

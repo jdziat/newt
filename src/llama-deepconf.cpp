@@ -382,13 +382,18 @@ bool llama_deepconf_branch_coordinator::update_branch(
     auto & b = branches_[branch_id];
     b.branch_id = branch_id;
     b.n_tokens  = n_tokens;
+    bool got_finite = false;
     if (std::isfinite(group_conf)) {
         b.group_conf = group_conf;
+        got_finite = true;
     }
     if (std::isfinite(min_group_conf)) {
         b.min_group_conf = b.has_conf ? std::min(b.min_group_conf, min_group_conf) : min_group_conf;
+        got_finite = true;
     }
-    b.has_conf = true;
+    if (got_finite) {
+        b.has_conf = true;
+    }
 
     if (b.pruned) {
         return true;

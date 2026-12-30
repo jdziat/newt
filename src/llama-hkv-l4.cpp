@@ -571,11 +571,16 @@ uint64_t llama_hkv_l4_store::parent_segment(uint64_t segment_id) const {
     return it == seg_parents_.end() ? 0 : it->second;
 }
 
-void llama_hkv_l4_store::release_segment(uint64_t segment_id) {
+bool llama_hkv_l4_store::release_segment(uint64_t segment_id) {
     if (segment_id == 0) {
-        return;
+        return false;
     }
     std::lock_guard<std::mutex> lk(mtx_);
+    for (const auto & kv : seg_parents_) {
+        if (kv.second == segment_id) {
+            return false;
+        }
+    }
     for (auto it = l2_map_.begin(); it != l2_map_.end(); ) {
         if (it->first.segment_id == segment_id) {
             l2_pages_bytes_ -= it->second->bytes.size();
@@ -614,6 +619,7 @@ void llama_hkv_l4_store::release_segment(uint64_t segment_id) {
         std::error_code ec;
         fs::remove(fs::path(cfg_.l4_dir) / ("hot_state_" + std::to_string(segment_id) + ".bin"), ec);
     }
+    return true;
 }
 
 void llama_hkv_l4_store::tombstone_pool(uint64_t segment_id, uint32_t pool_idx) {
@@ -1088,7 +1094,7 @@ bool llama_hkv_l4_store::export_segment_pages(
             const uint64_t lp = (static_cast<uint64_t>(k.layer_idx) << 32) | static_cast<uint64_t>(k.pool_idx);
             auto it = unique_pages.find(lp);
             if (it == unique_pages.end() || k.segment_id > it->second.segment_id) {
-                unique_pages[lp] = llama_hkv_l4_page_key{ segment_id, k.layer_idx, k.pool_idx };
+                unique_pages[lp] = k;
             }
         };
         for (const auto & kv : l2_map_) consider(kv.first);

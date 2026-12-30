@@ -1163,9 +1163,20 @@ bool llama_cls_context_manager::compose_contexts(
             if (cp.rope_delta_pos != 0 && sig.size() >= 2u) {
                 llama_cacheblend_apply_rope_delta(sig.data(), 1u, static_cast<uint32_t>(sig.size()), cp.rope_delta_pos);
             }
-            // Apply EPIC LegoLink damping if this pool starts at a stitched boundary sink
-            if (p == 0 && !cp.epic_suppressed_positions.empty()) {
-                for (float & v : sig) v *= 0.85f;
+            // Apply EPIC LegoLink damping only to pools overlapping a suppressed boundary sink position.
+            if (!cp.epic_suppressed_positions.empty()) {
+                const uint32_t pool_tok_lo = cp.new_start_pos + p * eff_kpool;
+                const uint32_t pool_tok_hi = pool_tok_lo + eff_kpool;
+                bool has_sink_in_pool = false;
+                for (uint32_t sink_pos : cp.epic_suppressed_positions) {
+                    if (sink_pos >= pool_tok_lo && sink_pos < pool_tok_hi) {
+                        has_sink_in_pool = true;
+                        break;
+                    }
+                }
+                if (has_sink_in_pool) {
+                    for (float & v : sig) v *= 0.85f;
+                }
             }
             const uint32_t dst_pool = static_cast<uint32_t>(rec.pool_signatures.size());
             rec.pool_signatures.push_back(sig);
@@ -1605,11 +1616,21 @@ bool llama_cls_context_manager::import_context_bundle(
     }
     if (final_ctx_id.size() > 4u && final_ctx_id.rfind("ctx_", 0) == 0) {
         const char * digits = final_ctx_id.c_str() + 4;
-        char * endp = nullptr;
-        const unsigned long long parsed = std::strtoull(digits, &endp, 10);
-        if (endp && *endp == '\0' && parsed < UINT64_MAX) {
-            if (static_cast<uint64_t>(parsed) >= next_ctx_num_) {
-                next_ctx_num_ = static_cast<uint64_t>(parsed) + 1u;
+        bool all_digits = (*digits != '\0');
+        for (const char * q = digits; *q != '\0'; ++q) {
+            if (*q < '0' || *q > '9') {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) {
+            char * endp = nullptr;
+            const unsigned long long parsed = std::strtoull(digits, &endp, 10);
+            if (endp && *endp == '\0' && parsed < UINT64_MAX) {
+                const uint64_t next_safe = static_cast<uint64_t>(parsed) + 1u;
+                if (next_safe > next_ctx_num_) {
+                    next_ctx_num_ = next_safe;
+                }
             }
         }
     }
