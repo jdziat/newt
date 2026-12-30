@@ -9117,7 +9117,7 @@ private:
                 }
 
                 const bool was_slot_suffix_draft = slot.suffix_draft_active;
-                if (spec && !was_slot_suffix_draft) {
+                if (spec && !was_slot_suffix_draft && !slot.spec_draft_from_prediction) {
                     common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
                 }
                 if (slot.suffix_draft_active && slot.suffix_tree) {

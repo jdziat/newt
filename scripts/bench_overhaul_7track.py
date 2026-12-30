@@ -670,15 +670,19 @@ def bench_kvzip_long_ctx(
                 chat_res = chat_completion(
                     srv.url,
                     KVZIP_QUERY,
-                    max_tokens=128,
-                    extra={"context_id": ctx_id},
+                    max_tokens=192,
+                    extra={
+                        "context_id": ctx_id,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
                     timeout=300,
                 )
             else:
                 chat_res = chat_completion(
                     srv.url,
                     full_needle_prompt,
-                    max_tokens=128,
+                    max_tokens=192,
+                    extra={"chat_template_kwargs": {"enable_thinking": False}},
                     timeout=300,
                 )
             answer_text = chat_res.get("content_tail") or ""
