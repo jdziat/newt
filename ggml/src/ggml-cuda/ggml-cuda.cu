@@ -3453,14 +3453,67 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             continue;
         }
 
-        // Batched QTIP / FLUTE prefill and verify use cuBLASLt FP16 Tensor-Core GEMM
-        // (guarded on !ctx.in_graph_capture); skip graph capture so prefill/verify hits Tensor Cores.
-        if ((node->op == GGML_OP_QTIP_MUL_MAT && node->ne[1] >= 8) ||
-            (node->op == GGML_OP_QTIP_MUL_MAT_ID && node->ne[2] > 8) ||
-            (node->op == GGML_OP_FLUTE_LUT_MUL_MAT && node->ne[1] >= 4) ||
-            (node->op == GGML_OP_FLUTE_LUT_MUL_MAT_ID && node->ne[2] >= 8)) {
+        // Batched dense QTIP / FLUTE prefill and verify use cuBLASLt FP16 Tensor-Core GEMM
+        // (guarded on !ctx.in_graph_capture); skip graph capture when falling back to cuBLASLt.
+        if (node->op == GGML_OP_QTIP_MUL_MAT && node->ne[1] >= 8) {
             use_cuda_graph = false;
             break;
+        } else if (node->op == GGML_OP_FLUTE_LUT_MUL_MAT && node->ne[1] >= 4) {
+            use_cuda_graph = false;
+            break;
+        } else if (node->op == GGML_OP_FLUTE_LUT_MUL_MAT_ID && node->ne[2] >= 8) {
+            // 4-bit FLUTE MoE on sm_75+ runs a zero-sync GPU MMA kernel (use_mma_flute).
+            bool zero_sync_mma = false;
+#if !defined(GGML_USE_HIP)
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            if (turing_mma_available(cc) && node->src[0] && node->src[3]) {
+                int32_t params[3] = { 0, 0, 0 };
+                memcpy(params, node->op_params, sizeof(params));
+                const int32_t bits       = params[0];
+                const int32_t group_size = params[1];
+                const int64_t d_in       = node->src[3]->ne[0];
+                const int64_t n_expert   = node->src[0]->ne[2];
+                const int64_t n_pairs    = node->ne[1] * node->ne[2];
+                zero_sync_mma = (bits == 4) && (n_expert <= 65535) && (n_pairs > 0) && (n_pairs <= 65535) &&
+                                (group_size >= 32) && ((group_size & (group_size - 1)) == 0) &&
+                                ((d_in & 127) == 0) && ((d_in % group_size) == 0);
+            }
+#endif
+            if (!zero_sync_mma) {
+                use_cuda_graph = false;
+                break;
+            }
+        } else if (node->op == GGML_OP_QTIP_MUL_MAT_ID && node->ne[2] > 8) {
+            // QTIP R=2 L=10 MoE on sm_80+ runs a zero-sync GPU MMA kernel (use_cuda_mma) up to 64 tokens.
+            bool zero_sync_mma = false;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            if (ampere_mma_available(cc) && node->src[0] && node->src[4]) {
+                int32_t params[4] = { 0, 0, 0, 0 };
+                memcpy(params, node->op_params, sizeof(params));
+                const int32_t d_in       = params[0];
+                const int32_t L          = params[1];
+                const int32_t R          = params[2];
+                const int32_t group_size = params[3];
+                const int64_t n_tok      = node->ne[2];
+                const int64_t n_expert   = node->src[0]->ne[2];
+                const int64_t n_pairs    = node->ne[1] * n_tok;
+                const ggml_tensor * packed_bits = node->src[0];
+                const ggml_tensor * x           = node->src[4];
+                const bool p_vec4_ok = ((((uintptr_t) packed_bits->data) & 15) == 0) &&
+                                       ((packed_bits->nb[1] & 15) == 0) && ((packed_bits->nb[2] & 15) == 0);
+                const bool x_vec4_ok = ((((uintptr_t) x->data) & 15) == 0) &&
+                                       ((x->nb[1] & 15) == 0) && ((x->nb[2] & 15) == 0);
+                zero_sync_mma = (R == 2) && (L == 10) && (n_tok <= 64) && (n_expert <= 65535) &&
+                                (n_pairs >= n_expert * 4) &&
+                                (group_size >= 64) && (group_size <= 256) && ((group_size & 63) == 0) &&
+                                ((d_in & 63) == 0) && p_vec4_ok && x_vec4_ok;
+            }
+#endif
+            if (!zero_sync_mma) {
+                use_cuda_graph = false;
+                break;
+            }
         }
 
         if (node->op == GGML_OP_BITCOS_MUL_MAT_ID && node->ne[2] > 8) {
@@ -3505,7 +3558,8 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
                 use_cuda_graph = false;
                 if (ggml_cuda_graph_debug_enabled()) {
-                    GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
+                    GGML_LOG_DEBUG("%s: disabling CUDA graphs due to MUL_MAT_ID sync fallback (src0=%s, ne2=%lld)\n",
+                        __func__, ggml_type_name(node->src[0]->type), (long long)node->ne[2]);
                 }
             }
         }
@@ -3569,10 +3623,12 @@ static ggml_cuda_graph_key ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
             continue;
         }
         mix((static_cast<uint64_t>(node->op) << 32) | static_cast<uint64_t>(node->type));
-        mix((static_cast<uint64_t>(node->ne[0]) << 32) ^ static_cast<uint64_t>(node->ne[1]));
-        mix((static_cast<uint64_t>(node->ne[2]) << 32) ^ static_cast<uint64_t>(node->ne[3]));
 
         if (!ggml_cuda_is_view_or_noop(node)) {
+            // Only hash dimensions/strides for real compute nodes so KV-cache VIEW/PERMUTE/RESHAPE
+            // growth keeps the structural graph key stable for in-place cudaGraphExecUpdate.
+            mix((static_cast<uint64_t>(node->ne[0]) << 32) ^ static_cast<uint64_t>(node->ne[1]));
+            mix((static_cast<uint64_t>(node->ne[2]) << 32) ^ static_cast<uint64_t>(node->ne[3]));
             mix((static_cast<uint64_t>(node->nb[0]) << 32) ^ static_cast<uint64_t>(node->nb[1]));
             mix((static_cast<uint64_t>(node->nb[2]) << 32) ^ static_cast<uint64_t>(node->nb[3]));
             static_assert(GGML_MAX_OP_PARAMS % sizeof(uint64_t) == 0, "GGML_MAX_OP_PARAMS must be 8-byte aligned");
@@ -3686,7 +3742,8 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+// Returns true if cudaGraphExecUpdate succeeded in-place, false if re-instantiation was required.
+static bool ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
     if (instance.clusters != clusters) {
@@ -3696,7 +3753,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
         instance.clusters = std::move(clusters);
-        return;
+        return false;
     }
 #else
     GGML_UNUSED(device);
@@ -3722,8 +3779,10 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance.handle = nullptr;
         CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        return false;
     } else {
         GGML_ASSERT(stat == cudaSuccess);
+        return true;
     }
 }
 
@@ -3737,12 +3796,15 @@ static int ggml_cuda_graph_chunk_size() {
 }
 
 // end the capture of chunk `idx`, update or create its executable and launch it
-static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
+// Returns true if fresh instantiation or in-place cudaGraphExecUpdate succeeded; false if update failed and re-instantiated.
+static bool ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+    cuda_ctx->in_graph_capture = false;
 
+    bool updated_in_place = true;
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        updated_in_place = ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
@@ -3757,6 +3819,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 
     // the next chunk is instantiated after the host calls of this one: the runtime does not instantiate a graph while a host function waits
     ggml_cuda_internal_async_serve(*cuda_ctx);
+    return updated_in_place;
 }
 #endif // USE_CUDA_GRAPH
 
@@ -3898,6 +3961,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
+    bool              all_updates_in_place = true;
 #else
     GGML_UNUSED(graph);
 #endif // USE_CUDA_GRAPH
@@ -4157,7 +4221,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (is_moe) {
                         if (t_gate->src[1]->ne[1] != 1)                   continue;
                         if (!t_gate->src[2] || t_gate->src[2] != t_up->src[2]) continue;
-                        if (glu->ne[2] < 1 || glu->ne[2] > 8)             continue;
+                        const bool pq42_batched_swiglu = (t_gate->src[0]->type == GGML_TYPE_PQ4_2) &&
+                            ggml_cuda_mul_mat_id_pq4_2_swiglu_supported(t_gate, t_up, glu, ggml_cuda_info().devices[cuda_ctx->device].cc);
+                        if (glu->ne[2] < 1 || (!pq42_batched_swiglu && glu->ne[2] > 8)) continue;
                     } else {
                         if (t_gate->src[2] || t_up->src[2])               continue;
                         if (t_gate->src[1]->ne[2] != 1 || t_gate->src[1]->ne[3] != 1) continue;
@@ -4371,8 +4437,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
-                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    all_updates_in_place = ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++) && all_updates_in_place;
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                    cuda_ctx->in_graph_capture = true;
                     chunk_end = i + chunk_size;
                 }
 #endif // USE_CUDA_GRAPH
@@ -9778,7 +9845,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            all_updates_in_place = ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++) && all_updates_in_place;
             cuda_ctx->in_graph_capture = false;
             cuda_ctx->invalidate_q8_1_cache();
 
@@ -9787,6 +9854,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
             }
             graph->instances.resize(n_chunks);
+            if (all_updates_in_place) {
+                graph->consec_prop_changes = 0;
+            } else {
+                ++graph->consec_prop_changes;
+            }
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             {
@@ -9888,38 +9960,41 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
+            const bool had_prev_props     = !graph->node_props.empty();
             const bool properties_changed = ggml_cuda_graph_update_required(graph, cgraph);
 
             if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!properties_changed) {
+                // Warmup: capture once a second identical call succeeds, or after 2 eager warmup
+                // calls of the same structural graph key (handles high-batch N>=128 where n_kv
+                // advances every 1-2 steps so properties_changed is true on consecutive steps).
+                if (!properties_changed || (had_prev_props && ++graph->consec_prop_changes >= 2)) {
                     graph->warmup_complete = true;
+                    graph->consec_prop_changes = 0;
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
                     }
                     use_cuda_graph = true;
                     cuda_graph_update_required = true;
                 }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
+                // else: first call or warmup in progress - execute directly (use_cuda_graph stays false)
             } else {
                 // Post-warmup: normal CUDA graph operation.
-                // Track consecutive property changes per cached graph so pointer/KV-size shifts
-                // across fluctuating continuous-batch sizes perform an immediate in-place
-                // cudaGraphExecUpdate instead of resetting warmup and falling back to eager
-                // execution. Only persistently thrashing graphs (>= 4 consecutive changes) reset warmup.
+                // On KV-size or buffer-pointer shifts within the same structural graph key, perform
+                // an immediate in-place cudaGraphExecUpdate (~100 us). consec_prop_changes only
+                // increments when cudaGraphExecUpdate actually fails and forces re-instantiation;
+                // reset warmup only after 4 consecutive update failures.
                 if (properties_changed) {
-                    if (!graph->instances.empty() && graph->consec_prop_changes < 4) {
-                        ++graph->consec_prop_changes;
+                    if (graph->instances.empty() || graph->consec_prop_changes < 4) {
                         use_cuda_graph = true;
                         cuda_graph_update_required = true;
                         if (ggml_cuda_graph_debug_enabled()) {
-                            GGML_LOG_DEBUG("%s: CUDA graph in-place exec update on property change (%d)\n", __func__, graph->consec_prop_changes);
+                            GGML_LOG_DEBUG("%s: CUDA graph in-place exec update on property change (fails=%d)\n", __func__, graph->consec_prop_changes);
                         }
                     } else {
                         graph->consec_prop_changes = 0;
                         graph->warmup_complete = false;
                         if (ggml_cuda_graph_debug_enabled()) {
-                            GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                            GGML_LOG_DEBUG("%s: CUDA graph warmup reset after repeated update failures\n", __func__);
                         }
                     }
                 } else {
