@@ -318,8 +318,8 @@ static int validate_compiled_pdi(const struct kiln_ir_aie2p_output * out_bin) {
         if (rc == 1) {
             break;
         }
-        if (rc != 0) {
-            return rc;
+        if (rc != 0 || op.next_offset <= offset) {
+            return rc != 0 ? rc : -EINVAL;
         }
         op_count++;
         offset = op.next_offset;
