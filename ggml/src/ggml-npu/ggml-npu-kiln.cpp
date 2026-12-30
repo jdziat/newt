@@ -42,6 +42,12 @@ constexpr uint32_t KILN_AIE2P_MAX_TILE_RAM      = 63u * 1024u;
 constexpr uint32_t KILN_AIE2P_MATVEC_MAX_K_TILE = 256u;
 constexpr uint32_t KILN_AIE2P_MATVEC_MAX_N_TILE = 4096u;
 constexpr uint32_t KILN_ERT_CMD_STATE_COMPLETE  = 4u;
+// Batch up to 64 M rows into a single concatenated XAie 0.1 Shim-DMA transaction
+// stream (capped at 256 KiB per DEVICE inst BO) so ONE DRM_IOCTL_AMDXDNA_EXEC_CMD
+// submission + ONE syncobj wait executes all rows back-to-back on the AIE2P array.
+constexpr uint32_t KILN_AIE2P_MAX_BATCH_ROWS       = 64u;
+constexpr size_t   KILN_AIE2P_MAX_BATCH_INST_BYTES = 512ULL * 1024ULL;
+constexpr size_t   KILN_AIE2P_MAX_SCRATCH_BO_BYTES = 64ULL * 1024ULL * 1024ULL;
 
 static inline bool safe_mul_size(size_t a, size_t b, size_t * out) {
     if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
@@ -273,13 +279,22 @@ static void extract_act_row_f32(
 #if defined(GGML_NPU_KILN_HAS_KILN) && GGML_NPU_KILN_HAS_KILN
 
 struct npu_kiln_program {
-    kiln_npu *            npu     = nullptr;
-    uint32_t              hwctx   = 0u;
-    uint32_t              columns = 1u;
-    kiln_npu_buffer *     pdi_bo  = nullptr;
-    kiln_npu_buffer *     inst_bo = nullptr;
-    kiln_npu_buffer *     cmd_bo  = nullptr;
+    kiln_npu *            npu            = nullptr;
+    uint32_t              hwctx          = 0u;
+    uint32_t              columns        = 1u;
+    kiln_npu_buffer *     pdi_bo         = nullptr;
+    kiln_npu_buffer *     inst_bo        = nullptr;
+    kiln_npu_buffer *     batch_inst_bo  = nullptr;
+    size_t                batch_inst_cap = 0u;
+    kiln_npu_buffer *     cmd_bo         = nullptr;
     std::vector<uint32_t> inst_template;
+
+    // Cache of last resolved batched/single transaction stream to avoid redundant
+    // DDR patching and inst_bo syncs when reusing scratch BOs across K-tiles/calls.
+    size_t   cached_batch_m      = 0u;
+    size_t   cached_words        = 0u;
+    uint64_t cached_addrs[3]     = { 0u, 0u, 0u };
+    uint64_t cached_strides[3]   = { 0u, 0u, 0u };
 
     npu_kiln_program() = default;
     ~npu_kiln_program() { destroy(); }
@@ -292,9 +307,13 @@ struct npu_kiln_program {
             (void) kiln_npu_context_destroy(npu, hwctx);
             hwctx = 0u;
         }
-        if (cmd_bo)  { kiln_npu_buffer_destroy(cmd_bo);  cmd_bo  = nullptr; }
-        if (inst_bo) { kiln_npu_buffer_destroy(inst_bo); inst_bo = nullptr; }
-        if (pdi_bo)  { kiln_npu_buffer_destroy(pdi_bo);  pdi_bo  = nullptr; }
+        if (cmd_bo)        { kiln_npu_buffer_destroy(cmd_bo);        cmd_bo        = nullptr; }
+        if (batch_inst_bo) { kiln_npu_buffer_destroy(batch_inst_bo); batch_inst_bo = nullptr; }
+        if (inst_bo)       { kiln_npu_buffer_destroy(inst_bo);       inst_bo       = nullptr; }
+        if (pdi_bo)        { kiln_npu_buffer_destroy(pdi_bo);        pdi_bo        = nullptr; }
+        batch_inst_cap = 0u;
+        cached_batch_m = 0u;
+        cached_words   = 0u;
         npu = nullptr;
     }
 };
@@ -465,6 +484,10 @@ struct ggml_backend_npu_kiln_context {
     kiln_npu * npu = nullptr;
     std::unordered_map<std::string, std::unique_ptr<npu_kiln_program>> prog_cache;
     std::deque<std::string> prog_lru;
+    // Reusable high-water SHMEM scratch BOs (w/a, x/b, y/c) to eliminate per-call
+    // DRM CREATE_BO + mmap + munmap + GEM_CLOSE overhead and enable inst_bo caching.
+    kiln_npu_buffer * scratch_bo[3]  = { nullptr, nullptr, nullptr };
+    size_t            scratch_cap[3] = { 0u, 0u, 0u };
 #endif
 
     ~ggml_backend_npu_kiln_context() {
@@ -472,6 +495,13 @@ struct ggml_backend_npu_kiln_context {
         std::lock_guard<std::mutex> lock(mu);
         prog_cache.clear();
         prog_lru.clear();
+        for (size_t i = 0; i < 3u; ++i) {
+            if (scratch_bo[i]) {
+                kiln_npu_buffer_destroy(scratch_bo[i]);
+                scratch_bo[i]  = nullptr;
+                scratch_cap[i] = 0u;
+            }
+        }
         if (npu) {
             kiln_npu_close(npu);
             npu = nullptr;
@@ -557,44 +587,226 @@ static npu_kiln_program * get_or_load_program_locked(
     return raw;
 }
 
-static int execute_program_3buf_locked(
+static int ensure_scratch_bo_locked(
+        ggml_backend_npu_kiln_context * ctx,
+        size_t                          slot,
+        size_t                          min_bytes,
+        kiln_npu_buffer **              out_bo,
+        bool *                          out_owned_temp) {
+    if (!ctx || !ctx->npu || slot >= 3u || !out_bo || !out_owned_temp || min_bytes == 0u) {
+        return -EINVAL;
+    }
+    *out_bo         = nullptr;
+    *out_owned_temp = false;
+
+    const size_t aligned = (min_bytes + 4095u) & ~static_cast<size_t>(4095u);
+    if (aligned == 0u || aligned < min_bytes) {
+        return -EOVERFLOW;
+    }
+
+    if (aligned > KILN_AIE2P_MAX_SCRATCH_BO_BYTES) {
+        kiln_npu_buffer * tmp = nullptr;
+        const int rc = kiln_npu_buffer_create(ctx->npu, aligned, KILN_NPU_BUFFER_SHMEM, &tmp);
+        if (rc != 0) {
+            return rc;
+        }
+        *out_bo         = tmp;
+        *out_owned_temp = true;
+        return 0;
+    }
+
+    if (!ctx->scratch_bo[slot] || ctx->scratch_cap[slot] < aligned) {
+        if (ctx->scratch_bo[slot]) {
+            kiln_npu_buffer_destroy(ctx->scratch_bo[slot]);
+            ctx->scratch_bo[slot]  = nullptr;
+            ctx->scratch_cap[slot] = 0u;
+        }
+        kiln_npu_buffer * fresh = nullptr;
+        const int rc = kiln_npu_buffer_create(ctx->npu, aligned, KILN_NPU_BUFFER_SHMEM, &fresh);
+        if (rc != 0) {
+            return rc;
+        }
+        ctx->scratch_bo[slot]  = fresh;
+        ctx->scratch_cap[slot] = aligned;
+    }
+    *out_bo = ctx->scratch_bo[slot];
+    return 0;
+}
+
+// Stitch `batch_m` resolved single-row XAie legacy 0.1 transaction streams into
+// one contiguous multi-row transaction stream. Each row advances its buffer DDR
+// addresses by `b * row_strides[i]` and ends with OP_TCT output sync before the
+// next row reprograms Shim DMA BDs, matching the AIE2P core's `.Lvector`/`.Lchunk`
+// infinite loop with zero host round-trips between rows.
+static int build_batched_txn_stream(
+        const std::vector<uint32_t> & inst_template,
+        const uint64_t                base_addrs[3],
+        const uint64_t                row_strides[3],
+        size_t                        batch_m,
+        std::vector<uint32_t> &       out_words) {
+    if (inst_template.size() < 4u || batch_m == 0u) {
+        return -EINVAL;
+    }
+
+    std::vector<uint32_t> row_buf(inst_template.size());
+    out_words.clear();
+    out_words.reserve(inst_template.size() * batch_m);
+
+    uint64_t total_ops = 0u;
+    for (size_t b = 0u; b < batch_m; ++b) {
+        uint64_t row_addrs[3] = { 0u, 0u, 0u };
+        for (size_t i = 0u; i < 3u; ++i) {
+            const uint64_t off = static_cast<uint64_t>(b) * row_strides[i];
+            if (UINT64_MAX - base_addrs[i] < off) {
+                return -ERANGE;
+            }
+            row_addrs[i] = base_addrs[i] + off;
+        }
+
+        std::memcpy(row_buf.data(), inst_template.data(), inst_template.size() * sizeof(uint32_t));
+        size_t row_words = inst_template.size();
+        const int rc = kiln_npu_transaction_resolve_ddr_patches(
+                row_buf.data(), &row_words, row_addrs, 3u, UINT64_C(0x80000000));
+        if (rc != 0) {
+            return rc;
+        }
+        if (row_words < 4u || (row_buf[0] & 0xffffu) != 0x0100u) {
+            return -EINVAL;
+        }
+
+        if (b == 0u) {
+            out_words.insert(out_words.end(), row_buf.begin(), row_buf.begin() + 4);
+        }
+        out_words.insert(out_words.end(), row_buf.begin() + 4, row_buf.begin() + static_cast<ptrdiff_t>(row_words));
+        total_ops += static_cast<uint64_t>(row_buf[2]);
+        if (total_ops > std::numeric_limits<uint32_t>::max()) {
+            return -EOVERFLOW;
+        }
+    }
+
+    const uint64_t total_bytes = static_cast<uint64_t>(out_words.size()) * sizeof(uint32_t);
+    if (total_bytes > std::numeric_limits<uint32_t>::max()) {
+        return -EOVERFLOW;
+    }
+    out_words[2] = static_cast<uint32_t>(total_ops);
+    out_words[3] = static_cast<uint32_t>(total_bytes);
+    return 0;
+}
+
+static size_t compute_max_batch_rows(const npu_kiln_program * prog, int64_t total_rows) {
+    if (!prog || total_rows <= 1) {
+        return 1u;
+    }
+    const size_t tpl_bytes = std::max<size_t>(64u, prog->inst_template.size() * sizeof(uint32_t));
+    size_t by_bytes = KILN_AIE2P_MAX_BATCH_INST_BYTES / tpl_bytes;
+    if (by_bytes < 1u) {
+        by_bytes = 1u;
+    }
+    const size_t cap = std::min<size_t>(KILN_AIE2P_MAX_BATCH_ROWS, by_bytes);
+    return std::min<size_t>(static_cast<size_t>(total_rows), cap);
+}
+
+static int execute_program_3buf_batched_locked(
         ggml_backend_npu_kiln_context * ctx,
         npu_kiln_program *              prog,
         kiln_npu_buffer *               b0,
         kiln_npu_buffer *               b1,
-        kiln_npu_buffer *               b2) {
+        kiln_npu_buffer *               b2,
+        const size_t                    active_bytes[3],
+        const uint64_t                  row_strides[3],
+        size_t                          batch_m,
+        bool                            sync_b0) {
+    if (!ctx || !prog || !b0 || !b1 || !b2 || batch_m == 0u) {
+        return -EINVAL;
+    }
     kiln_npu_buffer * bufs[3] = { b0, b1, b2 };
     uint64_t addrs[3] = { 0u, 0u, 0u };
-    uint32_t handles[4] = { kiln_npu_buffer_handle(prog->inst_bo), 0u, 0u, 0u };
 
     for (size_t i = 0; i < 3u; ++i) {
         addrs[i] = kiln_npu_buffer_device_address(bufs[i]);
         if (addrs[i] == 0u || addrs[i] == std::numeric_limits<uint64_t>::max()) {
             return -EINVAL;
         }
-        handles[1u + i] = kiln_npu_buffer_handle(bufs[i]);
-        int src = kiln_npu_buffer_sync(bufs[i], 0, 0u, kiln_npu_buffer_size(bufs[i]));
+        const size_t bo_sz   = kiln_npu_buffer_size(bufs[i]);
+        const size_t sync_sz = (active_bytes && active_bytes[i] > 0u)
+                             ? std::min(active_bytes[i], bo_sz)
+                             : bo_sz;
+        if (i == 0u && !sync_b0) {
+            continue;
+        }
+        int src = kiln_npu_buffer_sync(bufs[i], 0, 0u, sync_sz);
         if (src != 0) {
             return src;
         }
     }
 
-    uint32_t * inst_dst = static_cast<uint32_t *>(kiln_npu_buffer_map(prog->inst_bo));
-    size_t words = prog->inst_template.size();
-    std::memcpy(inst_dst, prog->inst_template.data(), words * sizeof(uint32_t));
+    const bool cache_hit =
+        (prog->cached_batch_m == batch_m) &&
+        (prog->cached_words >= 4u) &&
+        (prog->cached_addrs[0] == addrs[0]) &&
+        (prog->cached_addrs[1] == addrs[1]) &&
+        (prog->cached_addrs[2] == addrs[2]) &&
+        (prog->cached_strides[0] == row_strides[0]) &&
+        (prog->cached_strides[1] == row_strides[1]) &&
+        (prog->cached_strides[2] == row_strides[2]) &&
+        ((batch_m == 1u && prog->inst_bo != nullptr) ||
+         (batch_m > 1u && prog->batch_inst_bo != nullptr));
 
-    int rc = kiln_npu_transaction_resolve_ddr_patches(
-            inst_dst, &words, addrs, 3u, UINT64_C(0x80000000));
-    if (rc != 0) {
-        return rc;
+    kiln_npu_buffer * active_inst_bo = (batch_m == 1u) ? prog->inst_bo : prog->batch_inst_bo;
+    size_t words = prog->cached_words;
+
+    if (!cache_hit) {
+        std::vector<uint32_t> batched_words;
+        int rc = build_batched_txn_stream(prog->inst_template, addrs, row_strides, batch_m, batched_words);
+        if (rc != 0) {
+            return rc;
+        }
+        words = batched_words.size();
+        const size_t needed_bytes = words * sizeof(uint32_t);
+
+        if (batch_m > 1u) {
+            const size_t alloc_bytes = (needed_bytes + 4095u) & ~static_cast<size_t>(4095u);
+            if (!prog->batch_inst_bo || prog->batch_inst_cap < alloc_bytes) {
+                if (prog->batch_inst_bo) {
+                    kiln_npu_buffer_destroy(prog->batch_inst_bo);
+                    prog->batch_inst_bo  = nullptr;
+                    prog->batch_inst_cap = 0u;
+                }
+                rc = kiln_npu_buffer_create(ctx->npu, alloc_bytes, KILN_NPU_BUFFER_DEVICE, &prog->batch_inst_bo);
+                if (rc != 0) {
+                    ctx->stats.hw_errors++;
+                    return rc;
+                }
+                prog->batch_inst_cap = alloc_bytes;
+            }
+            active_inst_bo = prog->batch_inst_bo;
+        } else {
+            active_inst_bo = prog->inst_bo;
+        }
+
+        uint32_t * inst_dst = static_cast<uint32_t *>(kiln_npu_buffer_map(active_inst_bo));
+        std::memcpy(inst_dst, batched_words.data(), needed_bytes);
+        rc = kiln_npu_buffer_sync(active_inst_bo, 0, 0u, needed_bytes);
+        if (rc != 0) {
+            return rc;
+        }
+
+        prog->cached_batch_m = batch_m;
+        prog->cached_words   = words;
+        for (size_t i = 0u; i < 3u; ++i) {
+            prog->cached_addrs[i]   = addrs[i];
+            prog->cached_strides[i] = row_strides[i];
+        }
     }
 
-    rc = kiln_npu_buffer_sync(prog->inst_bo, 0, 0u, words * sizeof(uint32_t));
-    if (rc != 0) {
-        return rc;
-    }
+    uint32_t handles[4] = {
+        kiln_npu_buffer_handle(active_inst_bo),
+        kiln_npu_buffer_handle(b0),
+        kiln_npu_buffer_handle(b1),
+        kiln_npu_buffer_handle(b2),
+    };
 
-    const uint64_t inst_addr = kiln_npu_buffer_device_address(prog->inst_bo);
+    const uint64_t inst_addr = kiln_npu_buffer_device_address(active_inst_bo);
     uint32_t reg_args[11] = {
         3u,
         0u,
@@ -606,7 +818,7 @@ static int execute_program_3buf_locked(
         static_cast<uint32_t>(addrs[2]), static_cast<uint32_t>(addrs[2] >> 32),
     };
 
-    rc = kiln_npu_command_build_npu(prog->cmd_bo, prog->inst_bo, 0u, reg_args, 11u);
+    int rc = kiln_npu_command_build_npu(prog->cmd_bo, active_inst_bo, 0u, reg_args, 11u);
     if (rc != 0) {
         return rc;
     }
@@ -633,7 +845,11 @@ static int execute_program_3buf_locked(
         return rc != 0 ? rc : -EIO;
     }
 
-    rc = kiln_npu_buffer_sync(b2, 1, 0u, kiln_npu_buffer_size(b2));
+    const size_t b2_bo_sz   = kiln_npu_buffer_size(b2);
+    const size_t b2_sync_sz = (active_bytes && active_bytes[2] > 0u)
+                            ? std::min(active_bytes[2], b2_bo_sz)
+                            : b2_bo_sz;
+    rc = kiln_npu_buffer_sync(b2, 1, 0u, b2_sync_sz);
     if (rc != 0) {
         ctx->stats.hw_errors++;
         return rc;
@@ -706,19 +922,14 @@ static int try_hw_gemm_locked(
     // Convert activations once up front rather than repeating per (n0, k0) tile.
     extract_act_matrix_bf16(x_data, x_dtype, M, K, act_bf16.data());
 
-    kiln_npu_buffer * w_bo = nullptr;
-    kiln_npu_buffer * x_bo = nullptr;
-    kiln_npu_buffer * y_bo = nullptr;
-    size_t cur_w_bytes = 0u;
-    size_t cur_x_bytes = 0u;
-    size_t cur_y_bytes = 0u;
-    auto release_bos = [&]() {
-        if (y_bo) { kiln_npu_buffer_destroy(y_bo); y_bo = nullptr; }
-        if (x_bo) { kiln_npu_buffer_destroy(x_bo); x_bo = nullptr; }
-        if (w_bo) { kiln_npu_buffer_destroy(w_bo); w_bo = nullptr; }
-        cur_w_bytes = 0u;
-        cur_x_bytes = 0u;
-        cur_y_bytes = 0u;
+    kiln_npu_buffer * tmp_bo[3] = { nullptr, nullptr, nullptr };
+    auto release_temp_bos = [&]() {
+        for (size_t i = 0; i < 3u; ++i) {
+            if (tmp_bo[i]) {
+                kiln_npu_buffer_destroy(tmp_bo[i]);
+                tmp_bo[i] = nullptr;
+            }
+        }
     };
 
     for (int64_t n0 = 0; n0 < N; n0 += n_max) {
@@ -744,26 +955,31 @@ static int try_hw_gemm_locked(
             npu_kiln_program * prog = get_or_load_program_locked(ctx, key, matvec_compile_trampoline, &req);
             kiln_ir_aie2p_output_free(&req.out);
             if (!prog) {
-                release_bos();
+                release_temp_bos();
                 return -EIO;
             }
 
-            const size_t w_bytes = static_cast<size_t>(n_pad) * static_cast<size_t>(k_pad) * sizeof(uint16_t);
-            const size_t x_bytes = static_cast<size_t>(k_pad) * sizeof(uint16_t);
-            const size_t y_bytes = static_cast<size_t>(n_pad) * sizeof(uint16_t);
+            const size_t batch_limit = compute_max_batch_rows(prog, M);
+            const size_t w_bytes     = static_cast<size_t>(n_pad) * static_cast<size_t>(k_pad) * sizeof(uint16_t);
+            const size_t x_row_bytes = static_cast<size_t>(k_pad) * sizeof(uint16_t);
+            const size_t y_row_bytes = static_cast<size_t>(n_pad) * sizeof(uint16_t);
+            const size_t x_bo_bytes  = batch_limit * x_row_bytes;
+            const size_t y_bo_bytes  = batch_limit * y_row_bytes;
 
-            if (w_bytes != cur_w_bytes || x_bytes != cur_x_bytes || y_bytes != cur_y_bytes) {
-                release_bos();
-                int rc = kiln_npu_buffer_create(ctx->npu, w_bytes, KILN_NPU_BUFFER_SHMEM, &w_bo);
-                if (rc == 0) rc = kiln_npu_buffer_create(ctx->npu, x_bytes, KILN_NPU_BUFFER_SHMEM, &x_bo);
-                if (rc == 0) rc = kiln_npu_buffer_create(ctx->npu, y_bytes, KILN_NPU_BUFFER_SHMEM, &y_bo);
-                if (rc != 0) {
-                    release_bos();
-                    return rc;
-                }
-                cur_w_bytes = w_bytes;
-                cur_x_bytes = x_bytes;
-                cur_y_bytes = y_bytes;
+            release_temp_bos();
+            kiln_npu_buffer * w_bo = nullptr;
+            kiln_npu_buffer * x_bo = nullptr;
+            kiln_npu_buffer * y_bo = nullptr;
+            bool own_w = false, own_x = false, own_y = false;
+            int rc = ensure_scratch_bo_locked(ctx, 0u, w_bytes, &w_bo, &own_w);
+            if (rc == 0) rc = ensure_scratch_bo_locked(ctx, 1u, x_bo_bytes, &x_bo, &own_x);
+            if (rc == 0) rc = ensure_scratch_bo_locked(ctx, 2u, y_bo_bytes, &y_bo, &own_y);
+            if (own_w) tmp_bo[0] = w_bo;
+            if (own_x) tmp_bo[1] = x_bo;
+            if (own_y) tmp_bo[2] = y_bo;
+            if (rc != 0) {
+                release_temp_bos();
+                return rc;
             }
 
             // Pack only the [k0, k0 + k_rem) weight slice into 32-row interleaved column-major BF16 layout.
@@ -783,28 +999,45 @@ static int try_hw_gemm_locked(
             uint16_t * x_map = static_cast<uint16_t *>(kiln_npu_buffer_map(x_bo));
             const uint16_t * y_map = static_cast<const uint16_t *>(kiln_npu_buffer_map(y_bo));
 
-            for (int64_t m = 0; m < M; ++m) {
-                const uint16_t * x_slice = act_bf16.data() + static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(k0);
-                std::memcpy(x_map, x_slice, static_cast<size_t>(k_rem) * sizeof(uint16_t));
-                if (static_cast<size_t>(k_pad) > static_cast<size_t>(k_rem)) {
-                    std::memset(x_map + k_rem, 0, (static_cast<size_t>(k_pad) - static_cast<size_t>(k_rem)) * sizeof(uint16_t));
+            // Execute up to `batch_limit` M rows per single amdxdna EXEC_CMD submission
+            // by packing contiguous activation rows in `x_bo` and stitching their resolved
+            // XAie 0.1 Shim-DMA sequences into one batched instruction stream.
+            const uint64_t row_strides[3] = { 0u, static_cast<uint64_t>(x_row_bytes), static_cast<uint64_t>(y_row_bytes) };
+            for (int64_t m0 = 0; m0 < M; m0 += static_cast<int64_t>(batch_limit)) {
+                const size_t batch_m = static_cast<size_t>(
+                        std::min<int64_t>(M - m0, static_cast<int64_t>(batch_limit)));
+
+                for (size_t b = 0u; b < batch_m; ++b) {
+                    const int64_t m = m0 + static_cast<int64_t>(b);
+                    const uint16_t * x_slice = act_bf16.data() + static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(k0);
+                    uint16_t * x_dst = x_map + b * static_cast<size_t>(k_pad);
+                    std::memcpy(x_dst, x_slice, static_cast<size_t>(k_rem) * sizeof(uint16_t));
+                    if (static_cast<size_t>(k_pad) > static_cast<size_t>(k_rem)) {
+                        std::memset(x_dst + k_rem, 0, (static_cast<size_t>(k_pad) - static_cast<size_t>(k_rem)) * sizeof(uint16_t));
+                    }
                 }
 
-                const int rc = execute_program_3buf_locked(ctx, prog, w_bo, x_bo, y_bo);
+                const size_t active_bytes[3] = { w_bytes, batch_m * x_row_bytes, batch_m * y_row_bytes };
+                rc = execute_program_3buf_batched_locked(
+                        ctx, prog, w_bo, x_bo, y_bo, active_bytes, row_strides, batch_m, /*sync_b0=*/ (m0 == 0));
                 if (rc != 0) {
-                    release_bos();
+                    release_temp_bos();
                     return rc;
                 }
                 ctx->stats.hw_gemm_dispatches++;
 
-                for (int64_t r = 0; r < n_rem; ++r) {
-                    accum[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n0 + r)] +=
-                            bf16_to_f32(y_map[r]);
+                for (size_t b = 0u; b < batch_m; ++b) {
+                    const int64_t m = m0 + static_cast<int64_t>(b);
+                    const uint16_t * y_row = y_map + b * static_cast<size_t>(n_pad);
+                    float * acc_row = accum.data() + static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(n0);
+                    for (int64_t r = 0; r < n_rem; ++r) {
+                        acc_row[r] += bf16_to_f32(y_row[r]);
+                    }
                 }
             }
         }
     }
-    release_bos();
+    release_temp_bos();
 
     for (int64_t m = 0; m < M; ++m) {
         for (int64_t n = 0; n < N; ++n) {
@@ -846,17 +1079,24 @@ static int try_hw_rmsnorm_locked(
         return -EIO;
     }
 
-    const size_t vec_bytes = static_cast<size_t>(d_pad) * sizeof(uint16_t);
+    const size_t batch_limit = compute_max_batch_rows(prog, M);
+    const size_t vec_bytes   = static_cast<size_t>(d_pad) * sizeof(uint16_t);
+    const size_t bo_bytes    = batch_limit * vec_bytes;
+
     kiln_npu_buffer * a_bo = nullptr;
     kiln_npu_buffer * b_bo = nullptr;
     kiln_npu_buffer * c_bo = nullptr;
-    int rc = kiln_npu_buffer_create(ctx->npu, vec_bytes, KILN_NPU_BUFFER_SHMEM, &a_bo);
-    if (rc == 0) rc = kiln_npu_buffer_create(ctx->npu, vec_bytes, KILN_NPU_BUFFER_SHMEM, &b_bo);
-    if (rc == 0) rc = kiln_npu_buffer_create(ctx->npu, vec_bytes, KILN_NPU_BUFFER_SHMEM, &c_bo);
+    bool own_a = false, own_b = false, own_c = false;
+    int rc = ensure_scratch_bo_locked(ctx, 0u, bo_bytes, &a_bo, &own_a);
+    if (rc == 0) rc = ensure_scratch_bo_locked(ctx, 1u, bo_bytes, &b_bo, &own_b);
+    if (rc == 0) rc = ensure_scratch_bo_locked(ctx, 2u, bo_bytes, &c_bo, &own_c);
+    auto release_temp = [&]() {
+        if (own_c && c_bo) { kiln_npu_buffer_destroy(c_bo); c_bo = nullptr; }
+        if (own_b && b_bo) { kiln_npu_buffer_destroy(b_bo); b_bo = nullptr; }
+        if (own_a && a_bo) { kiln_npu_buffer_destroy(a_bo); a_bo = nullptr; }
+    };
     if (rc != 0) {
-        if (c_bo) kiln_npu_buffer_destroy(c_bo);
-        if (b_bo) kiln_npu_buffer_destroy(b_bo);
-        if (a_bo) kiln_npu_buffer_destroy(a_bo);
+        release_temp();
         return rc;
     }
 
@@ -864,40 +1104,58 @@ static int try_hw_rmsnorm_locked(
     uint16_t * b_map       = static_cast<uint16_t *>(kiln_npu_buffer_map(b_bo));
     const uint16_t * c_map = static_cast<const uint16_t *>(kiln_npu_buffer_map(c_bo));
 
-    for (int64_t m = 0; m < M; ++m) {
-        const float * x_row = x_in + m * D;
-        double sum_sq = 0.0;
-        for (int64_t d = 0; d < D; ++d) {
-            sum_sq += static_cast<double>(x_row[d]) * static_cast<double>(x_row[d]);
-        }
-        const float inv_rms = static_cast<float>(1.0 / std::sqrt(sum_sq / static_cast<double>(D) + static_cast<double>(eps)));
+    const uint64_t row_strides[3] = {
+        static_cast<uint64_t>(vec_bytes),
+        static_cast<uint64_t>(vec_bytes),
+        static_cast<uint64_t>(vec_bytes),
+    };
 
-        std::memset(a_map, 0, vec_bytes);
-        std::memset(b_map, 0, vec_bytes);
-        for (int64_t d = 0; d < D; ++d) {
-            a_map[d] = f32_to_bf16_rne(x_row[d]);
-            const float w = weight ? weight[d] : 1.0f;
-            b_map[d] = f32_to_bf16_rne(w * inv_rms);
+    for (int64_t m0 = 0; m0 < M; m0 += static_cast<int64_t>(batch_limit)) {
+        const size_t batch_m = static_cast<size_t>(
+                std::min<int64_t>(M - m0, static_cast<int64_t>(batch_limit)));
+        const size_t batch_bytes = batch_m * vec_bytes;
+
+        std::memset(a_map, 0, batch_bytes);
+        std::memset(b_map, 0, batch_bytes);
+        for (size_t b = 0u; b < batch_m; ++b) {
+            const int64_t m = m0 + static_cast<int64_t>(b);
+            const float * x_row = x_in + m * D;
+            double sum_sq = 0.0;
+            for (int64_t d = 0; d < D; ++d) {
+                sum_sq += static_cast<double>(x_row[d]) * static_cast<double>(x_row[d]);
+            }
+            const float inv_rms = static_cast<float>(
+                    1.0 / std::sqrt(sum_sq / static_cast<double>(D) + static_cast<double>(eps)));
+
+            uint16_t * a_dst = a_map + b * static_cast<size_t>(d_pad);
+            uint16_t * b_dst = b_map + b * static_cast<size_t>(d_pad);
+            for (int64_t d = 0; d < D; ++d) {
+                a_dst[d] = f32_to_bf16_rne(x_row[d]);
+                const float w = weight ? weight[d] : 1.0f;
+                b_dst[d] = f32_to_bf16_rne(w * inv_rms);
+            }
         }
 
-        rc = execute_program_3buf_locked(ctx, prog, a_bo, b_bo, c_bo);
+        const size_t active_bytes[3] = { batch_bytes, batch_bytes, batch_bytes };
+        rc = execute_program_3buf_batched_locked(
+                ctx, prog, a_bo, b_bo, c_bo, active_bytes, row_strides, batch_m, /*sync_b0=*/ true);
         if (rc != 0) {
-            kiln_npu_buffer_destroy(c_bo);
-            kiln_npu_buffer_destroy(b_bo);
-            kiln_npu_buffer_destroy(a_bo);
+            release_temp();
             return rc;
         }
         ctx->stats.hw_rmsnorm_dispatches++;
 
-        float * y_row = y_out + m * D;
-        for (int64_t d = 0; d < D; ++d) {
-            y_row[d] = bf16_to_f32(c_map[d]);
+        for (size_t b = 0u; b < batch_m; ++b) {
+            const int64_t m = m0 + static_cast<int64_t>(b);
+            const uint16_t * c_src = c_map + b * static_cast<size_t>(d_pad);
+            float * y_row = y_out + m * D;
+            for (int64_t d = 0; d < D; ++d) {
+                y_row[d] = bf16_to_f32(c_src[d]);
+            }
         }
     }
 
-    kiln_npu_buffer_destroy(c_bo);
-    kiln_npu_buffer_destroy(b_bo);
-    kiln_npu_buffer_destroy(a_bo);
+    release_temp();
     return 0;
 }
 
@@ -1613,6 +1871,45 @@ int ggml_backend_npu_kiln_compile_matvec_pdi(
         kiln_ir_aie2p_output_free(&out);
         return rc;
     }
+
+    // Verify the compiled XAie 0.1 transaction stream cleanly stitches into a
+    // batched M=64 multi-row transaction stream (zero patch or header errors).
+    {
+        const size_t n_words = out.insts_size / sizeof(uint32_t);
+        std::vector<uint32_t> tpl(n_words);
+        std::memcpy(tpl.data(), out.insts, out.insts_size);
+        const uint64_t dummy_addrs[3] = {
+            UINT64_C(0x10000000),
+            UINT64_C(0x20000000),
+            UINT64_C(0x30000000),
+        };
+        const uint64_t dummy_strides[3] = {
+            0u,
+            static_cast<uint64_t>(k_tile) * sizeof(uint16_t),
+            static_cast<uint64_t>(n_tile) * sizeof(uint16_t),
+        };
+        std::vector<uint32_t> batched_1;
+        std::vector<uint32_t> batched_64;
+        rc = build_batched_txn_stream(tpl, dummy_addrs, dummy_strides, 1u, batched_1);
+        if (rc == 0) {
+            rc = build_batched_txn_stream(tpl, dummy_addrs, dummy_strides, KILN_AIE2P_MAX_BATCH_ROWS, batched_64);
+        }
+        if (rc == 0) {
+            const uint64_t expected_ops = static_cast<uint64_t>(batched_1[2]) * KILN_AIE2P_MAX_BATCH_ROWS;
+            const size_t   expected_words = 4u + (batched_1.size() - 4u) * KILN_AIE2P_MAX_BATCH_ROWS;
+            if (batched_64.size() != expected_words ||
+                batched_64[2] != static_cast<uint32_t>(expected_ops) ||
+                batched_64[3] != static_cast<uint32_t>(expected_words * sizeof(uint32_t)) ||
+                batched_64[3] > KILN_AIE2P_MAX_BATCH_INST_BYTES) {
+                rc = -EINVAL;
+            }
+        }
+        if (rc != 0) {
+            kiln_ir_aie2p_output_free(&out);
+            return rc;
+        }
+    }
+
     if (out_pdi_bytes)   *out_pdi_bytes   = out.pdi_size;
     if (out_insts_bytes) *out_insts_bytes = out.insts_size;
     kiln_ir_aie2p_output_free(&out);

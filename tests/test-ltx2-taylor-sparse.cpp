@@ -82,8 +82,8 @@ static int test_taylor_profiles_and_anchors() {
                 if (s == 0 || s == 1 || s == n_steps - 1) {
                     CHECK(must_compute, "anchor steps 0, 1, N-1 must NEVER be skipped");
                 }
-                if (cfg.order >= 3 && s == 2) {
-                    CHECK(must_compute, "anchor step 2 must NEVER be skipped for order 3");
+                if (n_steps > 12 && cfg.order >= 3 && s == 2) {
+                    CHECK(must_compute, "anchor step 2 must NEVER be skipped for order 3 on full schedules");
                 }
                 if (cfg.order == 0) {
                     CHECK(must_compute, "profile off must compute every step");
@@ -581,13 +581,16 @@ static int test_taylor_8step_linear_quadratic_stability() {
             const float sig = sigmas[(size_t) s];
             const float dt  = sig - sigmas[(size_t) s + 1];
 
-            // Verify strict distilled anchor invariant on n_steps <= 12
+            // Verify strict distilled anchor invariant on n_steps <= 12:
+            //   - quality / balanced anchor steps {0, 1, 2, N-2, N-1}
+            //   - turbo (interval >= 4) anchors {0, 1, N-1} (+ mid refresh at step 5 -> 4/8 = 2.0x)
             if (st && n_steps <= 12) {
-                if (s <= 2 || s >= n_steps - 2) {
-                    if (!ltx2_taylor_state_should_compute(st, s)) {
-                        ltx2_taylor_state_free(st);
-                        return false;
-                    }
+                const bool must_anchor = (cfg.interval >= 4)
+                    ? (s <= 1 || s >= n_steps - 1)
+                    : (s <= 2 || s >= n_steps - 2);
+                if (must_anchor && !ltx2_taylor_state_should_compute(st, s)) {
+                    ltx2_taylor_state_free(st);
+                    return false;
                 }
             }
 
@@ -656,10 +659,17 @@ static int test_taylor_8step_linear_quadratic_stability() {
         CHECK(v_drift < 0.15, "8-step LQ video RMS must stay within 15% of exact (no blowup!)");
         CHECK(a_drift < 0.15, "8-step LQ audio RMS must stay within 15% of exact (no blowup!)");
         CHECK(tel.steps_extrapolated >= 2, "8-step distilled schedule must still achieve real DiT step skips");
-        CHECK(tel.effective_speedup_est >= 1.30f, "8-step distilled schedule expected >= 1.30x speedup");
+        if (prof == LTX2_TAYLOR_TURBO) {
+            CHECK(tel.steps_computed == 4 && tel.steps_extrapolated == 4,
+                  "8-step distilled turbo must compute 4 exact anchors + 4 forecasted steps");
+            CHECK(tel.effective_speedup_est >= 2.0f,
+                  "8-step distilled turbo must achieve >= 2.0x TaylorSeer DiT speedup");
+        } else {
+            CHECK(tel.effective_speedup_est >= 1.30f, "8-step distilled schedule expected >= 1.30x speedup");
+        }
     }
 
-    // Part B: 24-step full LinearQuadratic schedule (full 2.0-2.7x speedup preserved, zero blowup!)
+    // Part B: 24-step full LinearQuadratic schedule (full 2.4-2.7x speedup preserved, zero blowup!)
     double ref_v24 = 0.0, ref_a24 = 0.0;
     struct ltx2_taylor_telemetry tel_off24 = {};
     CHECK(run_schedule_sim(LTX2_SIGMA_LINEAR_QUADRATIC, 24, LTX2_TAYLOR_OFF, ref_v24, ref_a24, tel_off24),
@@ -674,19 +684,19 @@ static int test_taylor_8step_linear_quadratic_stability() {
                     ltx2_taylor_profile_name(prof), tel.steps_computed, tel.steps_extrapolated,
                     (double) tel.effective_speedup_est, v_rms, ref_v24, v_drift * 100.0);
         CHECK(v_drift < 0.15, "24-step LQ video RMS must stay within 15% of exact");
-        CHECK(tel.effective_speedup_est >= 2.0f, "24-step balanced/turbo must retain >= 2.0x speedup");
+        CHECK(tel.effective_speedup_est >= 2.4f - 1e-5f, "24-step balanced/turbo must retain >= 2.4x speedup");
     }
 
     // Part C: Non-self-correcting nonlinear DiT velocity field on 8-step LinearQuadratic
-    // (velocity depends only on sigma + jitter, so step 3/4/5 errors accumulate directly
-    // into final z-latent RMS -- proving zero blowup even without ODE self-correction!)
+    // (velocity depends only on sigma + jitter, so skipped-step errors accumulate directly
+    // into final z-latent -- proving < 1% open-loop RMS drift & cos >= 0.995!)
     {
         struct ltx2_scheduler_config sc = {};
         sc.sampler = LTX2_SIGMA_LINEAR_QUADRATIC;
         float sigmas[9] = {};
         CHECK(ltx2_sigma_schedule(&sc, 8, sigmas, 9) == 9, "8-step LQ sigmas for non-self-correcting");
         const size_t nv = 256, na = 64;
-        auto run_openloop = [&](enum ltx2_taylor_profile prof) -> double {
+        auto run_openloop = [&](enum ltx2_taylor_profile prof, std::vector<float> & z_final) -> double {
             std::mt19937 rng(777);
             std::normal_distribution<float> nd(0.0f, 1.0f);
             std::vector<float> zv(nv), za(na), vv(nv), va(na), base_v(nv), base_a(na);
@@ -718,15 +728,20 @@ static int test_taylor_8step_linear_quadratic_stability() {
                 for (size_t i = 0; i < na; ++i) { za[i] -= dt * va[i]; }
             }
             ltx2_taylor_state_free(st);
+            z_final = zv;
             return vec_rms(zv);
         };
-        const double rms_off = run_openloop(LTX2_TAYLOR_OFF);
+        std::vector<float> z_off;
+        const double rms_off = run_openloop(LTX2_TAYLOR_OFF, z_off);
         for (auto prof : profs) {
-            const double rms_p = run_openloop(prof);
+            std::vector<float> z_p;
+            const double rms_p = run_openloop(prof, z_p);
             const double drift = std::fabs(rms_p - rms_off) / std::max(rms_off, 1e-6);
-            std::printf("  8-step LQ open-loop %-8s: vid_rms=%.4f (ref=%.4f drift=%.2f%%)\n",
-                        ltx2_taylor_profile_name(prof), rms_p, rms_off, drift * 100.0);
-            CHECK(drift < 0.15, "open-loop 8-step LQ video RMS must stay within 15% of exact");
+            const double cos_z = cosine_sim(z_p, z_off);
+            std::printf("  8-step LQ open-loop %-8s: vid_rms=%.4f (ref=%.4f drift=%.2f%% cos=%.6f)\n",
+                        ltx2_taylor_profile_name(prof), rms_p, rms_off, drift * 100.0, cos_z);
+            CHECK(drift < 0.01, "open-loop 8-step LQ video RMS drift must stay < 1%");
+            CHECK(cos_z >= 0.995, "open-loop 8-step LQ video latent cosine similarity must be >= 0.995");
         }
     }
 
@@ -954,12 +969,61 @@ static int test_gpu_sparse_attention_graph_no_custom3_and_parity() {
                 }
             }
             gpu_cos = cosine_sim(g_out, g_ref);
-            CHECK(gpu_cos >= 0.985, "live Vulkan0 sparse attention S=640 parity must be >= 0.985!");
+            CHECK(gpu_cos >= 0.995, "live Vulkan0 sparse attention S=640 parity must be >= 0.995!");
             ggml_free(ggctx);
             ggml_backend_buffer_free(in_buf);
             ggml_free(dctx);
             ltx2_gpu_free(gs);
         }
+    }
+
+    // 4. Verify structural-anchor dense preservation (steps 0..1 stay 100% dense,
+    //    middle/refinement steps >= 2 use sparse top-K) AND small-sequence (S <= 256)
+    //    dense bypass in ltx2_build_gated_attention_qk!
+    {
+        struct ltx2_scheduler_config sc = {};
+        sc.sampler = LTX2_SIGMA_LINEAR_QUADRATIC;
+        float sig8[9] = {};
+        CHECK(ltx2_sigma_schedule(&sc, 8, sig8, 9) == 9, "8-step LQ sigmas");
+        CHECK(ltx2_sparse_attn_topk_for_sigma(sig8[0], LTX2_SIGMA_LINEAR_QUADRATIC, 0.50f) >= 0.999f,
+              "step 0 (sigma=1.0) must preserve 100% dense attention");
+        CHECK(ltx2_sparse_attn_topk_for_sigma(sig8[1], LTX2_SIGMA_LINEAR_QUADRATIC, 0.50f) >= 0.999f,
+              "step 1 (sigma=0.99375) must preserve 100% dense attention");
+        for (int s = 2; s < 8; ++s) {
+            const float r = ltx2_sparse_attn_topk_for_sigma(sig8[s], LTX2_SIGMA_LINEAR_QUADRATIC, 0.50f);
+            CHECK(std::fabs(r - 0.50f) < 1e-6f, "steps 2..7 must apply sparse top-K ratio");
+        }
+        CHECK(ltx2_sparse_attn_topk_for_sigma(1.000f, LTX2_SIGMA_UNIFORM, 0.50f) >= 0.999f,
+              "uniform step 0 must preserve 100% dense attention");
+        CHECK(ltx2_sparse_attn_topk_for_sigma(0.875f, LTX2_SIGMA_UNIFORM, 0.50f) >= 0.999f,
+              "uniform step 1 must preserve 100% dense attention");
+        CHECK(std::fabs(ltx2_sparse_attn_topk_for_sigma(0.750f, LTX2_SIGMA_UNIFORM, 0.50f) - 0.50f) < 1e-6f,
+              "uniform step 2 must apply sparse top-K ratio");
+
+        // Verify small S <= 256 bypasses TOP_K compaction even when LLAMA_LTX2_SPARSE_ATTN=1
+        setenv("LLAMA_LTX2_SPARSE_ATTN", "1", 1);
+        struct ggml_init_params sgp = { 16 * 1024 * 1024, nullptr, /*no_alloc=*/ true };
+        struct ggml_context * sctx = ggml_init(sgp);
+        CHECK(sctx != nullptr, "small-seq bypass ctx");
+        struct ltx2_attn_weights aw = {};
+        const int64_t sm_dim = 128, sm_seq = 128;
+        aw.to_q   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
+        aw.to_k   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
+        aw.to_v   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
+        aw.to_out = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_dim);
+        struct ggml_tensor * sm_x = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, sm_dim, sm_seq);
+        struct ggml_tensor * sm_y = ltx2_build_gated_attention_qk(
+            sctx, sm_x, sm_x, &aw, /*n_heads=*/ 2, /*head_dim=*/ 64, 1e-6f, true, nullptr, nullptr);
+        CHECK(sm_y != nullptr, "small-seq attention graph");
+        struct ggml_cgraph * sm_gf = ggml_new_graph_custom(sctx, 512, false);
+        ggml_build_forward_expand(sm_gf, sm_y);
+        int sm_topk = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(sm_gf); ++i) {
+            if (ggml_graph_node(sm_gf, i)->op == GGML_OP_TOP_K) { sm_topk++; }
+        }
+        CHECK(sm_topk == 0, "S <= 256 must skip sparse TOP_K compaction and run dense FLASH_ATTN_EXT");
+        ggml_free(sctx);
+        unsetenv("LLAMA_LTX2_SPARSE_ATTN");
     }
 
     std::printf("[PASS] test_gpu_sparse_attention_graph_no_custom3_and_parity "

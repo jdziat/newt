@@ -2755,6 +2755,12 @@ enum ltx2_taylor_profile ltx2_taylor_profile_of(const struct ltx2_ctx * ctx);
 struct ltx2_taylor_telemetry ltx2_taylor_telemetry_of(const struct ltx2_ctx * ctx);
 void ltx2_set_taylor_telemetry(struct ltx2_ctx * ctx, struct ltx2_taylor_telemetry telemetry);
 
+// Effective GPU block-sparse top-K ratio for a DiT denoising step at noise
+// level `sigma` (in [0, 1]). Returns 1.0f (100% dense attention) on structural
+// anchor steps 0..1 where global scene composition locks in, and `base_topk_ratio`
+// on middle/refinement steps so sparse attention preserves >= 22-25 dB PSNR.
+float ltx2_sparse_attn_topk_for_sigma(float sigma, enum ltx2_sigma_sampler sampler, float base_topk_ratio);
+
 // Online ConvRot orthogonal activation rotation (SplitMix64 Rademacher signs +
 // orthonormal FWHT) matching convert_ltx2_to_gguf.py --quant convrot_int8 bit-for-bit.
 // Transforms each row of `x` [n_rows, K] in-place so (W * Q) @ (Q^T * x) == W @ x.

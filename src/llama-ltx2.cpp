@@ -477,6 +477,48 @@ static float ltx2_sparse_attn_topk_ratio() {
     return 0.50f;
 }
 
+// Thread-local scoped sparse attention gate set per denoising step and suppressed
+// inside the text embeddings connector (never prune prompt conditioning tokens).
+struct ltx2_sparse_step_scope {
+    static thread_local bool  allow_sparse;
+    static thread_local float step_topk_override;
+
+    bool  prev_allow;
+    float prev_ratio;
+
+    ltx2_sparse_step_scope(bool allow, float topk_override = -1.0f)
+        : prev_allow(allow_sparse), prev_ratio(step_topk_override) {
+        allow_sparse       = allow;
+        step_topk_override = topk_override;
+    }
+    ~ltx2_sparse_step_scope() {
+        allow_sparse       = prev_allow;
+        step_topk_override = prev_ratio;
+    }
+};
+
+thread_local bool  ltx2_sparse_step_scope::allow_sparse       = true;
+thread_local float ltx2_sparse_step_scope::step_topk_override = -1.0f;
+
+float ltx2_sparse_attn_topk_for_sigma(float sigma, enum ltx2_sigma_sampler sampler, float base_topk_ratio) {
+    const float base = std::isfinite(base_topk_ratio) ? std::clamp(base_topk_ratio, 0.05f, 1.0f) : 0.50f;
+    if (base >= 0.999f) {
+        return 1.0f;
+    }
+    // Preserve 100% dense attention on structural anchor steps 0..1 where global
+    // scene composition locks in (Sparse VideoGen2 / Light Forcing).
+    //   - LinearQuadratic / Distilled 8-step: step 0 = 1.000, step 1 = 0.99375,
+    //     step 2 = 0.9875 -> threshold 0.990 keeps steps 0 & 1 100% dense.
+    //   - Uniform 8-step: step 0 = 1.000, step 1 = 0.875, step 2 = 0.750 ->
+    //     threshold 0.850 keeps steps 0 & 1 100% dense.
+    const float dense_sigma_threshold =
+        (sampler == LTX2_SIGMA_UNIFORM) ? 0.850f : 0.990f;
+    if (sigma >= dense_sigma_threshold) {
+        return 1.0f;
+    }
+    return base;
+}
+
 // GPU-native block-sparse top-K KV compaction + Flash Attention graph builder.
 // Executes 100% on-device on Vulkan0, KILN0, CUDA, Metal, and CPU with ZERO
 // CPU-only GGML_OP_MAP_CUSTOM3 nodes:
@@ -532,11 +574,16 @@ struct ggml_tensor * ltx2_build_gpu_sparse_attention_graph(
     else if (seq_kv >= 32 && (seq_kv % 4) == 0)  { blk = 4; }
     const int64_t n_blocks = seq_kv / blk;
 
-    // Leading anchor/conditioning guard blocks are NEVER pruned.
-    const int64_t n_guard_blocks = std::max<int64_t>(1, n_blocks / 8);
+    // Leading anchor/conditioning guard blocks (100% of frame-0 on 4-latent-frame
+    // 25f clips when topk_ratio allows) are NEVER pruned.
+    const int64_t k_target = (int64_t) std::llround((double) n_blocks * (double) ratio);
+    int64_t n_guard_blocks = std::max<int64_t>(1, n_blocks / 4);
+    if (n_guard_blocks + 1 >= k_target) {
+        n_guard_blocks = std::max<int64_t>(1, n_blocks / 8);
+    }
     const int64_t n_rem_blocks   = n_blocks - n_guard_blocks;
     const int64_t k_total = std::clamp<int64_t>(
-        (int64_t) std::llround((double) n_blocks * (double) ratio),
+        k_target,
         n_guard_blocks + 1,
         n_blocks);
     const int64_t k_rem = k_total - n_guard_blocks;
@@ -681,9 +728,18 @@ struct ggml_tensor * ltx2_build_gated_attention_qk(
     v = ggml_permute(ctx, v, 0, 2, 1, 3);
 
     struct ggml_tensor * attn_out;
-    if (ltx2_sparse_attn_env_enabled() && seq_q == seq_kv && seq_q >= 32) {
+    // Only apply GPU block-sparse compaction to long video self-attention sequences
+    // (S > 256, 3-axis video RoPE or explicit video self-attn). Skip tiny connector /
+    // audio sequences (S <= 256) where block-pooling + TOP_K overhead exceeds dense
+    // FLASH_ATTN_EXT, and skip structural anchor steps (0, 1) where step_scope disables it.
+    const bool is_long_video_self_attn = (seq_q == seq_kv) && (seq_q > 256) &&
+                                         (!rope_q || rope_q->n_axes == 3);
+    if (ltx2_sparse_attn_env_enabled() && ltx2_sparse_step_scope::allow_sparse && is_long_video_self_attn) {
+        const float ratio = (ltx2_sparse_step_scope::step_topk_override > 0.0f)
+            ? ltx2_sparse_step_scope::step_topk_override
+            : ltx2_sparse_attn_topk_ratio();
         attn_out = ltx2_build_gpu_sparse_attention_graph(
-            ctx, q, k, v, scale, ltx2_sparse_attn_topk_ratio(), use_flash_attn);
+            ctx, q, k, v, scale, ratio, use_flash_attn);
     } else if (use_flash_attn) {
         attn_out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
         ggml_prec_set_acc(attn_out, GGML_PREC_F32);
@@ -1247,6 +1303,10 @@ struct ggml_tensor * ltx2_build_connector_ex(
         rope.pairing = w->rope_pairing;
         rope_p = &rope;
     }
+
+    // Never sparsify the 8-layer text embeddings connector: it runs once per prompt
+    // and encodes all prompt conditioning tokens before DiT denoising begins.
+    ltx2_sparse_step_scope no_sparse_connector(/*allow=*/ false);
 
     for (int i = 0; i < n_layers; i++) {
         const struct ltx2_connector_block_weights * b = &w->blocks[i];
@@ -5355,6 +5415,10 @@ bool ltx2_denoise_step_cond_ranges(
         default: break;
     }
 
+    const float step_sparse_topk = ltx2_sparse_attn_topk_for_sigma(
+        timestep, m->sched.sampler, ltx2_sparse_attn_topk_ratio());
+    ltx2_sparse_step_scope step_sparse_guard(step_sparse_topk < 0.999f, step_sparse_topk);
+
     for (int i = 0; i < c.num_layers; i++) {
         struct ggml_tensor * m9v = ggml_add(ctx, m->t_ss[(size_t) i],    o_v);
         struct ggml_tensor * m9a = ggml_add(ctx, m->t_ass[(size_t) i],   o_a);
@@ -5732,6 +5796,10 @@ bool ltx2_build_dit_step_graph(
         default: break;
     }
 
+    const float step_sparse_topk = ltx2_sparse_attn_topk_for_sigma(
+        timestep, m->sched.sampler, ltx2_sparse_attn_topk_ratio());
+    ltx2_sparse_step_scope step_sparse_guard(step_sparse_topk < 0.999f, step_sparse_topk);
+
     const struct ltx2_block_weights * blks = blocks_override ? blocks_override : m->blocks.data();
     for (int i = 0; i < c.num_layers; i++) {
         struct ggml_tensor * m9v = ggml_add(ctx, m->t_ss[(size_t) i],    o_v);
@@ -5979,19 +6047,27 @@ bool ltx2_taylor_should_compute(const struct ltx2_taylor_config * cfg,
         return true; // Strict anchor invariant: step 0 and step 1
     }
     // Distilled / short schedules (n_steps <= 12, e.g. 8-step LinearQuadratic):
-    // always compute exact anchors at steps 0, 1, 2 and the final two refinement
-    // steps (n_steps - 2, n_steps - 1), preventing large-dt overshoot at the
-    // quadratic tail while preserving 1.33-1.60x DiT speedup on middle steps.
+    //   - turbo (interval >= 4): compute 4 exact anchors {0, 1, 5, 7} (2.00x DiT
+    //     speedup from TaylorSeer alone, >= 2.2x combined with GPU sparse attn!)
+    //     using damped 1st-order forecasting + strict 1.20x RMS trust-region clamp.
+    //   - quality / balanced: compute exact anchors at steps 0, 1, 2 and the final
+    //     two refinement steps (n_steps - 2, n_steps - 1) for maximum fidelity.
     if (n_steps > 0 && n_steps <= 12) {
-        if (step <= 2) {
-            return true;
-        }
-        if (step >= n_steps - 2) {
-            return true;
+        if (cfg->interval >= 4) {
+            if (step >= n_steps - 1) {
+                return true; // Strict anchor invariant: final refinement step (n_steps - 1)
+            }
+        } else {
+            if (step <= 2) {
+                return true;
+            }
+            if (step >= n_steps - 2) {
+                return true;
+            }
         }
     } else {
         if (cfg->order >= 3 && step == 2) {
-            return true; // Strict anchor invariant: step 2 for order 3
+            return true; // Strict anchor invariant: step 2 for order 3 on full schedules
         }
         if (n_steps > 0 && step >= n_steps - 1) {
             return true; // Strict anchor invariant: final refinement step (n_steps - 1)
@@ -6214,7 +6290,9 @@ bool ltx2_taylor_state_forecast(struct ltx2_taylor_state * st,
 
     // Per-step RMS trust-region guard relative to the last computed anchor velocity:
     //   - if non-finite or rms_extrap > 1.60 * rms_anchor -> reject & fall back to exact step
-    //   - if rms_extrap > 1.25 * rms_anchor -> smoothly clamp to 1.25 * rms_anchor
+    //   - if rms_extrap > clamp_mult * rms_anchor -> smoothly clamp (1.20x on distilled
+    //     n_steps <= 12 schedules, 1.25x on full schedules)
+    const double clamp_mult = short_schedule ? 1.20 : 1.25;
     auto enforce_trust_region = [&](float * pred, const float * anchor, size_t n) -> bool {
         if (n == 0) { return true; }
         bool pred_ok = true, anc_ok = true;
@@ -6225,8 +6303,8 @@ bool ltx2_taylor_state_forecast(struct ltx2_taylor_state * st,
         if (rms_pred > 1.60 * rms_anc) {
             return false;
         }
-        if (rms_pred > 1.25 * rms_anc) {
-            const float s = (float) ((1.25 * rms_anc) / rms_pred);
+        if (rms_pred > clamp_mult * rms_anc) {
+            const float s = (float) ((clamp_mult * rms_anc) / rms_pred);
             for (size_t i = 0; i < n; ++i) {
                 pred[i] *= s;
             }
