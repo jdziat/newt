@@ -86,6 +86,10 @@ GGML_BACKEND_API bool ggml_backend_npu_kiln_get_stats(
 
 // Compile an AIE2P BF16 matvec PDI + instruction stream in-process via kiln_ir
 // (zero XRT, zero hardware required) to verify the bare-metal toolchain.
+// Supports arbitrary multiple-of-32 (rows, cols) LLM shapes across 1/2/4/8
+// AIE2P columns by automatically selecting valid per-bank K-tiles (<= 256,
+// fitting inside each 16 KiB compute-tile SRAM bank) and FIFO depth (1 or 2).
+// Validates the resulting Bootgen PDI and CDO v2 payload before returning.
 // Returns 0 on success or negative errno.
 GGML_BACKEND_API int ggml_backend_npu_kiln_compile_matvec_pdi(
         uint32_t rows,

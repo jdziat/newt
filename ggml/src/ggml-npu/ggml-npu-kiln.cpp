@@ -24,16 +24,23 @@
 #if defined(GGML_NPU_KILN_HAS_KILN) && GGML_NPU_KILN_HAS_KILN
 #include <kiln/ir.h>
 #include <kiln/npu.h>
+#include <kiln/npu_pdi.h>
 #endif
 
 namespace {
 
 constexpr uint64_t KILN_AIE2P_TILE_DM_BYTES     = 64ULL * 1024ULL;  // 64 KiB per compute tile
+constexpr uint64_t KILN_AIE2P_TILE_BANK_BYTES   = 16ULL * 1024ULL;  // 16 KiB per compute tile bank (4 banks)
 constexpr uint64_t KILN_AIE2P_MEMTILE_SRAM_BYTES = 512ULL * 1024ULL; // 512 KiB per memtile
 constexpr size_t   KILN_PDI_CACHE_MAX_ENTRIES   = 64u;
 constexpr uint32_t KILN_NPU_WAIT_TIMEOUT_MS     = 10000u;
 constexpr size_t   KILN_MAX_MATRIX_ELEMS        = 1ULL << 30; // 1B elements guardrail
 constexpr uint32_t KILN_AIE2P_MAX_TILE_RAM      = 63u * 1024u;
+// Each matvec weight tile buffer holds 32 * K_tile BF16 values = 64 * K_tile bytes.
+// AIE2P compute-tile buffer allocation places each FIFO buffer inside a single
+// 16 KiB bank (0x4000 B) for zero bank conflicts: 64 * K_tile <= 16384 => K_tile <= 256.
+constexpr uint32_t KILN_AIE2P_MATVEC_MAX_K_TILE = 256u;
+constexpr uint32_t KILN_AIE2P_MATVEC_MAX_N_TILE = 4096u;
 constexpr uint32_t KILN_ERT_CMD_STATE_COMPLETE  = 4u;
 
 static inline bool safe_mul_size(size_t a, size_t b, size_t * out) {
@@ -103,16 +110,35 @@ static uint32_t choose_npu_columns(uint16_t array_cols, uint32_t rows) {
     return 1u;
 }
 
-static uint32_t choose_matvec_fifo_depth(uint32_t cols_k) {
-    // Check tile RAM constraint: (32*K*2*depth) + (K*2) + (32*2*depth) <= 63 KiB.
-    const uint64_t ram_d2 = 32ULL * cols_k * 2ULL * 2ULL + cols_k * 2ULL + 32ULL * 2ULL * 2ULL;
-    return (ram_d2 <= KILN_AIE2P_MAX_TILE_RAM) ? 2u : 1u;
+static uint32_t choose_matvec_fifo_depth(uint32_t rows, uint32_t cols_k, uint32_t npu_cols) {
+    if (npu_cols == 0u || cols_k == 0u || cols_k > KILN_AIE2P_MATVEC_MAX_K_TILE) {
+        return 0u;
+    }
+    const uint64_t w_buf_bytes = 32ULL * cols_k * 2ULL;
+    const uint64_t x_buf_bytes = static_cast<uint64_t>(cols_k) * 2ULL;
+    const uint64_t y_buf_bytes = 32ULL * 2ULL;
+    if (w_buf_bytes > KILN_AIE2P_TILE_BANK_BYTES || x_buf_bytes > KILN_AIE2P_TILE_BANK_BYTES) {
+        return 0u;
+    }
+    // Prefer double-buffered FIFO depth=2 when row count divides npu_cols*32*2
+    // and total tile DM stays within 63 KiB. Fall back cleanly to depth=1 when
+    // each column handles an odd number of 32-row chunks (e.g., 256 rows across 8 cols).
+    const uint64_t ram_d2 = w_buf_bytes * 2ULL + x_buf_bytes + y_buf_bytes * 2ULL;
+    if (ram_d2 <= KILN_AIE2P_MAX_TILE_RAM && (rows % (npu_cols * 32u * 2u)) == 0u) {
+        return 2u;
+    }
+    const uint64_t ram_d1 = w_buf_bytes + x_buf_bytes + y_buf_bytes;
+    if (ram_d1 <= KILN_AIE2P_MAX_TILE_RAM && (rows % (npu_cols * 32u)) == 0u) {
+        return 1u;
+    }
+    return 0u;
 }
 
-static uint32_t max_matvec_k_tile(uint32_t depth) {
-    // depth=2 -> 130*K + 128 <= 64512 -> K <= 495 -> 480 (multiple of 32)
-    // depth=1 ->  66*K +  64 <= 64512 -> K <= 976 -> 960 (multiple of 32)
-    return (depth == 2u) ? 480u : 960u;
+static uint32_t max_matvec_k_tile(void) {
+    // Bank-aligned compute-tile limit: 32 * K_tile * 2 B <= 16 KiB => K_tile <= 256.
+    // With K_tile = 256, depth=2 uses two 16 KiB W buffers (banks 1 & 2),
+    // a 512 B X buffer (bank 3), and two 64 B Y buffers (bank 0/3) with zero bank conflicts.
+    return KILN_AIE2P_MATVEC_MAX_K_TILE;
 }
 
 #if defined(GGML_NPU_KILN_HAS_KILN) && GGML_NPU_KILN_HAS_KILN
@@ -273,6 +299,34 @@ struct npu_kiln_program {
     }
 };
 
+static int validate_compiled_pdi(const struct kiln_ir_aie2p_output * out_bin) {
+    if (!out_bin || !out_bin->pdi || !out_bin->insts ||
+        out_bin->pdi_size == 0u || out_bin->insts_size < 16u ||
+        (out_bin->insts_size & 3u) != 0u) {
+        return -EINVAL;
+    }
+    struct kiln_npu_pdi_partition part = {};
+    int rc = kiln_npu_pdi_decode(out_bin->pdi, out_bin->pdi_size, &part);
+    if (rc != 0 || !part.body || part.size < 20u) {
+        return rc != 0 ? rc : -EINVAL;
+    }
+    size_t offset = 0u;
+    size_t op_count = 0u;
+    for (;;) {
+        struct kiln_npu_cdo_op op = {};
+        rc = kiln_npu_cdo_decode(part.body, part.size, offset, &op);
+        if (rc == 1) {
+            break;
+        }
+        if (rc != 0) {
+            return rc;
+        }
+        op_count++;
+        offset = op.next_offset;
+    }
+    return op_count > 0u ? 0 : -EINVAL;
+}
+
 static int compile_aie2p_matvec_ir(
         uint32_t rows,
         uint32_t cols,
@@ -284,8 +338,11 @@ static int compile_aie2p_matvec_ir(
     if (npu_cols != 1u && npu_cols != 2u && npu_cols != 4u && npu_cols != 8u) {
         return -EINVAL;
     }
-    const uint32_t depth = choose_matvec_fifo_depth(cols);
-    if ((rows % (npu_cols * 32u * depth)) != 0u) {
+    if (cols > KILN_AIE2P_MATVEC_MAX_K_TILE) {
+        return -EINVAL;
+    }
+    const uint32_t depth = choose_matvec_fifo_depth(rows, cols, npu_cols);
+    if (depth == 0u) {
         return -EINVAL;
     }
     const uint64_t w_elems64 = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
@@ -328,6 +385,11 @@ static int compile_aie2p_matvec_ir(
     struct kiln_ir_diag diag = {};
     if (rc == 0) {
         rc = kiln_ir_compile_aie2p(mod, out_bin, &diag);
+        if (rc != 0) {
+            GGML_LOG_WARN("NPU_KILN: compile_aie2p_matvec_ir(%ux%u, cols=%u, depth=%u) failed (rc=%d): %s\n",
+                          rows, cols, npu_cols, depth, rc,
+                          diag.message[0] ? diag.message : "unknown");
+        }
     }
     kiln_ir_module_destroy(mod);
     return rc;
@@ -629,16 +691,13 @@ static int try_hw_gemm_locked(
         return -ENODEV;
     }
 
-    const uint32_t npu_cols = choose_npu_columns(ctx->info.array_cols, static_cast<uint32_t>(N));
-    // Prefer depth=2 K-tiling (K_tile <= 480) for double-buffered DMA overlap.
-    const uint32_t k_max_d2 = max_matvec_k_tile(2u);
-    const uint32_t k_chunk  = (K <= static_cast<int64_t>(k_max_d2))
-                            ? round_up_u32(static_cast<uint32_t>(K), 32u)
-                            : k_max_d2;
-    const uint32_t depth    = choose_matvec_fifo_depth(k_chunk);
-    const uint32_t n_align  = npu_cols * 32u * depth;
-    const uint32_t n_max    = 4096u;
-    const uint32_t n_chunk_max = round_up_u32(std::min<uint32_t>(static_cast<uint32_t>(N), n_max), n_align);
+    // Tile K to <= 256 so each 32*K_tile BF16 weight tile fits strictly inside a single
+    // 16 KiB AIE2P compute-tile SRAM bank (zero bank conflicts, double-buffered when N allows).
+    const uint32_t k_max   = max_matvec_k_tile();
+    const uint32_t k_chunk = (K <= static_cast<int64_t>(k_max))
+                           ? round_up_u32(static_cast<uint32_t>(K), 32u)
+                           : k_max;
+    const int64_t  n_max   = static_cast<int64_t>(KILN_AIE2P_MATVEC_MAX_N_TILE);
 
     std::vector<float>    accum(static_cast<size_t>(M) * static_cast<size_t>(N), 0.0f);
     std::vector<uint16_t> act_bf16(static_cast<size_t>(M) * static_cast<size_t>(K));
@@ -647,25 +706,45 @@ static int try_hw_gemm_locked(
     // Convert activations once up front rather than repeating per (n0, k0) tile.
     extract_act_matrix_bf16(x_data, x_dtype, M, K, act_bf16.data());
 
-    for (int64_t n0 = 0; n0 < N; n0 += static_cast<int64_t>(n_chunk_max)) {
-        const int64_t  n_rem = std::min<int64_t>(N - n0, static_cast<int64_t>(n_chunk_max));
-        const uint32_t n_pad = round_up_u32(static_cast<uint32_t>(n_rem), n_align);
+    kiln_npu_buffer * w_bo = nullptr;
+    kiln_npu_buffer * x_bo = nullptr;
+    kiln_npu_buffer * y_bo = nullptr;
+    size_t cur_w_bytes = 0u;
+    size_t cur_x_bytes = 0u;
+    size_t cur_y_bytes = 0u;
+    auto release_bos = [&]() {
+        if (y_bo) { kiln_npu_buffer_destroy(y_bo); y_bo = nullptr; }
+        if (x_bo) { kiln_npu_buffer_destroy(x_bo); x_bo = nullptr; }
+        if (w_bo) { kiln_npu_buffer_destroy(w_bo); w_bo = nullptr; }
+        cur_w_bytes = 0u;
+        cur_x_bytes = 0u;
+        cur_y_bytes = 0u;
+    };
+
+    for (int64_t n0 = 0; n0 < N; n0 += n_max) {
+        const int64_t  n_rem     = std::min<int64_t>(N - n0, n_max);
+        const uint32_t tile_cols = choose_npu_columns(ctx->info.array_cols, static_cast<uint32_t>(n_rem));
+        const uint32_t n_align   = tile_cols * 32u;
+        const uint32_t n_pad     = round_up_u32(static_cast<uint32_t>(n_rem), n_align);
 
         for (int64_t k0 = 0; k0 < K; k0 += static_cast<int64_t>(k_chunk)) {
             const int64_t  k_rem = std::min<int64_t>(K - k0, static_cast<int64_t>(k_chunk));
             const uint32_t k_pad = round_up_u32(static_cast<uint32_t>(k_rem), 32u);
+            const uint32_t depth = choose_matvec_fifo_depth(n_pad, k_pad, tile_cols);
 
             const std::string key = "mv_" + std::to_string(n_pad) + "x" +
-                                    std::to_string(k_pad) + "_c" + std::to_string(npu_cols);
+                                    std::to_string(k_pad) + "_c" + std::to_string(tile_cols) +
+                                    "_d" + std::to_string(depth);
 
             matvec_compile_req req = {};
             req.rows     = n_pad;
             req.cols     = k_pad;
-            req.npu_cols = npu_cols;
+            req.npu_cols = tile_cols;
 
             npu_kiln_program * prog = get_or_load_program_locked(ctx, key, matvec_compile_trampoline, &req);
             kiln_ir_aie2p_output_free(&req.out);
             if (!prog) {
+                release_bos();
                 return -EIO;
             }
 
@@ -673,17 +752,18 @@ static int try_hw_gemm_locked(
             const size_t x_bytes = static_cast<size_t>(k_pad) * sizeof(uint16_t);
             const size_t y_bytes = static_cast<size_t>(n_pad) * sizeof(uint16_t);
 
-            kiln_npu_buffer * w_bo = nullptr;
-            kiln_npu_buffer * x_bo = nullptr;
-            kiln_npu_buffer * y_bo = nullptr;
-            int rc = kiln_npu_buffer_create(ctx->npu, w_bytes, KILN_NPU_BUFFER_SHMEM, &w_bo);
-            if (rc == 0) rc = kiln_npu_buffer_create(ctx->npu, x_bytes, KILN_NPU_BUFFER_SHMEM, &x_bo);
-            if (rc == 0) rc = kiln_npu_buffer_create(ctx->npu, y_bytes, KILN_NPU_BUFFER_SHMEM, &y_bo);
-            if (rc != 0) {
-                if (y_bo) kiln_npu_buffer_destroy(y_bo);
-                if (x_bo) kiln_npu_buffer_destroy(x_bo);
-                if (w_bo) kiln_npu_buffer_destroy(w_bo);
-                return rc;
+            if (w_bytes != cur_w_bytes || x_bytes != cur_x_bytes || y_bytes != cur_y_bytes) {
+                release_bos();
+                int rc = kiln_npu_buffer_create(ctx->npu, w_bytes, KILN_NPU_BUFFER_SHMEM, &w_bo);
+                if (rc == 0) rc = kiln_npu_buffer_create(ctx->npu, x_bytes, KILN_NPU_BUFFER_SHMEM, &x_bo);
+                if (rc == 0) rc = kiln_npu_buffer_create(ctx->npu, y_bytes, KILN_NPU_BUFFER_SHMEM, &y_bo);
+                if (rc != 0) {
+                    release_bos();
+                    return rc;
+                }
+                cur_w_bytes = w_bytes;
+                cur_x_bytes = x_bytes;
+                cur_y_bytes = y_bytes;
             }
 
             // Pack only the [k0, k0 + k_rem) weight slice into 32-row interleaved column-major BF16 layout.
@@ -710,11 +790,9 @@ static int try_hw_gemm_locked(
                     std::memset(x_map + k_rem, 0, (static_cast<size_t>(k_pad) - static_cast<size_t>(k_rem)) * sizeof(uint16_t));
                 }
 
-                rc = execute_program_3buf_locked(ctx, prog, w_bo, x_bo, y_bo);
+                const int rc = execute_program_3buf_locked(ctx, prog, w_bo, x_bo, y_bo);
                 if (rc != 0) {
-                    kiln_npu_buffer_destroy(y_bo);
-                    kiln_npu_buffer_destroy(x_bo);
-                    kiln_npu_buffer_destroy(w_bo);
+                    release_bos();
                     return rc;
                 }
                 ctx->stats.hw_gemm_dispatches++;
@@ -724,12 +802,9 @@ static int try_hw_gemm_locked(
                             bf16_to_f32(y_map[r]);
                 }
             }
-
-            kiln_npu_buffer_destroy(y_bo);
-            kiln_npu_buffer_destroy(x_bo);
-            kiln_npu_buffer_destroy(w_bo);
         }
     }
+    release_bos();
 
     for (int64_t m = 0; m < M; ++m) {
         for (int64_t n = 0; n < N; ++n) {
@@ -1505,9 +1580,37 @@ int ggml_backend_npu_kiln_compile_matvec_pdi(
     if (out_insts_bytes) *out_insts_bytes = 0u;
 
 #if defined(GGML_NPU_KILN_HAS_KILN) && GGML_NPU_KILN_HAS_KILN
+    if (rows < 32u || cols < 32u || (rows % 32u) != 0u || (cols % 32u) != 0u) {
+        return -EINVAL;
+    }
+    if (npu_cols != 1u && npu_cols != 2u && npu_cols != 4u && npu_cols != 8u) {
+        return -EINVAL;
+    }
+
+    // Clamp columns down to the largest power-of-2 <= npu_cols that evenly
+    // divides rows/32 so small-N projections (e.g. 128x512 on an 8-col array)
+    // compile cleanly to the exact active column subset.
+    uint32_t eff_cols = npu_cols;
+    while (eff_cols > 1u && (rows % (eff_cols * 32u)) != 0u) {
+        eff_cols >>= 1;
+    }
+
+    // Select bank-fitting AIE2P tile dimensions matching try_hw_gemm_locked():
+    //   k_tile <= 256 (32 * k_tile * 2 B <= 16 KiB single-bank limit)
+    //   n_tile <= 4096 aligned to eff_cols * 32
+    const uint32_t k_tile  = std::min<uint32_t>(cols, KILN_AIE2P_MATVEC_MAX_K_TILE);
+    const uint32_t n_align = eff_cols * 32u;
+    uint32_t       n_tile  = std::min<uint32_t>(rows, KILN_AIE2P_MATVEC_MAX_N_TILE);
+    n_tile = (n_tile / n_align) * n_align;
+
     struct kiln_ir_aie2p_output out = {};
-    const int rc = compile_aie2p_matvec_ir(rows, cols, npu_cols, &out);
+    int rc = compile_aie2p_matvec_ir(n_tile, k_tile, eff_cols, &out);
     if (rc != 0) {
+        return rc;
+    }
+    rc = validate_compiled_pdi(&out);
+    if (rc != 0) {
+        kiln_ir_aie2p_output_free(&out);
         return rc;
     }
     if (out_pdi_bytes)   *out_pdi_bytes   = out.pdi_size;
