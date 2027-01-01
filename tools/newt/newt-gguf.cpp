@@ -208,8 +208,16 @@ uint64_t gguf_scalar_size(uint32_t type) {
     }
 }
 
+static uint32_t normalize_legacy_ggml_type(uint32_t raw_type) {
+    if (raw_type >= 200 && raw_type <= 209) {
+        return static_cast<uint32_t>(GGML_TYPE_NF4) + (raw_type - 200);
+    }
+    return raw_type;
+}
+
 uint64_t compute_tensor_nbytes(const std::vector<int64_t> & dims, uint32_t raw_type, bool & type_ok) {
     type_ok = false;
+    raw_type = normalize_legacy_ggml_type(raw_type);
     if (raw_type >= static_cast<uint32_t>(GGML_TYPE_COUNT)) {
         return 0;
     }
@@ -560,6 +568,13 @@ std::string gguf_file_type_label(uint32_t ft) {
         case 40: return "Q1_0";
         case 41: return "Q2_0";
         case 42: return "F8_E4M3";
+        case 200: return "NF4";
+        case 201: return "TQ3_0";
+        case 202: return "TQ4_0";
+        case 203: return "PQ5_0";
+        case 204: return "PQ3_0";
+        case 205: return "PQ4_0";
+        case 206: return "PQ4_1";
         case 43: return "NF4";
         case 44: return "MXFP4";
         case 45: return "TQ3_0";
@@ -575,6 +590,7 @@ std::string gguf_file_type_label(uint32_t ft) {
 }
 
 std::string gguf_tensor_type_name(uint32_t tensor_type) {
+    tensor_type = normalize_legacy_ggml_type(tensor_type);
     if (tensor_type < static_cast<uint32_t>(GGML_TYPE_COUNT)) {
         const char * name = ggml_type_name(static_cast<ggml_type>(tensor_type));
         if (name && name[0] != '\0') {

@@ -7254,11 +7254,14 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        const int32_t tree_rb_cap = std::max<int32_t>(
+                                (int32_t) llama_n_rs_seq(ctx_tgt) + 1,
+                                llama_memory_spec_rollback_max(llama_get_memory(ctx_tgt)));
                         const bool use_tree    = params_base.speculative.draft.tree_nodes >= 2 &&
                                                  slots.size() == 1 && !spec_reject &&
                                                  ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
                                                  (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                                                  (int32_t) llama_n_rs_seq(ctx_tgt) + 1 >= params_base.speculative.draft.tree_nodes);
+                                                  tree_rb_cap >= params_base.speculative.draft.tree_nodes);
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting    = */ true,
@@ -7378,10 +7381,13 @@ private:
             }
 
             if (!draft.empty()) {
+                const int32_t rb_max_tgt = std::max<int32_t>(
+                        (int32_t) llama_n_rs_seq(ctx_tgt),
+                        llama_memory_spec_rollback_max(llama_get_memory(ctx_tgt)));
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (int32_t) draft.size() > rb_max_tgt);
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -7951,6 +7957,7 @@ private:
                                 n_past = 0;
                                 slot.mem_keep = false;
                                 restored_exact_ckpt = false;
+                                llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                             }
                         }
 
@@ -8032,6 +8039,9 @@ private:
                             slot.mem.seq_rm(slot.id, -1, -1);
                         } else {
                             llama_memory_clear(llama_get_memory(ctx_tgt), true);
+                        }
+                        if (ctx_dft != nullptr && p0 == 0) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                         }
                         slot.prompt.clear();
                         slot.stats.n_prompt_cached = 0;

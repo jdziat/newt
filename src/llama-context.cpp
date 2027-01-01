@@ -2286,7 +2286,8 @@ bool llama_context::set_embeddings_layer_inp_hc_gated(bool value) {
     //   - NemoChonk: learned hc_head_read
     //   - DeepSeek-V4.1: learned dynamic per-layer mHC build_hc_pre(inpL, pre_prev, il)
     const bool has_qwen4_hc     = (model.arch == LLM_ARCH_QWEN4EXP &&
-                                   model.hc_head_norm && model.hc_head_down && model.hc_head_up);
+                                   ((model.hc_head_norm && model.hc_head_down && model.hc_head_up) ||
+                                    (model.q4x_hc_head_norm && model.q4x_hc_head_down && model.q4x_hc_head_up)));
     const bool has_nemochonk_hc = (model.arch == LLM_ARCH_NEMOCHONK &&
                                    model.hc_head_read != nullptr);
     const bool has_dsv41_hc     = (model.arch == LLM_ARCH_DEEPSEEK41);
