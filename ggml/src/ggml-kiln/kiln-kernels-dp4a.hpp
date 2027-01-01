@@ -1994,7 +1994,11 @@ static inline void append_mul_mat_w32_q6_K_dp4a(std::string & s, const char * na
 //    v7 = (lane >> 2) * 34 + 2 + (lane&3)*8 (qs_off, b64)
 // =============================================================================
 static inline void append_mul_mat_w32_q8_0_dp4a(std::string & s, const char * name,
-                                                bool is_id, bool wg128) {
+                                                bool is_id, bool wg128, bool is_gfx12 = false) {
+    // Do NOT emit TH_LOAD_NT on Q8_0 (34-byte unaligned u16+b64 loads share 128B cache lines;
+    // TH_LOAD_NT doubles L0/L1/L2 traffic and regresses AllPQ4_2-Q8Dense tg128 by -13% on GFX12!).
+    (void) is_gfx12;
+    const char * nt = "";
     const std::string pfx = std::string(".L") + name + "_";
     s += "\n.kernel "; s += name; s += "\n";
     append_dp4a_prologue(s, pfx, is_id, wg128, 56, 48);
@@ -2023,23 +2027,23 @@ static inline void append_mul_mat_w32_q8_0_dp4a(std::string & s, const char * na
         const int xd = bank == 0 ? 14 : 38;
         const int db = bank == 0 ? 16 : 40;
         const int qb = bank == 0 ? 20 : 44;
-        char lbuf[768];
+        char lbuf[1024];
         std::snprintf(lbuf, sizeof(lbuf),
             "  global_load_b64  v[%d:%d], v5, s[34:35]\n"
             "  global_load_b32  v%d,      v8, s[34:35]\n"
-            "  global_load_u16  v%d,      v6, s[8:9]\n"
-            "  global_load_b64  v[%d:%d], v7, s[8:9]\n"
-            "  global_load_u16  v%d,      v6, s[10:11]\n"
-            "  global_load_b64  v[%d:%d], v7, s[10:11]\n"
-            "  global_load_u16  v%d,      v6, s[12:13]\n"
-            "  global_load_b64  v[%d:%d], v7, s[12:13]\n"
-            "  global_load_u16  v%d,      v6, s[14:15]\n"
-            "  global_load_b64  v[%d:%d], v7, s[14:15]\n",
+            "  global_load_u16  v%d,      v6, s[8:9]%s\n"
+            "  global_load_b64  v[%d:%d], v7, s[8:9]%s\n"
+            "  global_load_u16  v%d,      v6, s[10:11]%s\n"
+            "  global_load_b64  v[%d:%d], v7, s[10:11]%s\n"
+            "  global_load_u16  v%d,      v6, s[12:13]%s\n"
+            "  global_load_b64  v[%d:%d], v7, s[12:13]%s\n"
+            "  global_load_u16  v%d,      v6, s[14:15]%s\n"
+            "  global_load_b64  v[%d:%d], v7, s[14:15]%s\n",
             xq, xq+1, xd,
-            db,   qb,   qb+1,
-            db+1, qb+2, qb+3,
-            db+2, qb+4, qb+5,
-            db+3, qb+6, qb+7);
+            db,   nt, qb,   qb+1, nt,
+            db+1, nt, qb+2, qb+3, nt,
+            db+2, nt, qb+4, qb+5, nt,
+            db+3, nt, qb+6, qb+7, nt);
         s += lbuf;
         if (advance) {
             s += "  s_add_u32  s34, s34, 384\n  s_addc_u32 s35, s35, 0\n"
@@ -17834,9 +17838,9 @@ static inline void append_dp4a_kernels(std::string & s, bool is_gfx12 = false) {
 
     append_mul_mat_w32_q8_0_f32(s, "mul_mat_w32_q8_0_f32",    true);
     append_mul_mat_w32_q8_0_f32(s, "mul_mat_w32_r4_q8_0_f32", false);
-    append_mul_mat_w32_q8_0_dp4a(s, "mul_mat_w32_q8_0_dp4a",    false, true);
-    append_mul_mat_w32_q8_0_dp4a(s, "mul_mat_w32_r4_q8_0_dp4a", false, false);
-    append_mul_mat_w32_q8_0_dp4a(s, "mul_mat_id_w32_q8_0_dp4a", true,  false);
+    append_mul_mat_w32_q8_0_dp4a(s, "mul_mat_w32_q8_0_dp4a",    false, true,  is_gfx12);
+    append_mul_mat_w32_q8_0_dp4a(s, "mul_mat_w32_r4_q8_0_dp4a", false, false, is_gfx12);
+    append_mul_mat_w32_q8_0_dp4a(s, "mul_mat_id_w32_q8_0_dp4a", true,  false, is_gfx12);
 
     append_get_rows_q5_K(s);
     append_get_rows_q4_K(s);

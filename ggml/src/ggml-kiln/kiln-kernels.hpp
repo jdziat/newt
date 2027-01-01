@@ -3588,10 +3588,10 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
 
     const bool is_gfx12 = (target_name != nullptr && std::strncmp(target_name, "gfx12", 5) == 0);
     append_fast_matmul_kernels(s, is_gfx12);
-    if (!is_gfx12) { append_gfx11_gdn_kernels(s); }
+    append_gfx11_gdn_kernels(s, is_gfx12);
     append_dp4a_kernels(s, is_gfx12);
-    append_extra_op_kernels(s);
-    append_qwen_kernels(s);
+    append_extra_op_kernels(s, is_gfx12);
+    append_qwen_kernels(s, is_gfx12);
     append_quant_kernels(s, is_gfx12);
     append_bitcos_kernels(s);
     append_zaya_mega_kernels(s);

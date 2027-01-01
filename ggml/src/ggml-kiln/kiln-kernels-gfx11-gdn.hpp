@@ -1869,11 +1869,73 @@ static inline void emit_g11_store_reg_tr_xor(std::string & out, int reg_base, in
 // Helper: XOR-swizzled 64x64 WMMA C += A @ B^T (0 bank conflicts, ping-pong B!)
 static inline void emit_g11_wmma_64x64_xor(std::string & out, int acc_base,
                                            int v_ard_xor, int a_off, int v_brd_xor, int b_off,
-                                           int op_a, int op_b, int op_b2, int v_tmp0, int v_tmp1) {
+                                           int op_a, int op_b, int op_b2, int v_tmp0, int v_tmp1,
+                                           bool is_gfx12 = false) {
     char buf[1024];
     for (int kk = 0; kk < 4; ++kk) {
         const int ak0 = kk * 32;
         const int ak1 = kk * 32 + 16;
+        if (is_gfx12) {
+            if (ak0 == 0) {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n",
+                    op_a, op_a + 3, v_ard_xor, a_off);
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                    "  v_xor_b32_e32 v%d, %d, v%d\n"
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n",
+                    v_tmp0, ak0, v_ard_xor,
+                    op_a, op_a + 3, v_tmp0, a_off);
+            }
+            out += buf;
+            const int b0_x0 = (0 * 32) ^ ak0;
+            if (b0_x0 == 0) {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                    "  s_waitcnt lgkmcnt(0)\n",
+                    op_b, op_b + 3, v_brd_xor, b_off);
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                    "  v_xor_b32_e32 v%d, %d, v%d\n"
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                    "  s_waitcnt lgkmcnt(0)\n",
+                    v_tmp0, b0_x0, v_brd_xor,
+                    op_b, op_b + 3, v_tmp0, b_off);
+            }
+            out += buf;
+            for (int ct = 0; ct < 4; ++ct) {
+                const int acc = acc_base + ct * 8;
+                const int cur_b = (ct & 1) ? op_b2 : op_b;
+                const int nxt_b = (ct & 1) ? op_b : op_b2;
+                if (ct < 3) {
+                    const int nx0 = ((ct + 1) * 32) ^ ak0;
+                    const int noff = b_off + (ct + 1) * 2048;
+                    if (nx0 == 0) {
+                        std::snprintf(buf, sizeof(buf),
+                            "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                            "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                            "  s_waitcnt lgkmcnt(0)\n",
+                            nxt_b, nxt_b + 3, v_brd_xor, noff,
+                            acc, acc + 7, op_a, op_a + 3, cur_b, cur_b + 3, acc, acc + 7);
+                    } else {
+                        std::snprintf(buf, sizeof(buf),
+                            "  v_xor_b32_e32 v%d, %d, v%d\n"
+                            "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                            "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                            "  s_waitcnt lgkmcnt(0)\n",
+                            v_tmp0, nx0, v_brd_xor,
+                            nxt_b, nxt_b + 3, v_tmp0, noff,
+                            acc, acc + 7, op_a, op_a + 3, cur_b, cur_b + 3, acc, acc + 7);
+                    }
+                } else {
+                    std::snprintf(buf, sizeof(buf),
+                        "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n",
+                        acc, acc + 7, op_a, op_a + 3, cur_b, cur_b + 3, acc, acc + 7);
+                }
+                out += buf;
+            }
+            continue;
+        }
         if (ak0 == 0) {
             std::snprintf(buf, sizeof(buf),
                 "  v_xor_b32_e32 v%d, %d, v%d\n"
@@ -1965,11 +2027,83 @@ static inline void emit_g11_wmma_64x64_xor(std::string & out, int acc_base,
 static inline void emit_g11_wmma_64x64_pa_xor(std::string & out, int p_base, int a_base,
                                               int v_ard_xor, int q_off, int k_off, int v_brd_xor,
                                               int op_q, int op_kw, int op_b0, int op_b1,
-                                              int v_tmp0, int v_tmp1) {
+                                              int v_tmp0, int v_tmp1, bool is_gfx12 = false) {
     char buf[1024];
     for (int kk = 0; kk < 4; ++kk) {
         const int ak0 = kk * 32;
         const int ak1 = kk * 32 + 16;
+        if (is_gfx12) {
+            if (ak0 == 0) {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n",
+                    op_q,  op_q  + 3, v_ard_xor, q_off,
+                    op_kw, op_kw + 3, v_ard_xor, k_off);
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                    "  v_xor_b32_e32 v%d, %d, v%d\n"
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n",
+                    v_tmp0, ak0, v_ard_xor,
+                    op_q,  op_q  + 3, v_tmp0, q_off,
+                    op_kw, op_kw + 3, v_tmp0, k_off);
+            }
+            out += buf;
+            const int b0_x0 = (0 * 32) ^ ak0;
+            if (b0_x0 == 0) {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                    "  s_waitcnt lgkmcnt(0)\n",
+                    op_b0, op_b0 + 3, v_brd_xor, k_off);
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                    "  v_xor_b32_e32 v%d, %d, v%d\n"
+                    "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                    "  s_waitcnt lgkmcnt(0)\n",
+                    v_tmp0, b0_x0, v_brd_xor,
+                    op_b0, op_b0 + 3, v_tmp0, k_off);
+            }
+            out += buf;
+            for (int ct = 0; ct < 4; ++ct) {
+                const int pacc = p_base + ct * 8;
+                const int aacc = a_base + ct * 8;
+                const int cur_b = (ct & 1) ? op_b1 : op_b0;
+                const int nxt_b = (ct & 1) ? op_b0 : op_b1;
+                if (ct < 3) {
+                    const int nx0 = ((ct + 1) * 32) ^ ak0;
+                    const int noff = k_off + (ct + 1) * 2048;
+                    if (nx0 == 0) {
+                        std::snprintf(buf, sizeof(buf),
+                            "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                            "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                            "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                            "  s_waitcnt lgkmcnt(0)\n",
+                            nxt_b, nxt_b + 3, v_brd_xor, noff,
+                            pacc, pacc + 7, op_q,  op_q  + 3, cur_b, cur_b + 3, pacc, pacc + 7,
+                            aacc, aacc + 7, op_kw, op_kw + 3, cur_b, cur_b + 3, aacc, aacc + 7);
+                    } else {
+                        std::snprintf(buf, sizeof(buf),
+                            "  v_xor_b32_e32 v%d, %d, v%d\n"
+                            "  ds_load_b128  v[%d:%d], v%d offset:%d\n"
+                            "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                            "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                            "  s_waitcnt lgkmcnt(0)\n",
+                            v_tmp0, nx0, v_brd_xor,
+                            nxt_b, nxt_b + 3, v_tmp0, noff,
+                            pacc, pacc + 7, op_q,  op_q  + 3, cur_b, cur_b + 3, pacc, pacc + 7,
+                            aacc, aacc + 7, op_kw, op_kw + 3, cur_b, cur_b + 3, aacc, aacc + 7);
+                    }
+                } else {
+                    std::snprintf(buf, sizeof(buf),
+                        "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                        "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n",
+                        pacc, pacc + 7, op_q,  op_q  + 3, cur_b, cur_b + 3, pacc, pacc + 7,
+                        aacc, aacc + 7, op_kw, op_kw + 3, cur_b, cur_b + 3, aacc, aacc + 7);
+                }
+                out += buf;
+            }
+            continue;
+        }
         if (ak0 == 0) {
             std::snprintf(buf, sizeof(buf),
                 "  v_xor_b32_e32 v%d, %d, v%d\n"
@@ -2081,7 +2215,8 @@ static inline void emit_g11_wmma_64x64_pa_xor(std::string & out, int p_base, int
 //    - XOR-swizzled 8 KiB F16 tiles (breaks 16-way transpose LDS bank conflicts!)
 //    - Exact all-zero V_half1 fast-skip (skips 16 WMMAs on half-V models like NemoChonk!)
 // =============================================================================
-static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
+static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out, bool is_gfx12 = false) {
+    const int row_step = is_gfx12 ? 1 : 2;
     constexpr int T_STRIDE  = 272;   // 64*4 + 16 B (68 dwords -> 0 LDS bank conflicts on b128/b32!)
     constexpr int B_STRIDE  = 192;   // 48*4 B (16*192 = 3072 B, fits cleanly in 20 KiB!)
     constexpr int Q_OFF     = 0;     // 0..8191: [64,64] F16 XOR-swizzled (8192 B)
@@ -2178,8 +2313,16 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
         "  v_xor_b32_e32     v60, v60, v61       ; swiz(lane16)\n"
         "  v_lshlrev_b32_e32 v54, 7, v51         ; lane16 * 128\n"
         "  v_lshl_or_b32     v54, v60, 4, v54    ; v54 = b_rd_xor\n"
-        "  v_add_nc_u32_e32  v59, v59, v52       ; w_row0 = wave*16 + half\n"
-        "  v_lshrrev_b32_e32 v55, 3, v48         ; r_base (0..15)\n"
+        "%s"
+        "  v_lshrrev_b32_e32 v55, 3, v48         ; r_base (0..15)\n",
+        is_gfx12
+            ? "  v_lshlrev_b32_e32 v60, 4, v52\n"
+              "  v_xor_b32_e32     v53, v53, v60       ; GFX12: XOR half<<4 into a_rd_xor\n"
+              "  v_xor_b32_e32     v54, v54, v60       ; GFX12: XOR half<<4 into b_rd_xor\n"
+              "  v_lshl_add_u32    v59, v52, 3, v59    ; w_row0 = wave*16 + half*8\n"
+            : "  v_add_nc_u32_e32  v59, v59, v52       ; w_row0 = wave*16 + half\n");
+    out += buf;
+    std::snprintf(buf, sizeof(buf),
         "  v_and_b32_e32     v62, 7, v48         ; k = tid & 7\n"
         "  v_lshlrev_b32_e32 v56, 3, v62         ; c_base = k * 8\n"
         "  v_and_b32_e32     v60, 7, v55         ; r_base & 7\n"
@@ -2274,7 +2417,7 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
                                     55, 56, 57, 58, 80, 61, 96, true, 170,
                                     half ? 152 : 136);
         out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n";
-        emit_g11_wmma_64x64_pa_xor(out, 0, 104, 53, Q_OFF, K_OFF, 54, 64, 88, 72, 80, 170, 171);
+        emit_g11_wmma_64x64_pa_xor(out, 0, 104, 53, Q_OFF, K_OFF, 54, 64, 88, 72, 80, 170, 171, is_gfx12);
         out += "  s_barrier\n";
     }
 
@@ -2311,10 +2454,10 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
         "  ds_load_b32 v79, v81 offset:%d\n"
         "  s_waitcnt lgkmcnt(0)\n",
         G_OFF, G_OFF + 64, G_OFF + 128, G_OFF + 192,
-        G_OFF + 0, G_OFF + 8, G_OFF + 16, G_OFF + 24,
-        G_OFF + 32, G_OFF + 40, G_OFF + 48, G_OFF + 56,
-        BETA_OFF + 0, BETA_OFF + 8, BETA_OFF + 16, BETA_OFF + 24,
-        BETA_OFF + 32, BETA_OFF + 40, BETA_OFF + 48, BETA_OFF + 56);
+        G_OFF + 0 * row_step * 4, G_OFF + 1 * row_step * 4, G_OFF + 2 * row_step * 4, G_OFF + 3 * row_step * 4,
+        G_OFF + 4 * row_step * 4, G_OFF + 5 * row_step * 4, G_OFF + 6 * row_step * 4, G_OFF + 7 * row_step * 4,
+        BETA_OFF + 0 * row_step * 4, BETA_OFF + 1 * row_step * 4, BETA_OFF + 2 * row_step * 4, BETA_OFF + 3 * row_step * 4,
+        BETA_OFF + 4 * row_step * 4, BETA_OFF + 5 * row_step * 4, BETA_OFF + 6 * row_step * 4, BETA_OFF + 7 * row_step * 4);
     out += buf;
     for (int ct = 0; ct < 4; ++ct) {
         if (ct > 0) {
@@ -2327,7 +2470,7 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
                 std::snprintf(buf, sizeof(buf),
                     "  ds_store_b16 v89, v88 offset:%d\n"
                     "  v_mov_b32_e32 v%d, 0\n",
-                    r * 256 + ct * 32, 104 + ct * 8 + r);
+                    r * row_step * 128 + ct * 32, 104 + ct * 8 + r);
                 out += buf;
             }
             std::snprintf(buf, sizeof(buf),
@@ -2354,8 +2497,8 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
                 "  v_mul_f32_e32 v86, v%d, v86\n"
                 "  v_cmp_gt_u32_e32 vcc_lo, v80, v87\n"
                 "  v_cndmask_b32_e32 v%d, v88, v86, vcc_lo\n",
-                64 + r, 40 + ct, r * 2, ct * 16,
-                preg, r * 256 + ct * 32,
+                64 + r, 40 + ct, r * row_step, ct * 16,
+                preg, r * row_step * 128 + ct * 32,
                 72 + r, areg, areg);
             out += buf;
         }
@@ -2392,7 +2535,7 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
         for (int r = 0; r < 8; ++r) {
             std::snprintf(buf, sizeof(buf),
                 "  ds_store_b32 v84, v%d offset:%d\n",
-                104 + ct * 8 + r, r * 2 * T_STRIDE + ct * 64);
+                104 + ct * 8 + r, r * row_step * T_STRIDE + ct * 64);
             out += buf;
         }
     }
@@ -2605,7 +2748,7 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
                 std::snprintf(buf, sizeof(buf),
                     "  v_cvt_f16_f32_e32 v82, v%d\n"
                     "  ds_store_b16 v80, v82 offset:%d\n",
-                    ct * 8 + r, K_OFF + r * 256 + ct * 32);
+                    ct * 8 + r, K_OFF + r * row_step * 128 + ct * 32);
                 out += buf;
             }
         }
@@ -2648,7 +2791,7 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
             std::snprintf(buf, sizeof(buf), "  v_mov_b32_e32 v%d, 0\n", i);
             out += buf;
         }
-        emit_g11_wmma_64x64_xor(out, 0, 53, Q_OFF, 54, K_OFF, 64, 72, 80, 170, 171);
+        emit_g11_wmma_64x64_xor(out, 0, 53, Q_OFF, 54, K_OFF, 64, 72, 80, 170, 171, is_gfx12);
         emit_store_wu_f16(18, half, false);
         out += "  s_barrier\n";
     }
@@ -2718,7 +2861,7 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
             std::snprintf(buf, sizeof(buf), "  v_mov_b32_e32 v%d, 0\n", i);
             out += buf;
         }
-        emit_g11_wmma_64x64_xor(out, 0, 53, Q_OFF, 54, K_OFF, 64, 72, 80, 170, 171);
+        emit_g11_wmma_64x64_xor(out, 0, 53, Q_OFF, 54, K_OFF, 64, 72, 80, 170, 171, is_gfx12);
         emit_store_wu_f16(20, half, true);
         if (half == 0) out += "  s_barrier\n";
     }
@@ -2732,7 +2875,8 @@ static inline void emit_gdn_wy_prep_f16_d128_gfx11(std::string & out) {
 //    - ZERO S_all global traffic (67 MB deleted!) & ZERO Unew global traffic (32 MB deleted!)
 //    - Reads F16 W, U, P (2x less DRAM than F32!) and shares M_lds between W@M^T & Q_g@M^T!
 // =============================================================================
-static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
+static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out, bool is_gfx12 = false) {
+    const int row_step = is_gfx12 ? 1 : 2;
     constexpr int A0_OFF    = 0;     // [64,64] F16 stride 144 B (9216 B)
     constexpr int A1_OFF    = 9216;  // [64,64] F16 stride 144 B (9216 B)
     constexpr int M_OFF     = 18432; // [32,64] F16 stride 144 B (4608 B)
@@ -2797,7 +2941,7 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
         "  v_lshrrev_b32_e32 v60, 1, v49         ; wj (0..1)\n"
         "  v_and_b32_e32     v61, 1, v49         ; wi (0..1)\n"
         "  v_readfirstlane_b32 s59, v61          ; s59 = wi (0 or 1)\n"
-        "  v_lshlrev_b32_e32 v62, 4, v60\n  v_add_nc_u32_e32 v62, v62, v52 ; j_loc0 = wj*16 + half\n"
+        "  v_lshlrev_b32_e32 v62, 4, v60\n  %s ; j_loc0\n"
         "  v_lshlrev_b32_e32 v53, 9, v62\n  v_lshlrev_b32_e32 v63, 8, v61\n  v_add_nc_u32_e32 v53, v53, v63\n"
         "  v_lshlrev_b32_e32 v63, 2, v51\n  v_add_nc_u32_e32 v53, v53, v63 ; m_glob_off0\n"
         "  v_mul_lo_u32      v54, v62, s63\n  v_lshlrev_b32_e32 v63, 1, v51\n  v_add_nc_u32_e32 v54, v54, v63\n"
@@ -2810,18 +2954,39 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
         "  v_lshlrev_b32_e32 v63, 4, v60\n  v_add_nc_u32_e32 v63, v63, v51\n  v_mul_lo_u32 v61, v63, s63\n  v_add_nc_u32_e32 v61, %d, v61\n"
         "  v_and_b32_e32     v62, 1, v49\n  v_lshlrev_b32_e32 v62, 6, v62\n  v_add_nc_u32_e32 v62, v62, v51\n  v_mul_lo_u32 v62, v62, s63\n"
         "  v_mul_lo_u32      v60, v51, s63\n  v_add_nc_u32_e32 v60, %d, v60\n"
-        "  v_lshlrev_b32_e32 v63, 4, v49\n  v_add_nc_u32_e32 v63, v63, v52 ; w_row0 = wave*16 + half\n\n"
+        "%s"
+        "  v_lshlrev_b32_e32 v63, 4, v49\n  %s ; w_row0\n\n"
         "  ; Load initial state M[j0..j0+31, 0..127] -> v[0:31]\n",
-        GDN11_F16_STRIDE, M_OFF, M_OFF, M_OFF);
+        GDN11_F16_STRIDE,
+        is_gfx12 ? "v_lshl_add_u32 v62, v52, 3, v62" : "v_add_nc_u32_e32 v62, v62, v52",
+        M_OFF, M_OFF, M_OFF,
+        is_gfx12
+            ? "  v_lshl_add_u32 v59, v52, 4, v59\n"
+              "  v_lshl_add_u32 v60, v52, 4, v60\n"
+              "  v_lshl_add_u32 v61, v52, 4, v61\n"
+              "  v_lshl_add_u32 v62, v52, 4, v62\n"
+            : "",
+        is_gfx12 ? "v_lshl_add_u32 v63, v52, 3, v63" : "v_add_nc_u32_e32 v63, v63, v52");
     out += buf;
 
-    out += "  v_add_nc_u32_e32 v96, 4096, v53\n";
-    for (int bi = 0; bi < 4; ++bi) {
-        for (int r = 0; r < 8; ++r) {
-            std::snprintf(buf, sizeof(buf),
-                "  global_load_b32 v%d, v%d, s[10:11] offset:%d slc\n",
-                bi * 8 + r, (r < 4) ? 53 : 96, (r & 3) * 1024 + bi * 64);
-            out += buf;
+    if (is_gfx12) {
+        for (int bi = 0; bi < 4; ++bi) {
+            for (int r = 0; r < 8; ++r) {
+                std::snprintf(buf, sizeof(buf),
+                    "  global_load_b32 v%d, v53, s[10:11] offset:%d slc\n",
+                    bi * 8 + r, r * 512 + bi * 64);
+                out += buf;
+            }
+        }
+    } else {
+        out += "  v_add_nc_u32_e32 v96, 4096, v53\n";
+        for (int bi = 0; bi < 4; ++bi) {
+            for (int r = 0; r < 8; ++r) {
+                std::snprintf(buf, sizeof(buf),
+                    "  global_load_b32 v%d, v%d, s[10:11] offset:%d slc\n",
+                    bi * 8 + r, (r < 4) ? 53 : 96, (r & 3) * 1024 + bi * 64);
+                out += buf;
+            }
         }
     }
     out += "  s_waitcnt vmcnt(0)\n"
@@ -2886,7 +3051,7 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
                 std::snprintf(buf, sizeof(buf),
                     "  v_cvt_f16_f32_e32 v96, v%d\n"
                     "  ds_store_b16 v54, v96 offset:%d\n",
-                    bi * 8 + r, r * 2 * GDN11_F16_STRIDE + bi * 32);
+                    bi * 8 + r, r * row_step * GDN11_F16_STRIDE + bi * 32);
                 out += buf;
             }
         }
@@ -2909,28 +3074,47 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
                                 55, 56, 57, 58, 96, 61, 112, false);
         out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n";
 
-        // Back-to-back WMMA sharing M_lds, W (v[64:71]) & Q_g (v[96:103]): 50% less LDS traffic + 100% overlapped loads!
+        // Back-to-back WMMA sharing M_lds, W & Q_g: 50% less LDS traffic + 100% overlapped loads!
         for (int kk = 0; kk < 4; ++kk) {
-            std::snprintf(buf, sizeof(buf),
-                "  ds_load_b128 v[64:67],   v59 offset:%d\n"
-                "  ds_load_b128 v[68:71],   v59 offset:%d\n"
-                "  ds_load_b128 v[72:75],   v60 offset:%d\n"
-                "  ds_load_b128 v[76:79],   v60 offset:%d\n"
-                "  ds_load_b128 v[96:99],   v59 offset:%d\n"
-                "  ds_load_b128 v[100:103], v59 offset:%d\n"
-                "  ds_load_b128 v[104:107], v60 offset:%d\n"
-                "  ds_load_b128 v[108:111], v60 offset:%d\n"
-                "  s_waitcnt lgkmcnt(4)\n"
-                "  v_wmma_f32_16x16x16_f16 v[32:39], v[64:71], v[72:79], v[32:39]\n"
-                "  s_waitcnt lgkmcnt(2)\n"
-                "  v_wmma_f32_16x16x16_f16 v[80:87], v[96:103], v[72:79], v[80:87]\n"
-                "  s_waitcnt lgkmcnt(0)\n"
-                "  v_wmma_f32_16x16x16_f16 v[40:47], v[64:71], v[104:111], v[40:47]\n"
-                "  v_wmma_f32_16x16x16_f16 v[88:95], v[96:103], v[104:111], v[88:95]\n",
-                A0_OFF + kk * 32, A0_OFF + kk * 32 + 16,
-                kk * 32, kk * 32 + 16,
-                A1_OFF + kk * 32, A1_OFF + kk * 32 + 16,
-                2304 + kk * 32, 2304 + kk * 32 + 16);
+            if (is_gfx12) {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_load_b128 v[64:67],   v59 offset:%d\n"
+                    "  ds_load_b128 v[72:75],   v60 offset:%d\n"
+                    "  ds_load_b128 v[96:99],   v59 offset:%d\n"
+                    "  ds_load_b128 v[104:107], v60 offset:%d\n"
+                    "  s_waitcnt lgkmcnt(2)\n"
+                    "  v_wmma_f32_16x16x16_f16 v[32:39], v[64:67], v[72:75], v[32:39]\n"
+                    "  s_waitcnt lgkmcnt(1)\n"
+                    "  v_wmma_f32_16x16x16_f16 v[80:87], v[96:99], v[72:75], v[80:87]\n"
+                    "  s_waitcnt lgkmcnt(0)\n"
+                    "  v_wmma_f32_16x16x16_f16 v[40:47], v[64:67], v[104:107], v[40:47]\n"
+                    "  v_wmma_f32_16x16x16_f16 v[88:95], v[96:99], v[104:107], v[88:95]\n",
+                    A0_OFF + kk * 32,
+                    kk * 32,
+                    A1_OFF + kk * 32,
+                    2304 + kk * 32);
+            } else {
+                std::snprintf(buf, sizeof(buf),
+                    "  ds_load_b128 v[64:67],   v59 offset:%d\n"
+                    "  ds_load_b128 v[68:71],   v59 offset:%d\n"
+                    "  ds_load_b128 v[72:75],   v60 offset:%d\n"
+                    "  ds_load_b128 v[76:79],   v60 offset:%d\n"
+                    "  ds_load_b128 v[96:99],   v59 offset:%d\n"
+                    "  ds_load_b128 v[100:103], v59 offset:%d\n"
+                    "  ds_load_b128 v[104:107], v60 offset:%d\n"
+                    "  ds_load_b128 v[108:111], v60 offset:%d\n"
+                    "  s_waitcnt lgkmcnt(4)\n"
+                    "  v_wmma_f32_16x16x16_f16 v[32:39], v[64:71], v[72:79], v[32:39]\n"
+                    "  s_waitcnt lgkmcnt(2)\n"
+                    "  v_wmma_f32_16x16x16_f16 v[80:87], v[96:103], v[72:79], v[80:87]\n"
+                    "  s_waitcnt lgkmcnt(0)\n"
+                    "  v_wmma_f32_16x16x16_f16 v[40:47], v[64:71], v[104:111], v[40:47]\n"
+                    "  v_wmma_f32_16x16x16_f16 v[88:95], v[96:103], v[104:111], v[88:95]\n",
+                    A0_OFF + kk * 32, A0_OFF + kk * 32 + 16,
+                    kk * 32, kk * 32 + 16,
+                    A1_OFF + kk * 32, A1_OFF + kk * 32 + 16,
+                    2304 + kk * 32, 2304 + kk * 32 + 16);
+            }
             out += buf;
         }
         out += "  s_barrier\n";
@@ -2960,7 +3144,7 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
         "  v_lshlrev_b32_e32 v96, 10, v49        ; w * 1024\n"
         "  v_lshl_add_u32    v97, v50, 4, v96\n"
         "  v_add_nc_u32_e32  v97, %d, v97        ; u_lds_wr = A1_OFF + w*1024 + lane*16\n"
-        "  v_lshl_add_u32    v96, v52, 6, v96    ; w*1024 + half*64\n"
+        "  v_lshl_add_u32    v96, v52, %d, v96   ; w*1024 + half*(64 or 512)\n"
         "  v_lshl_add_u32    v96, v51, 1, v96    ; + lane16*2\n"
         "  v_add_nc_u32_e32  v96, %d, v96        ; u_lds_rd\n"
         "  v_mul_lo_u32      v98, v51, s63\n"
@@ -2970,13 +3154,13 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
         "  ds_store_b128     v97, v[64:67] offset:0\n"
         "  ds_store_b128     v97, v[68:71] offset:512\n"
         "  s_waitcnt lgkmcnt(0)\n",
-        A1_OFF, A1_OFF, M_OFF);
+        A1_OFF, is_gfx12 ? 9 : 6, A1_OFF, M_OFF);
     out += buf;
     for (int ct = 0; ct < 2; ++ct) {
         for (int r = 0; r < 8; ++r) {
             std::snprintf(buf, sizeof(buf),
                 "  ds_load_u16 v%d, v96 offset:%d\n",
-                64 + ct * 8 + r, r * 128 + ct * 32);
+                64 + ct * 8 + r, r * row_step * 64 + ct * 32);
             out += buf;
         }
     }
@@ -2990,7 +3174,7 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
                 "  v_cvt_f16_f32_e32 v%d, v%d\n"
                 "  ds_store_b16 v98, v%d offset:%d\n",
                 ureg, ureg, ureg, ureg, 32 + ct * 8 + r, ureg, ureg, ureg,
-                ct * 2304 + r * 4);
+                ct * 2304 + r * row_step * 2);
             out += buf;
         }
     }
@@ -3009,30 +3193,44 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
     out += buf;
 
     for (int kk = 0; kk < 4; ++kk) {
-        std::snprintf(buf, sizeof(buf),
-            "  ds_load_b128 v[64:67],   v59 offset:%d\n"
-            "  ds_load_b128 v[68:71],   v59 offset:%d\n"
-            "  ds_load_b128 v[72:75],   v60 offset:%d\n"
-            "  ds_load_b128 v[76:79],   v60 offset:%d\n"
-            "  ds_load_b128 v[96:99],   v60 offset:%d\n"
-            "  ds_load_b128 v[100:103], v60 offset:%d\n"
-            "  s_waitcnt lgkmcnt(2)\n"
-            "  v_wmma_f32_16x16x16_f16 v[80:87], v[64:71], v[72:79], v[80:87]\n"
-            "  s_waitcnt lgkmcnt(0)\n"
-            "  v_wmma_f32_16x16x16_f16 v[88:95], v[64:71], v[96:103], v[88:95]\n",
-            A0_OFF + kk * 32, A0_OFF + kk * 32 + 16,
-            kk * 32, kk * 32 + 16,
-            2304 + kk * 32, 2304 + kk * 32 + 16);
+        if (is_gfx12) {
+            std::snprintf(buf, sizeof(buf),
+                "  ds_load_b128 v[64:67],   v59 offset:%d\n"
+                "  ds_load_b128 v[72:75],   v60 offset:%d\n"
+                "  ds_load_b128 v[96:99],   v60 offset:%d\n"
+                "  s_waitcnt lgkmcnt(1)\n"
+                "  v_wmma_f32_16x16x16_f16 v[80:87], v[64:67], v[72:75], v[80:87]\n"
+                "  s_waitcnt lgkmcnt(0)\n"
+                "  v_wmma_f32_16x16x16_f16 v[88:95], v[64:67], v[96:99], v[88:95]\n",
+                A0_OFF + kk * 32,
+                kk * 32,
+                2304 + kk * 32);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                "  ds_load_b128 v[64:67],   v59 offset:%d\n"
+                "  ds_load_b128 v[68:71],   v59 offset:%d\n"
+                "  ds_load_b128 v[72:75],   v60 offset:%d\n"
+                "  ds_load_b128 v[76:79],   v60 offset:%d\n"
+                "  ds_load_b128 v[96:99],   v60 offset:%d\n"
+                "  ds_load_b128 v[100:103], v60 offset:%d\n"
+                "  s_waitcnt lgkmcnt(2)\n"
+                "  v_wmma_f32_16x16x16_f16 v[80:87], v[64:71], v[72:79], v[80:87]\n"
+                "  s_waitcnt lgkmcnt(0)\n"
+                "  v_wmma_f32_16x16x16_f16 v[88:95], v[64:71], v[96:103], v[88:95]\n",
+                A0_OFF + kk * 32, A0_OFF + kk * 32 + 16,
+                kk * 32, kk * 32 + 16,
+                2304 + kk * 32, 2304 + kk * 32 + 16);
+        }
         out += buf;
     }
 
     // Wave-local LDS coalesce O[80:95]*scale in A1_OFF + w*2048 -> 4x global_store_b128 slc (0 barriers!)
     std::snprintf(buf, sizeof(buf),
         "  v_lshlrev_b32_e32 v96, 11, v49        ; w * 2048\n"
-        "  v_lshl_add_u32    v97, v52, 7, v96    ; w*2048 + half*128\n"
+        "  v_lshl_add_u32    v97, v52, %d, v96   ; w*2048 + half*(128 or 1024)\n"
         "  v_lshl_add_u32    v97, v51, 2, v97    ; + lane16*4\n"
         "  v_add_nc_u32_e32  v97, %d, v97        ; o_lds_wr\n",
-        A1_OFF);
+        is_gfx12 ? 10 : 7, A1_OFF);
     out += buf;
     for (int r = 0; r < 8; ++r) {
         std::snprintf(buf, sizeof(buf),
@@ -3040,7 +3238,7 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
             "  v_mul_f32_e32 v101, s36, v%d\n"
             "  ds_store_b32  v97, v100 offset:%d\n"
             "  ds_store_b32  v97, v101 offset:%d\n",
-            80 + r, 88 + r, r * 256, r * 256 + 64);
+            80 + r, 88 + r, r * row_step * 128, r * row_step * 128 + 64);
         out += buf;
     }
     std::snprintf(buf, sizeof(buf),
@@ -3118,33 +3316,59 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
     emit_g11_load_64x64_f16(out, "wyro", "kd1", 8, 42, 53, 30, 64, A1_OFF, KSC_OFF, true, 55, 56, 57, 58, 96, 61, 112, false);
     out += "  s_waitcnt lgkmcnt(0)\n  s_barrier\n";
     for (int kk = 0; kk < 4; ++kk) {
-        std::snprintf(buf, sizeof(buf),
-            "  ds_load_b128 v[64:67], v61 offset:%d\n"
-            "  ds_load_b128 v[68:71], v61 offset:%d\n"
-            "  ds_load_b128 v[72:75], v62 offset:%d\n"
-            "  ds_load_b128 v[76:79], v62 offset:%d\n"
-            "  s_waitcnt lgkmcnt(0)\n",
-            kk * 32, kk * 32 + 16,
-            kk * 32, kk * 32 + 16);
-        out += buf;
-        for (int bi = 0; bi < 4; ++bi) {
-            const int cur_b = (bi & 1) ? 96 : 72;
-            const int nxt_b = (bi & 1) ? 72 : 96;
-            if (bi < 3) {
-                std::snprintf(buf, sizeof(buf),
-                    "  ds_load_b128 v[%d:%d], v62 offset:%d\n"
-                    "  ds_load_b128 v[%d:%d], v62 offset:%d\n"
-                    "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[64:71], v[%d:%d], v[%d:%d]\n"
-                    "  s_waitcnt lgkmcnt(0)\n",
-                    nxt_b, nxt_b + 3, (bi + 1) * 2304 + kk * 32,
-                    nxt_b + 4, nxt_b + 7, (bi + 1) * 2304 + kk * 32 + 16,
-                    bi * 8, bi * 8 + 7, cur_b, cur_b + 7, bi * 8, bi * 8 + 7);
-            } else {
-                std::snprintf(buf, sizeof(buf),
-                    "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[64:71], v[%d:%d], v[%d:%d]\n",
-                    bi * 8, bi * 8 + 7, cur_b, cur_b + 7, bi * 8, bi * 8 + 7);
-            }
+        if (is_gfx12) {
+            std::snprintf(buf, sizeof(buf),
+                "  ds_load_b128 v[64:67], v61 offset:%d\n"
+                "  ds_load_b128 v[72:75], v62 offset:%d\n"
+                "  s_waitcnt lgkmcnt(0)\n",
+                kk * 32, kk * 32);
             out += buf;
+            for (int bi = 0; bi < 4; ++bi) {
+                const int cur_b = (bi & 1) ? 96 : 72;
+                const int nxt_b = (bi & 1) ? 72 : 96;
+                if (bi < 3) {
+                    std::snprintf(buf, sizeof(buf),
+                        "  ds_load_b128 v[%d:%d], v62 offset:%d\n"
+                        "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[64:67], v[%d:%d], v[%d:%d]\n"
+                        "  s_waitcnt lgkmcnt(0)\n",
+                        nxt_b, nxt_b + 3, (bi + 1) * 2304 + kk * 32,
+                        bi * 8, bi * 8 + 7, cur_b, cur_b + 3, bi * 8, bi * 8 + 7);
+                } else {
+                    std::snprintf(buf, sizeof(buf),
+                        "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[64:67], v[%d:%d], v[%d:%d]\n",
+                        bi * 8, bi * 8 + 7, cur_b, cur_b + 3, bi * 8, bi * 8 + 7);
+                }
+                out += buf;
+            }
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                "  ds_load_b128 v[64:67], v61 offset:%d\n"
+                "  ds_load_b128 v[68:71], v61 offset:%d\n"
+                "  ds_load_b128 v[72:75], v62 offset:%d\n"
+                "  ds_load_b128 v[76:79], v62 offset:%d\n"
+                "  s_waitcnt lgkmcnt(0)\n",
+                kk * 32, kk * 32 + 16,
+                kk * 32, kk * 32 + 16);
+            out += buf;
+            for (int bi = 0; bi < 4; ++bi) {
+                const int cur_b = (bi & 1) ? 96 : 72;
+                const int nxt_b = (bi & 1) ? 72 : 96;
+                if (bi < 3) {
+                    std::snprintf(buf, sizeof(buf),
+                        "  ds_load_b128 v[%d:%d], v62 offset:%d\n"
+                        "  ds_load_b128 v[%d:%d], v62 offset:%d\n"
+                        "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[64:71], v[%d:%d], v[%d:%d]\n"
+                        "  s_waitcnt lgkmcnt(0)\n",
+                        nxt_b, nxt_b + 3, (bi + 1) * 2304 + kk * 32,
+                        nxt_b + 4, nxt_b + 7, (bi + 1) * 2304 + kk * 32 + 16,
+                        bi * 8, bi * 8 + 7, cur_b, cur_b + 7, bi * 8, bi * 8 + 7);
+                } else {
+                    std::snprintf(buf, sizeof(buf),
+                        "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[64:71], v[%d:%d], v[%d:%d]\n",
+                        bi * 8, bi * 8 + 7, cur_b, cur_b + 7, bi * 8, bi * 8 + 7);
+                }
+                out += buf;
+            }
         }
     }
     out +=
@@ -3156,26 +3380,39 @@ static inline void emit_gdn_wy_recur_out_f16_d128_gfx11(std::string & out) {
         "  s_add_u32 s56, s56, 1\n"
         "  s_branch .Lwyro_clp\n\n"
         ".Lwyro_cdone:\n"
-        "  ; Store final state M -> s_out_va (s[14:15])\n"
-        "  v_add_nc_u32_e32 v96, 4096, v53\n";
-    for (int bi = 0; bi < 4; ++bi) {
-        for (int r = 0; r < 8; ++r) {
-            std::snprintf(buf, sizeof(buf),
-                "  global_store_b32 v%d, v%d, s[14:15] offset:%d slc\n",
-                (r < 4) ? 53 : 96, bi * 8 + r, (r & 3) * 1024 + bi * 64);
-            out += buf;
+        "  ; Store final state M -> s_out_va (s[14:15])\n";
+    if (is_gfx12) {
+        for (int bi = 0; bi < 4; ++bi) {
+            for (int r = 0; r < 8; ++r) {
+                std::snprintf(buf, sizeof(buf),
+                    "  global_store_b32 v53, v%d, s[14:15] offset:%d slc\n",
+                    bi * 8 + r, r * 512 + bi * 64);
+                out += buf;
+            }
+        }
+    } else {
+        out += "  v_add_nc_u32_e32 v96, 4096, v53\n";
+        for (int bi = 0; bi < 4; ++bi) {
+            for (int r = 0; r < 8; ++r) {
+                std::snprintf(buf, sizeof(buf),
+                    "  global_store_b32 v%d, v%d, s[14:15] offset:%d slc\n",
+                    (r < 4) ? 53 : 96, bi * 8 + r, (r & 3) * 1024 + bi * 64);
+                out += buf;
+            }
         }
     }
     out += "  s_endpgm\n.end_kernel\n\n";
 }
 
-inline void append_gfx11_gdn_kernels(std::string & out) {
-    emit_gdn_wy_prep_d128_gfx11(out);
-    emit_gdn_wy_recur_d128_gfx11(out);
-    emit_gdn_wy_out_d128_gfx11(out);
-    emit_lightning_indexer_wmma_gfx11(out);
-    emit_gdn_wy_prep_f16_d128_gfx11(out);
-    emit_gdn_wy_recur_out_f16_d128_gfx11(out);
+inline void append_gfx11_gdn_kernels(std::string & out, bool is_gfx12 = false) {
+    if (!is_gfx12) {
+        emit_gdn_wy_prep_d128_gfx11(out);
+        emit_gdn_wy_recur_d128_gfx11(out);
+        emit_gdn_wy_out_d128_gfx11(out);
+        emit_lightning_indexer_wmma_gfx11(out);
+    }
+    emit_gdn_wy_prep_f16_d128_gfx11(out, is_gfx12);
+    emit_gdn_wy_recur_out_f16_d128_gfx11(out, is_gfx12);
 }
 
 } // namespace ggml_kiln

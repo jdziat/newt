@@ -26717,7 +26717,7 @@ inline void append_mul_mat_id_wmma_kquant_t32(std::string & s, const char * name
 )ASM";
 }
 
-inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D) {
+inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D, bool is_gfx12 = false) {
     const std::string pfx = std::string(".L") + name + "_";
     const int N_CH        = D / 128;                 // 1 (D=128) or 2 (D=256)
     const int o_regs      = 32 * N_CH;               // 32 or 64
@@ -26897,7 +26897,7 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
         "  v_add_nc_u32_e32  v103, v103, v98     ; d_half*64 + lane16\n"
         "  v_mul_lo_u32      v110, v103, 80\n"
         "  v_add_nc_u32_e32  v110, %d, v110      ; vt_rd_base\n"
-        "  v_add_nc_u32_e32  v100, v100, v99     ; q_half*16 + half\n"
+        "%s"
         "  v_lshlrev_b32_e32 v100, 7, v100       ; * 128\n"
         "  v_lshlrev_b32_e32 v102, 2, v102       ; (k_half*16 + lane16) * 4\n"
         "  v_add_nc_u32_e32  v111, v100, v102\n"
@@ -26919,7 +26919,17 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
         "  v_lshlrev_b32_e32 v103, 4, v97        ; ql * 16 B (8 F16)\n"
         "  v_add_nc_u32_e32  v102, v102, v103    ; q_lds_wr\n",
         pfx.c_str(), meta_base, meta_base + 128, meta_base + 384, pfx.c_str(),
-        q_stride, kv_lds_base, s_lds_base, kv_lds_base, s_lds_base, D / 32, q_stride);
+        q_stride, kv_lds_base, s_lds_base, kv_lds_base,
+        is_gfx12
+            ? "  v_lshlrev_b32_e32 v103, 4, v99        ; half * 16 B (GFX12 4-VGPR A/B)\n"
+              "  v_add_nc_u32_e32  v107, v107, v103\n"
+              "  v_add_nc_u32_e32  v108, v108, v103\n"
+              "  v_add_nc_u32_e32  v109, v109, v103\n"
+              "  v_add_nc_u32_e32  v110, v110, v103\n"
+              "  v_lshlrev_b32_e32 v103, 3, v99        ; half * 8\n"
+              "  v_add_nc_u32_e32  v100, v100, v103    ; q_half*16 + half*8\n"
+            : "  v_add_nc_u32_e32  v100, v100, v99     ; q_half*16 + half\n",
+        s_lds_base, D / 32, q_stride);
     s += init_buf;
 
     for (int p = 0; p < D / 32; ++p) {
@@ -27364,13 +27374,21 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
         // Full Q (v[72:79]<->v[88:95]) AND K (v[80:87]<->v[112:119]) ping-pong: ZERO LDS stalls!
         {
             char preq[256];
-            std::snprintf(preq, sizeof(preq),
-                "  ds_load_b128 v[72:75], v107 offset:%d\n"
-                "  ds_load_b128 v[76:79], v107 offset:%d\n"
-                "  ds_load_b128 v[80:83], v108 offset:0\n"
-                "  ds_load_b128 v[84:87], v108 offset:16\n"
-                "  s_waitcnt lgkmcnt(0)\n",
-                ch * 256, ch * 256 + 16);
+            if (is_gfx12) {
+                std::snprintf(preq, sizeof(preq),
+                    "  ds_load_b128 v[72:75], v107 offset:%d\n"
+                    "  ds_load_b128 v[80:83], v108 offset:0\n"
+                    "  s_waitcnt lgkmcnt(0)\n",
+                    ch * 256);
+            } else {
+                std::snprintf(preq, sizeof(preq),
+                    "  ds_load_b128 v[72:75], v107 offset:%d\n"
+                    "  ds_load_b128 v[76:79], v107 offset:%d\n"
+                    "  ds_load_b128 v[80:83], v108 offset:0\n"
+                    "  ds_load_b128 v[84:87], v108 offset:16\n"
+                    "  s_waitcnt lgkmcnt(0)\n",
+                    ch * 256, ch * 256 + 16);
+            }
             s += preq;
         }
         for (int kk = 0; kk < 8; ++kk) {
@@ -27379,7 +27397,22 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
             const int cur_k = (kk & 1) ? 112 : 80;
             const int nxt_k = (kk & 1) ? 80 : 112;
             char wbuf[512];
-            if (kk < 7) {
+            if (is_gfx12) {
+                if (kk < 7) {
+                    std::snprintf(wbuf, sizeof(wbuf),
+                        "  ds_load_b128 v[%d:%d], v107 offset:%d\n"
+                        "  ds_load_b128 v[%d:%d], v108 offset:%d\n"
+                        "  v_wmma_f32_16x16x16_f16 v[64:71], v[%d:%d], v[%d:%d], v[64:71]\n"
+                        "  s_waitcnt lgkmcnt(0)\n",
+                        nxt_q, nxt_q + 3, ch * 256 + (kk + 1) * 32,
+                        nxt_k, nxt_k + 3, (kk + 1) * 32,
+                        cur_q, cur_q + 3, cur_k, cur_k + 3);
+                } else {
+                    std::snprintf(wbuf, sizeof(wbuf),
+                        "  v_wmma_f32_16x16x16_f16 v[64:71], v[%d:%d], v[%d:%d], v[64:71]\n",
+                        cur_q, cur_q + 3, cur_k, cur_k + 3);
+                }
+            } else if (kk < 7) {
                 std::snprintf(wbuf, sizeof(wbuf),
                     "  ds_load_b128 v[%d:%d], v107 offset:%d\n"
                     "  ds_load_b128 v[%d:%d], v107 offset:%d\n"
@@ -27405,6 +27438,7 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
     }
 
     // Fast path when all-zero mask (s78 == 1): skip 8x ds_load_b32 + lgkmcnt(0)!
+    const int s_row_stride = is_gfx12 ? 128 : 256;
     s += "  s_cmp_eq_u32 s78, 1\n"
          "  s_cbranch_scc0 " + pfx + "s_add_mask\n";
     for (int r = 0; r < 8; ++r) {
@@ -27412,14 +27446,14 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
         std::snprintf(sb, sizeof(sb),
             "  v_mul_f32_e32 v%d, s27, v%d\n"
             "  ds_store_b32  v111, v%d offset:%d\n",
-            64 + r, 64 + r, 64 + r, r * 256);
+            64 + r, 64 + r, 64 + r, r * s_row_stride);
         s += sb;
     }
     s += "  s_branch " + pfx + "s_wr_dn\n"
          + pfx + "s_add_mask:\n";
     for (int r = 0; r < 8; ++r) {
         char sb[96];
-        std::snprintf(sb, sizeof(sb), "  ds_load_b32 v%d, v111 offset:%d\n", 88 + r, r * 256);
+        std::snprintf(sb, sizeof(sb), "  ds_load_b32 v%d, v111 offset:%d\n", 88 + r, r * s_row_stride);
         s += sb;
     }
     s += "  s_waitcnt lgkmcnt(0)\n";
@@ -27428,7 +27462,7 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
         std::snprintf(sb, sizeof(sb),
             "  v_fma_f32    v%d, v%d, s27, v%d\n"
             "  ds_store_b32 v111, v%d offset:%d\n",
-            64 + r, 64 + r, 88 + r, 64 + r, r * 256);
+            64 + r, 64 + r, 88 + r, 64 + r, r * s_row_stride);
         s += sb;
     }
     s += pfx + "s_wr_dn:\n"
@@ -27630,18 +27664,21 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
         s += ps;
     }
 
-    // Rescale O accumulators v[0..o_regs-1] by alpha[q_half*16 + half + r*2]
+    // Rescale O accumulators v[0..o_regs-1] by alpha[q_half*16 + (half*8 + r | half + r*2)]
     char rsc_hdr[512];
     std::snprintf(rsc_hdr, sizeof(rsc_hdr),
         "  v_lshrrev_b32_e32 v96, 1, v105        ; q_half\n"
         "  v_bfe_u32         v97, v106, 4, 1     ; half\n"
+        "%s"
         "  v_lshlrev_b32_e32 v96, 4, v96\n"
         "  v_add_nc_u32_e32  v96, v96, v97\n"
-        "  v_lshlrev_b32_e32 v96, 2, v96         ; alpha_off0\n");
+        "  v_lshlrev_b32_e32 v96, 2, v96         ; alpha_off0\n",
+        is_gfx12 ? "  v_lshlrev_b32_e32 v97, 3, v97         ; half * 8\n" : "");
     s += rsc_hdr;
+    const int alpha_step = is_gfx12 ? 4 : 8;
     for (int r = 0; r < 8; ++r) {
         char al[96];
-        std::snprintf(al, sizeof(al), "  ds_load_b32 v%d, v96 offset:%d\n", 88 + r, meta_base + 256 + r * 8);
+        std::snprintf(al, sizeof(al), "  ds_load_b32 v%d, v96 offset:%d\n", 88 + r, meta_base + 256 + r * alpha_step);
         s += al;
     }
     s += "  s_waitcnt lgkmcnt(0)\n";
@@ -27697,11 +27734,17 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
             s += vprep;
         }
         // Zero-stall P & V ping-pong across BOTH dt AND kk (using free v[64:71] for kk=1 P)!
-        s += "  ds_load_b128 v[72:75], v109 offset:0\n"
-             "  ds_load_b128 v[76:79], v109 offset:16\n"
-             "  ds_load_b128 v[80:83], v110 offset:0\n"
-             "  ds_load_b128 v[84:87], v110 offset:16\n"
-             "  s_waitcnt lgkmcnt(0)\n";
+        if (is_gfx12) {
+            s += "  ds_load_b128 v[72:75], v109 offset:0\n"
+                 "  ds_load_b128 v[80:83], v110 offset:0\n"
+                 "  s_waitcnt lgkmcnt(0)\n";
+        } else {
+            s += "  ds_load_b128 v[72:75], v109 offset:0\n"
+                 "  ds_load_b128 v[76:79], v109 offset:16\n"
+                 "  ds_load_b128 v[80:83], v110 offset:0\n"
+                 "  ds_load_b128 v[84:87], v110 offset:16\n"
+                 "  s_waitcnt lgkmcnt(0)\n";
+        }
         for (int kk = 0; kk < 2; ++kk) {
             const int cur_p = (kk == 0) ? 72 : 64;
             for (int dt = 0; dt < 4; ++dt) {
@@ -27709,7 +27752,27 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
                 const int cur_v = (dt & 1) ? 88 : 80;
                 const int nxt_v = (dt & 1) ? 80 : 88;
                 char pvm[512];
-                if (dt < 3) {
+                if (is_gfx12) {
+                    if (dt < 3) {
+                        std::snprintf(pvm, sizeof(pvm),
+                            "  ds_load_b128 v[%d:%d], v110 offset:%d\n"
+                            "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                            "  s_waitcnt lgkmcnt(0)\n",
+                            nxt_v, nxt_v + 3, (dt + 1) * 1280 + kk * 32,
+                            acc, acc + 7, cur_p, cur_p + 3, cur_v, cur_v + 3, acc, acc + 7);
+                    } else if (kk == 0) {
+                        std::snprintf(pvm, sizeof(pvm),
+                            "  ds_load_b128 v[64:67], v109 offset:32\n"
+                            "  ds_load_b128 v[80:83], v110 offset:32\n"
+                            "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n"
+                            "  s_waitcnt lgkmcnt(0)\n",
+                            acc, acc + 7, cur_p, cur_p + 3, cur_v, cur_v + 3, acc, acc + 7);
+                    } else {
+                        std::snprintf(pvm, sizeof(pvm),
+                            "  v_wmma_f32_16x16x16_f16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]\n",
+                            acc, acc + 7, cur_p, cur_p + 3, cur_v, cur_v + 3, acc, acc + 7);
+                    }
+                } else if (dt < 3) {
                     std::snprintf(pvm, sizeof(pvm),
                         "  ds_load_b128 v[%d:%d], v110 offset:%d\n"
                         "  ds_load_b128 v[%d:%d], v110 offset:%d\n"
@@ -27808,14 +27871,15 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
          "  v_and_b32_e32     v97, 1, v105        ; d_half\n"
          "  v_and_b32_e32     v98, 15, v106       ; lane16\n"
          "  v_bfe_u32         v99, v106, 4, 1     ; half\n"
+         + std::string(is_gfx12 ? "  v_lshlrev_b32_e32 v99, 3, v99         ; half * 8\n" : "") +
          "  v_lshlrev_b32_e32 v96, 4, v96\n"
-         "  v_add_nc_u32_e32  v96, v96, v99       ; q_local0 = q_half*16 + half\n"
+         "  v_add_nc_u32_e32  v96, v96, v99       ; q_local0\n"
          "  v_lshlrev_b32_e32 v100, 2, v96        ; sc_off0\n";
     for (int r = 0; r < 8; ++r) {
         char ll[192];
         std::snprintf(ll, sizeof(ll),
             "  ds_load_b32       v%d, v100 offset:%d\n",
-            88 + r, meta_base + 256 + r * 8);
+            88 + r, meta_base + 256 + r * alpha_step);
         s += ll;
     }
     s += "  s_waitcnt lgkmcnt(0)\n";
@@ -27831,8 +27895,11 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
          "  v_add_co_ci_u32_e32 v103, vcc_lo, s19, v103, vcc_lo\n"
          "  v_add_co_u32      v102, vcc_lo, v102, v97\n"
          "  v_add_co_ci_u32_e32 v103, vcc_lo, 0, v103, vcc_lo\n"
-         "  s_lshl_b32        s56, s48, 1         ; 2 * dst_nb2 (lo)\n"
-         "  s_lshr_b32        s57, s48, 31        ; 2 * dst_nb2 (hi)\n";
+         + std::string(is_gfx12
+             ? "  s_mov_b32         s56, s48            ; 1 * dst_nb2 (lo)\n"
+               "  s_mov_b32         s57, 0              ; 1 * dst_nb2 (hi)\n"
+             : "  s_lshl_b32        s56, s48, 1         ; 2 * dst_nb2 (lo)\n"
+               "  s_lshr_b32        s57, s48, 31        ; 2 * dst_nb2 (hi)\n");
     for (int r = 0; r < 8; ++r) {
         for (int ch = 0; ch < N_CH; ++ch) {
             for (int dt = 0; dt < 4; ++dt) {
@@ -27850,6 +27917,7 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
         }
     }
     s += "  s_endpgm\n" + pfx + "st_slow:\n";
+    const int ep_r_step = is_gfx12 ? 1 : 2;
     for (int r = 0; r < 8; ++r) {
         char rhd[512];
         std::snprintf(rhd, sizeof(rhd),
@@ -27864,7 +27932,7 @@ inline void append_flash_attn_wmma_f16(std::string & s, const char * name, int D
             "  v_add_co_ci_u32_e32 v103, vcc_lo, s19, v103, vcc_lo\n"
             "  v_add_co_u32      v102, vcc_lo, v102, v97\n"
             "  v_add_co_ci_u32_e32 v103, vcc_lo, 0, v103, vcc_lo\n",
-            r * 2, pfx.c_str(), r);
+            r * ep_r_step, pfx.c_str(), r);
         s += rhd;
         for (int ch = 0; ch < N_CH; ++ch) {
             for (int dt = 0; dt < 4; ++dt) {
@@ -28766,9 +28834,9 @@ inline void append_fast_matmul_kernels(std::string & s, bool is_gfx12 = false) {
         append_mul_mat_id_wmma_kquant_t32(s, "mul_mat_id_glu_wmma_q4_K_t32", MM_Q4_K, 2);
         append_mul_mat_id_wmma_kquant_t32(s, "mul_mat_id_glu_wmma_q5_K_t32", MM_Q5_K, 2);
         append_mul_mat_id_wmma_kquant_t32(s, "mul_mat_id_glu_wmma_q6_K_t32", MM_Q6_K, 2);
-        append_flash_attn_wmma_f16(s, "flash_attn_wmma_f16_d128", 128);
-        append_flash_attn_wmma_f16(s, "flash_attn_wmma_f16_d256", 256);
     }
+    append_flash_attn_wmma_f16(s, "flash_attn_wmma_f16_d128", 128, is_gfx12);
+    append_flash_attn_wmma_f16(s, "flash_attn_wmma_f16_d256", 256, is_gfx12);
     append_pq4_kernels(s, is_gfx12);
 }
 
