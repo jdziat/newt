@@ -598,7 +598,9 @@ static bool zaya_draft_build_w2_t(llama_zaya_draft * d) {
 extern "C" {
 
 bool llama_model_has_zaya_diff_heads(const struct llama_model * model) {
-    return model != nullptr && model->arch == LLM_ARCH_ZAYA && model->zaya_diff_output != nullptr;
+    return model != nullptr &&
+           (model->arch == LLM_ARCH_ZAYA || model->arch == LLM_ARCH_ZAYA1) &&
+           model->zaya_diff_output != nullptr;
 }
 
 uint32_t llama_model_zaya_diff_block_size(const struct llama_model * model) {

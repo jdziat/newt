@@ -234,8 +234,13 @@ struct llama_layer_zaya1 {
     struct ggml_tensor * cca_conv_grp_b = nullptr;
     struct ggml_tensor * cca_temp       = nullptr;
 
+    struct ggml_tensor * attn_v_cur = nullptr;
+    struct ggml_tensor * attn_v_del = nullptr;
+
     struct ggml_tensor * attn_res_hs = nullptr;
+    struct ggml_tensor * attn_res_hb = nullptr;
     struct ggml_tensor * ffn_res_hs  = nullptr;
+    struct ggml_tensor * ffn_res_hb  = nullptr;
 
     struct ggml_tensor * router_eda     = nullptr;
     struct ggml_tensor * router_norm    = nullptr;

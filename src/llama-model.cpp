@@ -5464,7 +5464,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         /* unified           */ cparams.kv_unified,
         /* filter_attn       */ std::move(layers.attn),
         /* filter_recr       */ std::move(layers.recr),
-        /* n_spec            */ (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_ZAYA || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_GLM_DSA) ? cparams.n_spec_rollback : 0,
+        /* n_spec            */ (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_ZAYA || arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_GLM_DSA) ? cparams.n_spec_rollback : 0,
         /* kv_compress       */ &params.kv_compress);
 }
 
