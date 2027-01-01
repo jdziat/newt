@@ -208,6 +208,8 @@ uint64_t gguf_scalar_size(uint32_t type) {
     }
 }
 
+// Remap legacy v1 ABI ggml_type IDs 200..209 -> GGML_TYPE_NF4 (44) .. GGML_TYPE_TQ3_QJL (53).
+// Unlike llama_ftype (which places MXFP4 at 44), ggml_type places MXFP4 at 39 so 44..53 is contiguous.
 static uint32_t normalize_legacy_ggml_type(uint32_t raw_type) {
     if (raw_type >= 200 && raw_type <= 209) {
         return static_cast<uint32_t>(GGML_TYPE_NF4) + (raw_type - 200);

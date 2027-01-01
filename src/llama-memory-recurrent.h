@@ -192,7 +192,10 @@ public:
             ? (uint32_t) ubatch.zaya_sf_n_verify
             : ubatch.n_seq_tokens;
         if (!spec_tree_parents.empty() && ubatch.n_seqs == 1 && n_eff == spec_tree_parents.size()) {
-            return n_eff >= 2 && n_eff <= n_spec;
+            if (n_eff < 2 || n_eff > n_spec) {
+                return false;
+            }
+            return true;
         }
         if (n_eff < 2 || n_eff > n_spec + 1) {
             return false;

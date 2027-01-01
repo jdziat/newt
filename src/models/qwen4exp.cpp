@@ -239,6 +239,7 @@ struct llm_graph_input_q4x_tree : public llm_graph_input_i {
     int32_t ple_dil  = 0;
     int32_t ple_hist = 0;
     bool    dynamic_parents_ok = false;
+    bool    has_static_tree    = false;
 
     ggml_tensor * parents_t     = nullptr; // I32 [T]
     ggml_tensor * conv_snap_idx = nullptr; // I32 [gdn_hist * T]
@@ -1017,7 +1018,7 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
     if (tree_kda_fused) {
         // Single-launch fused tree GDN: evolves state along parents[] in registers (reloading from
         // L1/L2-hot parent snapshot only at fork nodes) and bulk-copies all T snapshots in 1 CPY!
-        tree_inp->dynamic_parents_ok = true;
+        tree_inp->dynamic_parents_ok = !tree_inp->has_static_tree;
         ggml_tensor * s4    = ggml_reshape_4d(ctx0, state, head_v_dim, head_k_dim, num_v_heads, n_seqs);
         ggml_tensor * g4    = ggml_reshape_4d(ctx0, gate,  1, num_v_heads, n_seq_tokens, n_seqs);
         ggml_tensor * beta4 = ggml_reshape_4d(ctx0, beta,  num_v_heads, 1, n_seq_tokens, n_seqs);
@@ -1037,6 +1038,9 @@ ggml_tensor * llama_model_qwen4exp::graph_newt::build_layer_attn_linear(llm_grap
                 (size_t) (out_elems + (n_seq_tokens - 1) * state_elems) * es);
         attn_out = { out_all, st_final };
     } else if (is_tree) {
+        // Non-fused tree layers bake parent edges into the DAG, so disallow dynamic parent reuse.
+        tree_inp->has_static_tree    = true;
+        tree_inp->dynamic_parents_ok = false;
         // Speculative tree verification: step each node u in topological order from its parent's state,
         // and store post-node state st_node[u] into snapshot row srow0 + u for O(1) commit_spec_tree().
         std::vector<ggml_tensor *> st_node((size_t) n_seq_tokens, nullptr);
