@@ -2825,6 +2825,7 @@ inline void append_quant_kernels(std::string & s, bool is_gfx12 = false) {
 .Lmpl_idn:
   s_mov_b32 exec_lo, s18
   s_waitcnt vmcnt(0) lgkmcnt(0)
+  s_waitcnt_vscnt null, 0
   s_barrier
 
   ; Fast contiguous path (ids_nb0 == 4 && ids_nb1 == n_used*4): 64-thread parallel LDS batching!

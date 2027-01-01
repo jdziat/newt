@@ -1619,6 +1619,7 @@ inline void append_bitcos_kernels(std::string & s) {
 .Lm16_idn:
   s_mov_b32 exec_lo, s18
   s_waitcnt vmcnt(0) lgkmcnt(0)
+  s_waitcnt_vscnt null, 0
   s_barrier
 
   v_cmp_eq_u32_e32 vcc_lo, 0, v0
@@ -3901,6 +3902,7 @@ inline void append_bitcos_kernels(std::string & s) {
 .Lm32_zlds_dn:
   s_mov_b32 exec_lo, s18
   s_waitcnt lgkmcnt(0)
+  s_waitcnt_vscnt null, 0
   s_barrier
 
   ; Pass 1 (256 threads in parallel): histogram sh_cnt[e] via ds_add_u32!
@@ -4156,6 +4158,7 @@ inline void append_bitcos_kernels(std::string & s) {
 .Lm64_zlds_dn:
   s_mov_b32 exec_lo, s18
   s_waitcnt lgkmcnt(0)
+  s_waitcnt_vscnt null, 0
   s_barrier
 
   ; Pass 1 (256 threads in parallel): histogram sh_cnt[e] via ds_add_u32!
