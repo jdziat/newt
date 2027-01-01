@@ -3309,7 +3309,8 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * hc_mean_w_cache = nullptr;
         int64_t       hc_mean_w_nt    = 0;
 
-        struct llm_graph_input_q4x_qsa * qsa_inp = nullptr;
+        struct llm_graph_input_q4x_qsa  * qsa_inp  = nullptr;
+        struct llm_graph_input_q4x_tree * tree_inp = nullptr;
         struct tp_graph_state * tp = nullptr;
         int test_skip_ar = 0;
     };

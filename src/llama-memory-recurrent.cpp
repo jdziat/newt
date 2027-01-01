@@ -294,9 +294,21 @@ bool llama_memory_recurrent::commit_spec_tree(llama_seq_id seq_id, const int32_t
         cell.rs_tree_path.assign(path_nodes, path_nodes + n_path);
         return true;
     }
+    // Per-slot speculative snapshot commit (e.g. Qwen4Exp graph_newt with n_spec > 0):
+    // Each tree node u (0..si.n-1) wrote its post-node conv + PLE + SSM state into row_base + u.
+    const int32_t u_last = path_nodes[n_path - 1];
+    {
+        auto & si = spec_by_cell[tail_id];
+        if (si.valid && si.cell == tail_id && si.row_base >= (int64_t) size &&
+                u_last >= 0 && (uint32_t) u_last < si.n && (uint32_t) u_last < n_spec) {
+            cell.pos = pos_start + n_path - 1;
+            cell.src = (int32_t) (si.row_base + u_last); // gathered by the next graph via build_rs_spec (s_copy)
+            si.valid = false;
+            return true;
+        }
+    }
     // Snapshot-slot commit for non-replay recurrent models (e.g. Inkling-2):
     // build_conv_state_store wrote node u's post-node conv history into rollback slot u (0..cell.rs_max).
-    const int32_t u_last = path_nodes[n_path - 1];
     if (u_last < 0 || cell.rs_max == 0 || (uint32_t) u_last > cell.rs_max || (uint32_t) u_last > n_rs_seq) {
         return false;
     }

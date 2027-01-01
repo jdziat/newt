@@ -721,6 +721,12 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 break;
             }
 
+            // Remap legacy v1 ABI tensor type IDs (200..209 -> NF4..TQ3_QJL = 44..53).
+            // Values 200..209 are unassigned in Newt (PTQ1_0 = 143, PQ4_2 = 210).
+            if (type >= 200 && type <= 209) {
+                type = int32_t(GGML_TYPE_NF4) + (type - 200);
+            }
+
             // check that tensor type is within defined range
             if (type < 0 || type >= GGML_TYPE_COUNT) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",

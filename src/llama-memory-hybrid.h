@@ -108,7 +108,7 @@ public:
     void restore_seq(const state_checkpoint & cp);
 
     // rollback KV cache layers only (recurrent state handled via checkpoint/restore)
-    bool seq_rm_attn_only(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    virtual bool seq_rm_attn_only(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
     // StateQuant transparent recurrent-state compression & telemetry
     struct statequant_telemetry {

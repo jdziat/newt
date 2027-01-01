@@ -2636,7 +2636,7 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     }
 
-    if (llama_n_rs_seq(ctx) > 0) {
+    if (llama_n_rs_seq(ctx) > 0 || llama_memory_spec_rollback_max(mem) > 0) {
         COM_TRC("%s", "the context supports bounded partial sequence removal\n");
         return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
     }
@@ -2871,7 +2871,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
                             !params.speculative.dflash_model_path.empty()) ? 32 : 8;
         const int want_rb = std::max({
             params.speculative.draft.n_max,
-            params.speculative.draft.tree_nodes > 0 ? params.speculative.draft.tree_nodes - 1 : 0,
+            params.speculative.draft.tree_nodes > 0 ? params.speculative.draft.tree_nodes : 0,
             has_spec(COMMON_SPECULATIVE_TYPE_SUFFIX) ? params.speculative.suffix.n_max : 0,
         });
         cparams.n_spec_rollback = (uint32_t) std::clamp(want_rb, 0, max_rb);
