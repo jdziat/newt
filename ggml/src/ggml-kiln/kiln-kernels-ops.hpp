@@ -1623,6 +1623,73 @@ inline void append_extra_op_kernels(std::string & s, bool is_gfx12 = false) {
 .Lrep_done:
   s_endpgm
 .end_kernel
+
+; =========================================================================
+; repeat_dim1_bcast_f32: Fast 256-thread dim-1 broadcast for F32
+;   src = [ne0, 1, ne2, 1] -> dst = [ne0, dne1, ne2, 1] (16B aligned, ne0%4==0)
+;   grid = { ne2, ceil((ne0/4)/512), 1 }, wg = { 256, 1, 1 }
+;   Uses ka_repeat_2d_t: dst_ne0 = ne0/4, src_ne1 = dne1, nb02 = src.nb[2],
+;                        nb1 = dst.nb[1], nb2 = dst.nb[2]
+; =========================================================================
+.kernel repeat_dim1_bcast_f32
+  .workgroup_id x y
+  .vgprs 16
+  .sgprs 32
+  .kernarg_size 80
+  .max_workgroup_size 256
+  .arg by_value 0 80
+
+  s_load_b128 s[4:7],   s[0:1], 0x0       ; src_va[4:5], dst_va[6:7]
+  s_load_b128 s[8:11],  s[0:1], 0x10      ; dst_ne0(8=ne0/4), src_ne0(9), dne1(10), nb00(11)
+  s_load_b128 s[12:15], s[0:1], 0x20      ; nb01(12), nb0(13), nb1(14), elem_sz(15)
+  s_load_b128 s[20:23], s[0:1], 0x30      ; src_ne2(20), nb02(21), nb2(22), dst_ne2(23)
+  s_waitcnt lgkmcnt(0)
+
+  ; Advance src & dst by wg_x (i2) — grid = { ne2, ceil((ne0/4)/512), 1 }
+  s_mul_i32    s24, s2, s21
+  s_mul_hi_u32 s25, s2, s21
+  s_add_u32    s4,  s4, s24
+  s_addc_u32   s5,  s5, s25
+  s_mul_i32    s24, s2, s22
+  s_mul_hi_u32 s25, s2, s22
+  s_add_u32    s6,  s6, s24
+  s_addc_u32   s7,  s7, s25
+
+  v_lshl_add_u32 v1, s3, 9, v0            ; c0 = wg_y*512 + tid
+  v_add_nc_u32_e32 v2, 256, v1            ; c1 = c0 + 256
+  v_lshlrev_b32_e32 v3, 4, v1             ; off0 = c0 * 16
+  v_lshlrev_b32_e32 v4, 4, v2             ; off1 = c1 * 16
+  v_cmp_gt_u32_e32 vcc_lo, s8, v1
+  s_mov_b32 s16, vcc_lo                   ; m0
+  v_cmp_gt_u32_e32 vcc_lo, s8, v2
+  s_mov_b32 s17, vcc_lo                   ; m1
+
+  s_and_saveexec_b32 s18, s16             ; s18 = initial_exec, exec = initial_exec & m0
+  s_cbranch_execz .Lrd1_done
+  global_load_b128 v[8:11], v3, s[4:5]    ; under exec = m0
+  s_and_saveexec_b32 s19, s17             ; s19 = m0, exec = m0 & m1
+  s_cbranch_execz .Lrd1_ld1sk
+  global_load_b128 v[12:15], v4, s[4:5]   ; under exec = m0 & m1
+.Lrd1_ld1sk:
+  s_mov_b32 exec_lo, s19                  ; restore exec = m0 (NOT initial_exec)
+  s_waitcnt vmcnt(0)
+
+  s_mov_b32 s26, 0
+.Lrd1_lp:
+  global_store_b128 v3, v[8:11], s[6:7]   ; under exec = m0
+  s_and_saveexec_b32 s19, s17             ; s19 = m0, exec = m0 & m1
+  s_cbranch_execz .Lrd1_st1sk
+  global_store_b128 v4, v[12:15], s[6:7]  ; under exec = m0 & m1
+.Lrd1_st1sk:
+  s_mov_b32 exec_lo, s19                  ; restore exec = m0
+  s_add_u32 s6, s6, s14
+  s_addc_u32 s7, s7, 0
+  s_add_u32 s26, s26, 1
+  s_cmp_lt_u32 s26, s10
+  s_cbranch_scc1 .Lrd1_lp
+.Lrd1_done:
+  s_endpgm
+.end_kernel
 )ASM";
 
     // =========================================================================

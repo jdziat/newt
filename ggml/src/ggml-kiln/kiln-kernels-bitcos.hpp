@@ -3870,22 +3870,6 @@ inline void append_bitcos_kernels(std::string & s) {
   s_sub_u32     s19, 1, s35               ; 1 if !skip_invalid else 0
   s_add_u32     s19, s14, s19             ; n_buckets (<= 1025)
 
-  ; Phase 0a (256 threads): zero tasks[0..max_tasks-1].count
-  v_mov_b32_e32 v1, v0
-  v_mov_b32_e32 v2, 0
-.Lm32_zlp:
-  v_cmp_gt_u32_e32 vcc_lo, s15, v1
-  s_and_saveexec_b32 s18, vcc_lo
-  s_cbranch_execz .Lm32_zdn
-  v_mul_lo_u32      v3, v1, 136
-  v_add_nc_u32_e32  v3, 4,  v3
-  global_store_b32  v3, v2, s[10:11]
-  s_mov_b32 exec_lo, s18
-  v_add_nc_u32_e32  v1, 256, v1
-  s_branch .Lm32_zlp
-.Lm32_zdn:
-  s_mov_b32 exec_lo, s18
-
   ; Phase 0b (256 threads): zero sh_cnt[0..n_buckets-1] (@0) and sh_pos[0..n_buckets-1] (@8208)
   v_mov_b32_e32 v1, v0
   v_mov_b32_e32 v2, 0
@@ -4029,7 +4013,21 @@ inline void append_bitcos_kernels(std::string & s) {
   s_add_u32 s20, s20, 256
   s_branch .Lm32_ps_lp
 .Lm32_ps_dn:
-  s_waitcnt vmcnt(0)                      ; ensure Phase 0 count zeroing is complete
+  ; Zero only unused tail tasks [carry..max_tasks-1].count (disjoint from Pass 2 [0..carry-1]!)
+  v_add_nc_u32_e32 v1, s21, v0
+  v_mov_b32_e32    v2, 0
+.Lm32_zlp:
+  v_cmp_gt_u32_e32 vcc_lo, s15, v1
+  s_and_saveexec_b32 s18, vcc_lo
+  s_cbranch_execz .Lm32_zdn
+  v_mul_lo_u32      v3, v1, 136
+  v_add_nc_u32_e32  v3, 4,  v3
+  global_store_b32  v3, v2, s[10:11]
+  s_mov_b32 exec_lo, s18
+  v_add_nc_u32_e32  v1, 256, v1
+  s_branch .Lm32_zlp
+.Lm32_zdn:
+  s_mov_b32 exec_lo, s18
 
   ; Pass 2 (256 threads in parallel): scatter pairs via ds_add_rtn_u32 on sh_pos!
   v_mov_b32_e32 v5, v0                    ; tok = tid
@@ -4125,22 +4123,6 @@ inline void append_bitcos_kernels(std::string & s) {
   s_and_b32     s14, s14, 0x7fffffff      ; real n_expert
   s_sub_u32     s19, 1, s35               ; 1 if !skip_invalid else 0
   s_add_u32     s19, s14, s19             ; n_buckets (<= 1025)
-
-  ; Phase 0a (256 threads): zero tasks[0..max_tasks-1].count
-  v_mov_b32_e32 v1, v0
-  v_mov_b32_e32 v2, 0
-.Lm64_zlp:
-  v_cmp_gt_u32_e32 vcc_lo, s15, v1
-  s_and_saveexec_b32 s18, vcc_lo
-  s_cbranch_execz .Lm64_zdn
-  v_mul_lo_u32      v3, v1, 264
-  v_add_nc_u32_e32  v3, 4,  v3
-  global_store_b32  v3, v2, s[10:11]
-  s_mov_b32 exec_lo, s18
-  v_add_nc_u32_e32  v1, 256, v1
-  s_branch .Lm64_zlp
-.Lm64_zdn:
-  s_mov_b32 exec_lo, s18
 
   ; Phase 0b (256 threads): zero sh_cnt[0..n_buckets-1] (@0) and sh_pos[0..n_buckets-1] (@8208)
   v_mov_b32_e32 v1, v0
@@ -4285,7 +4267,21 @@ inline void append_bitcos_kernels(std::string & s) {
   s_add_u32 s20, s20, 256
   s_branch .Lm64_ps_lp
 .Lm64_ps_dn:
-  s_waitcnt vmcnt(0)                      ; ensure Phase 0 count zeroing is complete
+  ; Zero only unused tail tasks [carry..max_tasks-1].count (disjoint from Pass 2 [0..carry-1]!)
+  v_add_nc_u32_e32 v1, s21, v0
+  v_mov_b32_e32    v2, 0
+.Lm64_zlp:
+  v_cmp_gt_u32_e32 vcc_lo, s15, v1
+  s_and_saveexec_b32 s18, vcc_lo
+  s_cbranch_execz .Lm64_zdn
+  v_mul_lo_u32      v3, v1, 264
+  v_add_nc_u32_e32  v3, 4,  v3
+  global_store_b32  v3, v2, s[10:11]
+  s_mov_b32 exec_lo, s18
+  v_add_nc_u32_e32  v1, 256, v1
+  s_branch .Lm64_zlp
+.Lm64_zdn:
+  s_mov_b32 exec_lo, s18
 
   ; Pass 2 (256 threads in parallel): scatter pairs via ds_add_rtn_u32 on sh_pos!
   v_mov_b32_e32 v5, v0                    ; tok = tid

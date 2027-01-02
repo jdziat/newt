@@ -1232,7 +1232,6 @@ protected:
         }
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
-        LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__,
                 block_size, mask_token_id, target_layer_ids_n);
     }
@@ -1261,6 +1260,7 @@ protected:
             this->params.n_min = std::min(this->params.n_min, n_draft_max);
         }
         this->n_max = this->params.n_max;
+        LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
 
         batch        = common_batch(ctx_dft);
         batch_inject = common_batch(ctx_dft);
@@ -1295,12 +1295,14 @@ protected:
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
-        // the hidden state the draft was trained on: layer_input (default), attn_input, or hc_gated (HyperDFlash)
+        // the hidden state the draft was trained on: layer_input (default), attn_input / hc_mixed, or hc_gated (HyperDFlash)
         {
             char tap[32] = {};
-            if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0 &&
-                std::strcmp(tap, "layer_input") != 0) {
-                if (std::strcmp(tap, "attn_input") == 0) {
+            const bool has_tap =
+                (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0) ||
+                (llama_model_meta_val_str(model_dft, "dflash.target_feature", tap, sizeof(tap)) >= 0);
+            if (has_tap && std::strcmp(tap, "layer_input") != 0 && std::strcmp(tap, "hc_mean") != 0) {
+                if (std::strcmp(tap, "attn_input") == 0 || std::strcmp(tap, "hc_mixed") == 0) {
                     if (!llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
                         throw std::runtime_error("DFlash: the draft reads the attention input, which this target does not expose");
                     }
@@ -3054,6 +3056,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         last_lattice_blk0.resize(n_seq);
 
         const int32_t n_blocks_cfg = std::clamp<int32_t>(params.draft.dflash2_blocks, 1, 4);
+        // When the user did not explicitly set --spec-draft-n-max, default to the model's full trained block size
+        // instead of the generic draft-simple default (3).
+        if (!params.n_max_set && block_size > 1) {
+            this->params.n_max = (block_size - 1) * n_blocks_cfg;
+        }
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
         // Relax n_draft_max across chained blocks while clamping each individual forward pass to <= block_size.
         init({
@@ -3127,7 +3134,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (v && v[0] != '\0') {
                 return std::max<int64_t>(0, std::atoll(v));
             }
-            return 32768;
+            return 0;
         }();
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
@@ -8601,13 +8608,24 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
 
     for (const auto type : spec->types) {
         switch (type) {
-            case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: {
+                int32_t eff_n_max = std::max(0, spec->draft.n_max);
+                if (!spec->n_max_set) {
+                    const int32_t n_blocks = std::clamp<int32_t>(spec->draft.dflash2_blocks, 1, 4);
+                    eff_n_max = std::max(eff_n_max, 15 * n_blocks);
+                }
+                n_max = std::max(n_max, eff_n_max);
+                if (spec->draft.tree_nodes > 1) {
+                    n_max = std::max(n_max, spec->draft.tree_nodes - 1);
+                }
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_MTP:
             case COMMON_SPECULATIVE_TYPE_MEDUSA:
             case COMMON_SPECULATIVE_TYPE_DFLASH:
@@ -8822,7 +8840,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
         });
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
-        const int32_t per_seq = std::max(1, params_spec.n_max + 1);
+        int32_t eff_n_max = std::max(0, params_spec.n_max);
+        if (!params.speculative.n_max_set) {
+            const int32_t n_blocks = std::clamp<int32_t>(params_spec.dflash2_blocks, 1, 4);
+            eff_n_max = std::max(eff_n_max, 15 * n_blocks);
+        }
+        const int32_t per_seq = std::max(1, eff_n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;

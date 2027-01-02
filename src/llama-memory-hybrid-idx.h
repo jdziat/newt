@@ -127,6 +127,11 @@ public:
     bool kpool_dirty_get() const { return kpool_dirty; }
     void kpool_dirty_set(bool v) { kpool_dirty = v; }
 
+    bool has_compact_pooled() const { return !pooled_k.empty(); }
+    ggml_tensor * get_compact_pooled(int32_t il) const {
+        return (il >= 0 && (size_t) il < pooled_k.size()) ? pooled_k[il] : nullptr;
+    }
+
     // HKV-L4 constant-VRAM tiered KV store and pool tombstoning (0% ghosting on update_diff)
     void attach_hkv_l4(const llama_hkv_l4_config & cfg);
     llama_hkv_l4_store * hkv_l4_store() const { return hkv_l4.get(); }
@@ -169,6 +174,11 @@ private:
 
     std::unique_ptr<llama_hkv_l4_store> hkv_l4;
     std::array<std::unordered_set<uint32_t>, LLAMA_MAX_SEQ> pool_tombstones;
+
+    // Dedicated contiguous pooled-key storage per indexer layer (eliminates kpool*512B DRAM channel conflicts)
+    std::vector<ggml_context *>       pooled_ctxs;
+    std::vector<ggml_backend_buffer_t> pooled_bufs;
+    std::vector<ggml_tensor *>        pooled_k;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -182,7 +192,7 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * pooled_compact, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
