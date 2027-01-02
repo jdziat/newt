@@ -3056,7 +3056,7 @@ inline void append_inkling_kernels(std::string & s) {
 ; =============================================================================
 .kernel inkling_moe_route_sig_f32
   .workgroup_id x
-  .vgprs 40
+  .vgprs 64
   .sgprs 36
   .lds 0
   .kernarg_size 64
@@ -3093,11 +3093,11 @@ inline void append_inkling_kernels(std::string & s) {
   s_add_u32    s8,  s8, s20
   s_addc_u32   s9,  s9, s21
 
-  ; Initialize scores v[16:23] = NaN, probs v[24:31] = 0, bias v[32:39] = 0
+  ; Initialize scores v[16:31] = NaN, probs v[32:47] = 0, bias v[48:63] = 0 (up to E=512!)
   s_and_b32    s29, s18, 20               ; has_bias | scores_override
   v_lshlrev_b32_e32 v14, 2, v0            ; lane * 4
 )ASM";
-    for (int c = 0; c < 8; ++c) {
+    for (int c = 0; c < 16; ++c) {
         char cb[640];
         std::snprintf(cb, sizeof(cb),
             "  v_mov_b32_e32 v%d, 0xffc00000\n"
@@ -3115,19 +3115,19 @@ inline void append_inkling_kernels(std::string & s) {
             "  global_load_b32 v%d, v14, s[10:11] offset:%d\n"
             ".Limr_ldc_%d:\n"
             "  s_mov_b32 exec_lo, s28\n",
-            16 + c, 24 + c, 32 + c, c * 32, c * 32, c,
-            16 + c, c * 128, c, 32 + c, c * 128, c);
+            16 + c, 32 + c, 48 + c, c * 32, c * 32, c,
+            16 + c, c * 128, c, 48 + c, c * 128, c);
         s += cb;
     }
     s += R"ASM(.Limr_ld_dn:
   s_waitcnt vmcnt(0)
 
-  ; Compute probs v[24:31] (sigmoid unless bit5=32) & scores v[16:23] in registers!
+  ; Compute probs v[32:47] (sigmoid unless bit5=32) & scores v[16:31] in registers!
   s_and_b32    s30, s18, 32               ; bit5: probs_precomputed
   s_and_b32    s31, s18, 16               ; bit4: scores_override
   s_and_b32    s32, s18, 8                ; bit3: bias_on_logits
 )ASM";
-    for (int c = 0; c < 8; ++c) {
+    for (int c = 0; c < 16; ++c) {
         char cb[1024];
         std::snprintf(cb, sizeof(cb),
             "  s_cmp_gt_u32 s12, %d\n"
@@ -3160,9 +3160,9 @@ inline void append_inkling_kernels(std::string & s) {
             ".Limr_sc_%d:\n"
             "  s_mov_b32 exec_lo, s28\n",
             c * 32, c * 32, c, c,
-            24 + c, 16 + c, c, c,
-            24 + c, 16 + c, 24 + c, 24 + c, 24 + c, 24 + c, 24 + c, 24 + c,
-            c, c, 16 + c, 32 + c, c, c, c, 16 + c, 16 + c, 32 + c, c, c, 16 + c, 24 + c, 32 + c, c);
+            32 + c, 16 + c, c, c,
+            32 + c, 16 + c, 32 + c, 32 + c, 32 + c, 32 + c, 32 + c, 32 + c,
+            c, c, 16 + c, 48 + c, c, c, c, 16 + c, 16 + c, 48 + c, c, c, 16 + c, 32 + c, 48 + c, c);
         s += cb;
     }
     s += R"ASM(.Limr_tk:
@@ -3173,11 +3173,11 @@ inline void append_inkling_kernels(std::string & s) {
   s_cmp_lt_u32 s23, s13
   s_cbranch_scc0 .Limr_norm
 
-  ; Register-resident local argmax across v[16:23] (0 LDS loads, 0 lgkmcnt stalls!)
+  ; Register-resident local argmax across v[16:31] (0 LDS loads, 0 lgkmcnt stalls!)
   v_mov_b32_e32 v4, 0xff800000
   v_mov_b32_e32 v5, 0xffffffff
 )ASM";
-    for (int c = 0; c < 8; ++c) {
+    for (int c = 0; c < 16; ++c) {
         char cb[640];
         std::snprintf(cb, sizeof(cb),
             "  s_cmp_gt_u32 s12, %d\n"
@@ -3197,10 +3197,10 @@ inline void append_inkling_kernels(std::string & s) {
     }
     s += ".Limr_lred:\n";
     emit_w32_argmax_bfly(s, 25, 26, 27);
-    s += "  ; Mask winner v5 out of v[16:23] & extract its prob from v[24:31] -> v11!\n"
+    s += "  ; Mask winner v5 out of v[16:31] & extract its prob from v[32:47] -> v11!\n"
          "  v_mov_b32_e32 v3, 0xffc00000\n"
          "  v_mov_b32_e32 v11, 0\n";
-    for (int c = 0; c < 8; ++c) {
+    for (int c = 0; c < 16; ++c) {
         char cb[384];
         std::snprintf(cb, sizeof(cb),
             "  s_cmp_gt_u32 s12, %d\n"
@@ -3209,7 +3209,7 @@ inline void append_inkling_kernels(std::string & s) {
             "  v_cmp_eq_u32_e32  vcc_lo, v5, v1\n"
             "  v_cndmask_b32_e32 v%d, v%d, v3,  vcc_lo\n"
             "  v_cndmask_b32_e32 v11, v11, v%d, vcc_lo\n",
-            c * 32, c * 32, 16 + c, 16 + c, 24 + c);
+            c * 32, c * 32, 16 + c, 16 + c, 32 + c);
         s += cb;
     }
     s += R"ASM(.Limr_mdn:
