@@ -349,6 +349,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     input->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
     ggml_set_input(input->tokens);
     ggml_set_input(input->embd);
+    res->t_inp_tokens = input->tokens;
     input->h = build_inp_embd_state(input.get(), n_embd);
     auto * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
     auto * h = input->h;
@@ -498,7 +499,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
-    if (v * 2 == d && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
+    if (v * 2 == d && out && out->view_src && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
         ggml_set_gdn_half_v(out->view_src, true);
     }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
