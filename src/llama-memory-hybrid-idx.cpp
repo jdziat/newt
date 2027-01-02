@@ -126,7 +126,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
     // Allocate dedicated contiguous pooled-key storage per indexer layer so kpool-strided pool
     // representatives map bijectively onto contiguous rows (avoids power-of-2 DRAM bank conflicts).
-    static const bool no_compact_kpool = (std::getenv("LLAMA_NO_COMPACT_KPOOL") != nullptr);
+    static const bool no_compact_kpool = []() {
+        const char * v = std::getenv("LLAMA_NO_COMPACT_KPOOL");
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0;
+    }();
     if (!no_compact_kpool && !no_alloc && mem_idx && hparams_idx.indexer_kpool > 1 &&
         hparams_idx.indexer_head_size > 0) {
         std::map<ggml_backend_buffer_type_t, std::vector<int32_t>> buft_layers;
@@ -1260,7 +1263,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const uint32_t n_pool_real = (uint32_t) pool_end.size();
     const int32_t dummy_slot = (int32_t) pool_slot(dummy_cell);
     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-        pcell[ip] = dummy_slot; // pool_cells always addresses the K storage
+        pcell[ip] = dummy_slot; // pool_cells addresses compact pooled_k when compact mode is active, else K storage
         for (uint32_t k = 0; k < kpool; ++k) {
             pidx[(size_t) ip*kpool + k] = sentinel;
         }

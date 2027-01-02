@@ -1627,7 +1627,7 @@ inline void append_extra_op_kernels(std::string & s, bool is_gfx12 = false) {
 ; =========================================================================
 ; repeat_dim1_bcast_f32: Fast 256-thread dim-1 broadcast for F32
 ;   src = [ne0, 1, ne2, 1] -> dst = [ne0, dne1, ne2, 1] (16B aligned, ne0%4==0)
-;   grid = { ceil((ne0/4)/512), ne2, 1 }, wg = { 256, 1, 1 }
+;   grid = { ne2, ceil((ne0/4)/512), 1 }, wg = { 256, 1, 1 }
 ;   Uses ka_repeat_2d_t: dst_ne0 = ne0/4, src_ne1 = dne1, nb02 = src.nb[2],
 ;                        nb1 = dst.nb[1], nb2 = dst.nb[2]
 ; =========================================================================
@@ -1664,24 +1664,24 @@ inline void append_extra_op_kernels(std::string & s, bool is_gfx12 = false) {
   v_cmp_gt_u32_e32 vcc_lo, s8, v2
   s_mov_b32 s17, vcc_lo                   ; m1
 
-  s_and_saveexec_b32 s18, s16
+  s_and_saveexec_b32 s18, s16             ; s18 = initial_exec, exec = initial_exec & m0
   s_cbranch_execz .Lrd1_done
-  global_load_b128 v[8:11], v3, s[4:5]
-  s_and_saveexec_b32 s19, s17
+  global_load_b128 v[8:11], v3, s[4:5]    ; under exec = m0
+  s_and_saveexec_b32 s19, s17             ; s19 = m0, exec = m0 & m1
   s_cbranch_execz .Lrd1_ld1sk
-  global_load_b128 v[12:15], v4, s[4:5]
+  global_load_b128 v[12:15], v4, s[4:5]   ; under exec = m0 & m1
 .Lrd1_ld1sk:
-  s_mov_b32 exec_lo, s19
+  s_mov_b32 exec_lo, s19                  ; restore exec = m0 (NOT initial_exec)
   s_waitcnt vmcnt(0)
 
   s_mov_b32 s26, 0
 .Lrd1_lp:
-  global_store_b128 v3, v[8:11], s[6:7]
-  s_and_saveexec_b32 s19, s17
+  global_store_b128 v3, v[8:11], s[6:7]   ; under exec = m0
+  s_and_saveexec_b32 s19, s17             ; s19 = m0, exec = m0 & m1
   s_cbranch_execz .Lrd1_st1sk
-  global_store_b128 v4, v[12:15], s[6:7]
+  global_store_b128 v4, v[12:15], s[6:7]  ; under exec = m0 & m1
 .Lrd1_st1sk:
-  s_mov_b32 exec_lo, s19
+  s_mov_b32 exec_lo, s19                  ; restore exec = m0
   s_add_u32 s6, s6, s14
   s_addc_u32 s7, s7, 0
   s_add_u32 s26, s26, 1
