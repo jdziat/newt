@@ -23,6 +23,7 @@
 #include "kiln-kernels-qwen.hpp"
 #include "kiln-kernels-quant.hpp"
 #include "kiln-kernels-bitcos.hpp"
+#include "kiln-kernels-head-screen.hpp"
 #include "kiln-kernels-zaya.hpp"
 #include "kiln-kernels-inkling.hpp"
 #include "kiln-kernels-kv-compress.hpp"
@@ -3594,6 +3595,7 @@ inline std::string build_gfx11_kernel_source(const char * target_name) {
     append_qwen_kernels(s, is_gfx12);
     append_quant_kernels(s, is_gfx12);
     append_bitcos_kernels(s);
+    append_head_screen_kernels_gfx11(s);
     append_zaya_mega_kernels(s);
     append_inkling_kernels(s);
     append_kv_compress_kernels(s);

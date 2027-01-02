@@ -580,7 +580,15 @@ struct common_params_speculative {
                 t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                 t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                 t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
-                n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::max(0, draft.n_max));
+                int32_t eff_n_max = std::max(0, draft.n_max);
+                if (!n_max_set && (t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+                                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR)) {
+                    const int32_t n_blocks = std::clamp<int32_t>(draft.dflash2_blocks, 1, 4);
+                    eff_n_max = std::max(eff_n_max, 15 * n_blocks);
+                }
+                n_rs = std::max<uint32_t>(n_rs, (uint32_t) eff_n_max);
                 if (draft.tree_nodes > 1) {
                     n_rs = std::max<uint32_t>(n_rs, (uint32_t) std::clamp(draft.tree_nodes - 1, 0, GGML_TREE_MAX_NODES - 1));
                 }
